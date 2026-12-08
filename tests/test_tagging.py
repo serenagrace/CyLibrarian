@@ -1,0 +1,689 @@
+import asyncio
+import io
+import json
+import shutil
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from aiohttp import web
+from host_support import cynthia_host
+from PIL import Image
+from test_canalave import daemon, interaction
+
+from cylibrarian.cog import LibrarianCog
+from cylibrarian.tagger import (
+    AnalysisUnavailable,
+    EnsembleTagger,
+    Tagger,
+    parse_response,
+)
+
+
+def test_response_validation_and_confidence():
+    result = parse_response(
+        '{"safety":"uncertain","tags":['
+        '{"name":" Blue Sky ","confidence":"medium"},'
+        '{"name":"blue sky","confidence":"high"},'
+        '{"name":"bad!","confidence":"high"}]}'
+    )
+    assert result == {
+        "safety": "uncertain",
+        "tags": [{"name": "blue sky", "confidence": "high"}],
+    }
+    with pytest.raises(AnalysisUnavailable):
+        parse_response('{"safety":"safe","tags":[{"name":"x","confidence":"99%"}]}')
+
+
+def test_video_sampling_queues_tags_and_uncertain_safety(daemon, tmp_path):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("Video tools are not installed")
+    video = tmp_path / "synthetic.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=320x240:r=10:d=2",
+            "-c:v",
+            "mpeg4",
+            "-threads",
+            "1",
+            str(video),
+        ],
+        check=True,
+    )
+
+    async def run():
+        await daemon.initialize()
+        try:
+            stage = await daemon.prepare_upload()
+            shutil.copyfile(video, stage["path"])
+            item = await daemon.submit(
+                "file", stage["token"], "synthetic.mp4", False, {}
+            )
+            await daemon.store.process_next()
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(
+                    return_value=(
+                        "test",
+                        {
+                            "tags": [{"name": "blue scene", "confidence": "high"}],
+                            "safety": "safe",
+                        },
+                    )
+                )
+            )
+            vision = SimpleNamespace(
+                threads=2,
+                analyze=Mock(
+                    return_value={"tags": [], "ocr": "synthetic words", "faces": []}
+                ),
+            )
+            await daemon.store.analyze_next(tagger, vision, daemon.faces)
+            assert tagger.analyze.await_args.args[0] == "video"
+            assert vision.analyze.call_args.args[0] is None
+            assert (await daemon.search("blue scene"))["items"][0]["id"] == item[
+                "item_id"
+            ]
+            assert (await daemon.search("synthetic words"))["items"][0]["id"] == item[
+                "item_id"
+            ]
+            assert any(
+                row["kind"] == "safety"
+                for row in (await daemon.review_queue())["items"]
+            )
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT value FROM metadata WHERE item_id=%s AND namespace='video' AND key='sample_fractions'",
+                    (item["item_id"],),
+                )
+                assert (await cursor.fetchone())["value"] == [0.15, 0.5, 0.85]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_heic_image_is_analyzed(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            data = io.BytesIO()
+            Image.new("RGB", (40, 40), "blue").save(data, format="HEIF")
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as target:
+                target.write(data.getvalue())
+            item = await daemon.submit("file", stage["token"], "photo.heic", False, {})
+            await daemon.store.process_next()
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(return_value=("test", {"tags": [], "safety": "safe"}))
+            )
+            await daemon.store.analyze_next(tagger)
+            assert tagger.analyze.await_args.args[0] == "image"
+            async with await daemon.store.connect() as conn:
+                cur = await conn.execute(
+                    "SELECT status FROM analysis_jobs WHERE item_id=%s",
+                    (item["item_id"],),
+                )
+                assert (await cur.fetchone())["status"] == "complete"
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_similar_suggestions_use_capture_time_and_nsfw_filter(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            items = [
+                await daemon.submit("text", "synthetic", name, nsfw, {})
+                for name, nsfw in (
+                    ("source", False),
+                    ("burst", False),
+                    ("different", False),
+                    ("hidden", True),
+                )
+            ]
+            hashes = [
+                "0" * 64,
+                "11111" + "0" * 59,
+                "111111111" + "0" * 55,
+                "0" * 64,
+            ]
+            async with await daemon.store.connect() as conn:
+                for item, digest in zip(items, hashes):
+                    await conn.execute(
+                        "INSERT INTO image_fingerprints (item_id,dhash) VALUES (%s,%s)",
+                        (item["item_id"], digest),
+                    )
+                    await conn.execute(
+                        """INSERT INTO metadata (item_id,namespace,key,value,source)
+                           VALUES (%s,'google_photos','sidecar',%s::jsonb,'test')""",
+                        (
+                            item["item_id"],
+                            json.dumps({"photoTakenTime": {"timestamp": "1000"}}),
+                        ),
+                    )
+            result = await daemon.similar(items[0]["item_id"])
+            assert [row["id"] for row in result["items"]] == [items[1]["item_id"]]
+            assert result["items"][0]["near_time"]
+            visible = await daemon.similar(items[0]["item_id"], True)
+            assert {row["id"] for row in visible["items"]} == {
+                items[1]["item_id"],
+                items[3]["item_id"],
+            }
+            assert not (await daemon.similar(items[3]["item_id"]))["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_tagger_uses_only_installed_local_model():
+    async def run():
+        requests = []
+
+        async def list_models(request):
+            return web.json_response({"models": [{"name": "local:1"}]})
+
+        async def generate(request):
+            requests.append(await request.json())
+            return web.json_response(
+                {
+                    "response": '{"tags":[{"name":"garden","confidence":"high"}],"safety":"safe"}'
+                }
+            )
+
+        app = web.Application()
+        app.router.add_get("/api/tags", list_models)
+        app.router.add_post("/api/generate", generate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            tagger = Tagger("local:1", "missing:1", endpoint=f"http://127.0.0.1:{port}")
+            model, result = await tagger.analyze("text", "synthetic garden", None)
+            assert model == "local:1"
+            assert result["tags"][0]["name"] == "garden"
+            assert requests[0]["stream"] is False
+            assert requests[0]["options"]["num_gpu"] == 0
+            assert requests[0]["options"]["num_thread"] == 2
+            with pytest.raises(AnalysisUnavailable):
+                await tagger.analyze("image", None, "image")
+            tagger.image_model = "local:1"
+            feedback = [
+                {
+                    "accepted_tags": ["garden"],
+                    "rejected_tags": ["orchid"],
+                    "reviewed_nsfw": False,
+                }
+            ]
+            await tagger.analyze("image", None, "image", feedback=feedback)
+            assert requests[1]["images"] == ["image"]
+            assert json.dumps(feedback) in requests[1]["prompt"]
+            assert (
+                "Judge this item's content and safety independently"
+                in requests[1]["prompt"]
+            )
+            tagger.text_model = "remote-cloud"
+            with pytest.raises(AnalysisUnavailable):
+                await tagger.analyze("text", "private", None)
+            assert len(requests) == 2
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_ensemble_retains_single_model_tags_and_conservative_safety():
+    async def run():
+        first = SimpleNamespace(
+            analyze=AsyncMock(
+                return_value=(
+                    "one",
+                    {
+                        "safety": "safe",
+                        "tags": [
+                            {"name": "garden", "confidence": "high"},
+                            {"name": "rose", "confidence": "high"},
+                        ],
+                    },
+                )
+            )
+        )
+        second = SimpleNamespace(
+            analyze=AsyncMock(
+                return_value=(
+                    "two",
+                    {
+                        "safety": "nsfw",
+                        "tags": [
+                            {"name": "garden", "confidence": "medium"},
+                            {"name": "orchid", "confidence": "high"},
+                        ],
+                    },
+                )
+            )
+        )
+        model, result = await EnsembleTagger(first, second).analyze(
+            "image", None, "image"
+        )
+        assert model == "one+two"
+        assert result["safety"] == "nsfw"
+        assert result["tags"] == [
+            {"name": "garden", "confidence": "high"},
+            {"name": "rose", "confidence": "medium"},
+            {"name": "orchid", "confidence": "medium"},
+        ]
+        assert set(result["model_results"]) == {"one", "two"}
+        second.analyze.side_effect = AnalysisUnavailable()
+        with pytest.raises(AnalysisUnavailable):
+            await EnsembleTagger(first, second).analyze("image", None, "image")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_review_feedback_guides_related_new_items(daemon, kind):
+    async def submit(name):
+        if kind == "text":
+            result = await daemon.submit("text", "synthetic note", name, False, {})
+        else:
+            image = io.BytesIO()
+            Image.new("RGB", (10, 10), "blue").save(image, format="PNG")
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as file:
+                file.write(image.getvalue())
+            result = await daemon.submit("file", stage["token"], name, False, {})
+        await daemon.store.process_next()
+        return result
+
+    async def run():
+        await daemon.initialize()
+        try:
+            first = await submit("first")
+            first_result = {
+                "safety": "uncertain",
+                "tags": [
+                    {"name": name, "confidence": "medium"}
+                    for name in ("garden", "rose", "orchid")
+                ],
+            }
+            first_tagger = SimpleNamespace(
+                analyze=AsyncMock(return_value=("test:1", first_result))
+            )
+            await daemon.store.analyze_next(first_tagger)
+            assert first_tagger.analyze.await_count == 1
+            reviews = (await daemon.review_item(item_id=first["item_id"]))[
+                "suggestions"
+            ]
+            ids = {review["suggestion"]: review["id"] for review in reviews}
+            await daemon.review_accept(first["item_id"], ids["garden"])
+            await daemon.review_finish(first["item_id"], [ids["rose"]])
+            await daemon.review_add_tag(first["item_id"], "flower bed")
+            await daemon.review_classify(first["item_id"], True)
+            async with await daemon.store.connect() as conn:
+                await conn.execute("DROP INDEX review_queue_feedback_idx")
+            await daemon.store.initialize()
+            await daemon.store.initialize()
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT to_regclass('review_queue_feedback_idx') AS index"
+                )
+                assert (await cursor.fetchone())["index"]
+
+            second = await submit("second")
+            baseline = {
+                "safety": "uncertain",
+                "tags": [
+                    {"name": "garden", "confidence": "high"},
+                    {"name": "rose", "confidence": "medium"},
+                ],
+            }
+            refined = {
+                "safety": "safe",
+                "tags": [
+                    {"name": "flower bed", "confidence": "high"},
+                    {"name": "rose", "confidence": "high"},
+                ],
+            }
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(
+                    side_effect=[("test:1", baseline), ("test:1", refined)]
+                )
+            )
+            await daemon.store.analyze_next(tagger)
+            assert tagger.analyze.await_count == 2
+            assert tagger.analyze.await_args.kwargs["feedback"] == [
+                {
+                    "accepted_tags": ["flower bed", "garden"],
+                    "rejected_tags": ["rose"],
+                    "reviewed_nsfw": True,
+                }
+            ]
+            assert (await daemon.search("flower bed"))["items"][0]["id"] == second[
+                "item_id"
+            ]
+            assert (await daemon.search("rose"))["items"][0]["id"] == second["item_id"]
+            assert any(
+                review["kind"] == "safety"
+                for review in (await daemon.review_queue())["items"]
+                if review["item_id"] == second["item_id"]
+            )
+            assert (
+                len(
+                    (
+                        await daemon.review_item(
+                            item_id=first["item_id"], include_nsfw=True
+                        )
+                    )["suggestions"]
+                )
+                == 1
+            )
+
+            third = await submit("third")
+            failed_tagger = SimpleNamespace(
+                analyze=AsyncMock(
+                    side_effect=[("test:1", baseline), AnalysisUnavailable()]
+                )
+            )
+            await daemon.store.analyze_next(failed_tagger)
+            assert failed_tagger.analyze.await_count == 2
+            assert third["item_id"] in {
+                row["id"] for row in (await daemon.search("garden"))["items"]
+            }
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_feedback_ignores_pending_unrelated_and_same_item(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            first = await daemon.submit("text", "first note", "first", False, {})
+            await daemon.store.process_next()
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(
+                    return_value=(
+                        "test:1",
+                        {
+                            "safety": "safe",
+                            "tags": [{"name": "garden", "confidence": "medium"}],
+                        },
+                    )
+                )
+            )
+            await daemon.store.analyze_next(tagger)
+            second = await daemon.submit("text", "second note", "second", False, {})
+            await daemon.store.process_next()
+            await daemon.store.analyze_next(tagger)
+            assert tagger.analyze.await_count == 2
+            review = (await daemon.review_item(item_id=first["item_id"]))[
+                "suggestions"
+            ][0]
+            await daemon.review_accept(first["item_id"], review["id"])
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT id AS item_id, kind FROM items WHERE id=%s",
+                    (first["item_id"],),
+                )
+                item = await cursor.fetchone()
+                assert (
+                    await daemon.store._related_feedback(conn, item, ["garden"]) == []
+                )
+                item["item_id"] = second["item_id"]
+                assert (
+                    await daemon.store._related_feedback(conn, item, ["unrelated"])
+                    == []
+                )
+                item["kind"] = "file"
+                assert (
+                    await daemon.store._related_feedback(conn, item, ["garden"]) == []
+                )
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_tag_review_search_and_nsfw(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "garden note", "note", False, {})
+            await daemon.store.process_next()
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(
+                    return_value=(
+                        "test:1",
+                        {
+                            "safety": "uncertain",
+                            "tags": [
+                                {"name": "sunflower", "confidence": "high"},
+                                {"name": "orchid", "confidence": "medium"},
+                                {"name": "cactus", "confidence": "low"},
+                            ],
+                        },
+                    )
+                )
+            )
+            assert await daemon.store.analyze_next(tagger) is True
+            assert (await daemon.search("orchid"))["items"][0]["id"] == item["item_id"]
+            assert (await daemon.search("cactus"))["items"] == []
+            reviews = (await daemon.review_queue())["items"]
+            assert {review["kind"] for review in reviews} == {"tag", "safety"}
+            tag_review = next(review for review in reviews if review["kind"] == "tag")
+            assert (await daemon.resolve_tag(tag_review["id"], False))["found"]
+            assert (await daemon.search("orchid"))["items"] == []
+            assert (await daemon.classify(item["item_id"], True))["found"]
+            assert (await daemon.search("sunflower"))["items"] == []
+            assert (await daemon.search("sunflower", True))["items"][0]["id"] == item[
+                "item_id"
+            ]
+            assert (await daemon.item_tags(item["item_id"]))["found"] is False
+            assert (await daemon.item_tags(item["item_id"], True))["found"] is True
+            assert (await daemon.review_queue())["items"] == []
+            assert (await daemon.classify(item["item_id"], False))["found"]
+            assert (await daemon.search("sunflower"))["items"][0]["id"] == item[
+                "item_id"
+            ]
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE analysis_jobs SET status='queued', next_attempt_at=now() WHERE item_id=%s",
+                    (item["item_id"],),
+                )
+            tagger.analyze.return_value[1]["safety"] = "nsfw"
+            assert await daemon.store.analyze_next(tagger) is False
+            assert (await daemon.search("sunflower"))["items"][0]["id"] == item[
+                "item_id"
+            ]
+            assert (await daemon.search("orchid"))["items"] == []
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_photo_metadata_and_unavailable_model(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            image = io.BytesIO()
+            Image.new("RGB", (30, 20), "red").save(image, format="PNG")
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as file:
+                file.write(image.getvalue())
+            photo = await daemon.submit("file", stage["token"], "photo.png", False, {})
+            await daemon.store.process_next()
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(side_effect=AnalysisUnavailable())
+            )
+            assert await daemon.store.analyze_next(tagger) is False
+            assert tagger.analyze.await_args.args[0] == "image"
+            assert tagger.analyze.await_args.args[2]
+            tags = await daemon.item_tags(photo["item_id"])
+            assert tags["status"] == "queued"
+            assert tags["error"]
+            assert any(tag["name"] == "image" for tag in tags["tags"])
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT key, value FROM metadata WHERE item_id=%s AND namespace='image'",
+                    (photo["item_id"],),
+                )
+                metadata = {row["key"]: row["value"] for row in await cursor.fetchall()}
+            assert metadata == {"width": 30, "height": 20, "format": "PNG"}
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_ocr_text_and_corroborated_speaker_names_are_searchable(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            image = io.BytesIO()
+            Image.new("RGB", (30, 20), "red").save(image, format="PNG")
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as file:
+                file.write(image.getvalue())
+            photo = await daemon.submit("file", stage["token"], "photo.png", False, {})
+            await daemon.store.process_next()
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(
+                    return_value=(
+                        "test",
+                        {
+                            "safety": "safe",
+                            "tags": [
+                                {"name": "discord screenshot", "confidence": "high"}
+                            ],
+                            "speakers": ["Alice", "Invented", "Al"],
+                        },
+                    )
+                )
+            )
+            vision = SimpleNamespace(
+                analyze=Mock(
+                    return_value={"tags": ["monitor"], "ocr": "Alice: hello world"}
+                )
+            )
+            await daemon.store.analyze_next(tagger, vision)
+            assert (await daemon.search("hello world"))["items"][0]["id"] == photo[
+                "item_id"
+            ]
+            assert (await daemon.search("discord screenshot"))["items"][0][
+                "id"
+            ] == photo["item_id"]
+            assert (await daemon.search("monitor"))["items"][0]["id"] == photo[
+                "item_id"
+            ]
+            async with await daemon.store.connect() as conn:
+                cur = await conn.execute(
+                    "SELECT value FROM metadata WHERE item_id=%s AND key='possible_speakers'",
+                    (photo["item_id"],),
+                )
+                assert (await cur.fetchone())["value"] == ["Alice"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_ai_nsfw_hides_item_and_review_by_default(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "synthetic note", "note", False, {})
+            await daemon.store.process_next()
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(
+                    return_value=(
+                        "test:1",
+                        {
+                            "safety": "nsfw",
+                            "tags": [{"name": "portrait", "confidence": "medium"}],
+                        },
+                    )
+                )
+            )
+            assert await daemon.store.analyze_next(tagger) is True
+            assert (await daemon.search("portrait"))["items"] == []
+            assert len((await daemon.search("portrait", True))["items"]) == 1
+            assert (await daemon.review_queue())["items"] == []
+            assert len((await daemon.review_queue(True))["items"]) == 1
+            assert (await daemon.classify(item["item_id"], False))["found"]
+            assert len((await daemon.search("portrait"))["items"]) == 1
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_existing_archive_is_backfilled_on_upgrade(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "older record", "note", False, {})
+            await daemon.store.process_next()
+            async with await daemon.store.connect() as conn:
+                await conn.execute("DROP TABLE review_queue, analysis_jobs")
+        finally:
+            await daemon.shutdown()
+        await daemon.initialize()
+        try:
+            tags = await daemon.item_tags(item["item_id"])
+            assert tags["found"] and tags["status"] == "queued"
+            assert len((await daemon.search("older"))["items"]) == 1
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_review_command_delegates():
+    request = AsyncMock(return_value={"found": False})
+    event = interaction(request)
+    event.guild_id = None
+    asyncio.run(LibrarianCog.review.callback(LibrarianCog(), event, True))
+    request.assert_awaited_once_with(
+        "LibrarianDaemon",
+        "review_item",
+        timeout=15,
+        item_id=None,
+        excluded=[],
+        include_nsfw=True,
+    )
+    assert not event.followup.send.await_args.kwargs.get("ephemeral", False)
+
+
+def test_library_group_registered_with_cynthia(cynthia_host):
+    async def run():
+        async with cynthia_host({"bot": {"owner": "1"}}) as bot:
+            await bot.add_cog(LibrarianCog())
+            group = bot.tree.get_command("library")
+            assert {command.name for command in group.commands} == {
+                "review",
+                "resolve",
+                "classify",
+                "tags",
+                "ingest_status",
+                "ingest_pause",
+                "ingest_stop",
+                "ingest_resume",
+                "ingest_retry",
+                "faces",
+                "similar",
+            }
+
+    asyncio.run(run())

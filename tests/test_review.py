@@ -1,0 +1,358 @@
+import asyncio
+import io
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from cynthia.utils.ipc import Client, Server
+from discord import app_commands
+from PIL import Image
+from test_canalave import daemon, interaction
+
+from cylibrarian.cog import LibrarianCog
+from cylibrarian.review import AddTagModal, FaceNameModal
+
+
+async def add_suggestions(daemon, name, kind="text", nsfw=False):
+    if kind == "text":
+        item = await daemon.submit("text", "A short synthetic excerpt", name, nsfw, {})
+    else:
+        image = io.BytesIO()
+        Image.new("RGB", (20, 10), "blue").save(image, format="PNG")
+        stage = await daemon.prepare_upload()
+        with open(stage["path"], "wb") as file:
+            file.write(image.getvalue())
+        item = await daemon.submit("file", stage["token"], name, nsfw, {})
+    await daemon.store.process_next()
+    tagger = SimpleNamespace(
+        analyze=AsyncMock(
+            return_value=(
+                "test:1",
+                {
+                    "safety": "uncertain",
+                    "tags": [
+                        {"name": "flowers", "confidence": "medium"},
+                        {"name": "garden", "confidence": "medium"},
+                    ],
+                },
+            )
+        )
+    )
+    await daemon.store.analyze_next(tagger)
+    return item
+
+
+def event_for(client):
+    event = interaction(client.request)
+    event.guild_id = None
+    event.edit_original_response = AsyncMock()
+    event.response.send_message = AsyncMock()
+    event.response.send_modal = AsyncMock()
+    event.response.is_done = lambda: True
+    return event
+
+
+def button(view, label):
+    return next(child for child in view.children if child.label == label)
+
+
+def test_review_rejects_guild_before_fetching_private_content():
+    request = AsyncMock()
+    event = interaction(request)
+    with pytest.raises(app_commands.CheckFailure, match="direct message"):
+        asyncio.run(LibrarianCog.review.callback(LibrarianCog(), event, True))
+    request.assert_not_awaited()
+
+
+def test_review_view_preview_apply_add_next_and_safety(daemon, tmp_path):
+    async def run():
+        await daemon.initialize()
+        server = Server(str(tmp_path / "review.sock"), daemon.operations)
+        await server.start()
+        try:
+            first = await add_suggestions(daemon, "note")
+            second = await add_suggestions(daemon, "photo.png", kind="file")
+            client = Client({"LibrarianDaemon": str(tmp_path / "review.sock")})
+            event = event_for(client)
+            await LibrarianCog.review.callback(LibrarianCog(), event, False)
+            sent = event.followup.send.await_args.kwargs
+            assert not sent.get("ephemeral", False)
+            assert "A short synthetic excerpt" in sent["embed"].description
+            view = sent["view"]
+
+            unauthorized = event_for(client)
+            unauthorized.user.id = 2
+            assert not await view.interaction_check(unauthorized)
+            assert unauthorized.response.send_message.await_args.kwargs["ephemeral"]
+            assert not await AddTagModal(view).interaction_check(unauthorized)
+            guild_event = event_for(client)
+            guild_event.guild_id = 3
+            assert not await view.interaction_check(guild_event)
+
+            apply = event_for(client)
+            await button(view, "Apply: flowers").callback(apply)
+            view = apply.edit_original_response.await_args.kwargs["view"]
+            assert "Apply: flowers" not in [entry.label for entry in view.children]
+
+            open_modal = event_for(client)
+            await button(view, "Add tag").callback(open_modal)
+            modal = open_modal.response.send_modal.await_args.args[0]
+            modal.tag._value = "My flower"
+            add = event_for(client)
+            await modal.on_submit(add)
+            view = add.edit_original_response.await_args.kwargs["view"]
+            assert (await daemon.search("my flower"))["items"][0]["id"] == first[
+                "item_id"
+            ]
+
+            next_event = event_for(client)
+            await button(view, "Next").callback(next_event)
+            updated = next_event.edit_original_response.await_args.kwargs
+            photo_view = updated["view"]
+            assert photo_view.item["item_id"] == second["item_id"]
+            assert updated["attachments"][0].filename == "SPOILER_preview.jpg"
+            assert updated["embed"].image.url is None
+            assert (await daemon.search("garden"))["items"][0]["id"] == second[
+                "item_id"
+            ]
+            assert (await daemon.search("flowers"))["items"][0]["id"] == second[
+                "item_id"
+            ]
+            assert first["item_id"] in {
+                row["id"] for row in (await daemon.search("flowers"))["items"]
+            }
+            reviews = (await daemon.review_queue())["items"]
+            assert any(
+                r["item_id"] == first["item_id"] and r["kind"] == "safety"
+                for r in reviews
+            )
+            assert not any(
+                r["item_id"] == first["item_id"] and r["kind"] == "tag" for r in reviews
+            )
+
+            classify = event_for(client)
+            await button(photo_view, "NSFW").callback(classify)
+            updated = classify.edit_original_response.await_args.kwargs
+            assert updated["attachments"] == []
+            assert updated["view"] is None
+            assert (await daemon.search("garden"))["items"] == []
+        finally:
+            await server.close()
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_skip_preserves_suggestions_and_nsfw_requires_opt_in(daemon, tmp_path):
+    async def run():
+        await daemon.initialize()
+        server = Server(str(tmp_path / "skip.sock"), daemon.operations)
+        await server.start()
+        try:
+            first = await add_suggestions(daemon, "first")
+            second = await add_suggestions(
+                daemon, "hidden photo", kind="file", nsfw=True
+            )
+            first_detail = await daemon.review_item()
+            assert first_detail["item_id"] == first["item_id"]
+            assert (await daemon.review_item(excluded=[first["item_id"]]))[
+                "found"
+            ] is False
+            hidden = await daemon.review_item(
+                excluded=[first["item_id"]], include_nsfw=True
+            )
+            assert hidden["item_id"] == second["item_id"]
+            assert hidden["preview"].startswith(b"\xff\xd8")
+            assert not (await daemon.review_add_tag(second["item_id"], "secret"))[
+                "found"
+            ]
+            assert (await daemon.review_add_tag(second["item_id"], "secret", True))[
+                "found"
+            ]
+            assert len(first_detail["suggestions"]) == 2
+            client = Client({"LibrarianDaemon": str(tmp_path / "skip.sock")})
+            event = event_for(client)
+            await LibrarianCog.review.callback(LibrarianCog(), event, True)
+            view = event.followup.send.await_args.kwargs["view"]
+            skip = event_for(client)
+            await button(view, "Skip").callback(skip)
+            assert (
+                skip.edit_original_response.await_args.kwargs["view"].item["item_id"]
+                == second["item_id"]
+            )
+            assert (
+                len((await daemon.review_item(item_id=first["item_id"]))["suggestions"])
+                == 2
+            )
+        finally:
+            await server.close()
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_next_only_rejects_suggestions_shown(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await add_suggestions(daemon, "many tags")
+            async with await daemon.store.connect() as conn:
+                for index in range(25):
+                    tag = f"tag {index:02}"
+                    await daemon.store._add_tags(
+                        conn, item["item_id"], [tag], "ollama:test:1"
+                    )
+                    await daemon.store._add_review(
+                        conn, item["item_id"], "tag", tag, "ollama:test:1"
+                    )
+            detail = await daemon.review_item()
+            assert len(detail["suggestions"]) == 20
+            result = await daemon.review_finish(
+                item["item_id"],
+                [suggestion["id"] for suggestion in detail["suggestions"]],
+            )
+            assert result["remaining_tags"]
+            remaining = await daemon.review_item(item_id=item["item_id"])
+            assert len(remaining["suggestions"]) == 7
+            assert (
+                len(
+                    (await daemon.search(remaining["suggestions"][0]["suggestion"]))[
+                        "items"
+                    ]
+                )
+                == 1
+            )
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_face_review_rejects_guild_before_fetching():
+    request = AsyncMock()
+    event = interaction(request)
+    with pytest.raises(app_commands.CheckFailure, match="direct message"):
+        asyncio.run(LibrarianCog.faces.callback(LibrarianCog(), event, True, True))
+    request.assert_not_awaited()
+
+
+def test_face_review_matching_correction_and_restart(daemon, tmp_path):
+    async def run():
+        await daemon.initialize()
+        server = Server(str(tmp_path / "faces.sock"), daemon.operations)
+        await server.start()
+        client = Client({"LibrarianDaemon": str(tmp_path / "faces.sock")})
+        tagger = SimpleNamespace(
+            analyze=AsyncMock(return_value=("test", {"tags": [], "safety": "safe"}))
+        )
+        vision = SimpleNamespace(
+            analyze=lambda path, preview: {
+                "tags": [],
+                "ocr": "",
+                "faces": [{"box": [0.1, 0.1, 0.5, 0.5], "embedding": [1.0, 0.0]}],
+            }
+        )
+
+        async def submit_image(name, nsfw=False):
+            image = io.BytesIO()
+            Image.new("RGB", (50, 50), "blue").save(image, format="PNG")
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as file:
+                file.write(image.getvalue())
+            item = await daemon.submit("file", stage["token"], name, nsfw, {})
+            await daemon.store.process_next()
+            await daemon.store.analyze_next(tagger, vision, daemon.faces)
+            return item
+
+        try:
+            first = await submit_image("first")
+            event = event_for(client)
+            await LibrarianCog.faces.callback(LibrarianCog(), event, False, False)
+            sent = event.followup.send.await_args.kwargs
+            assert not sent.get("ephemeral", False)
+            assert sent["files"][0].filename == "SPOILER_face.jpg"
+            view = sent["view"]
+            unauthorized = event_for(client)
+            unauthorized.user.id = 2
+            assert not await view.interaction_check(unauthorized)
+            assert not await FaceNameModal(view).interaction_check(unauthorized)
+            open_modal = event_for(client)
+            await button(view, "Name or correct").callback(open_modal)
+            modal = open_modal.response.send_modal.await_args.args[0]
+            modal.name._value = "Example Person"
+            await modal.on_submit(event_for(client))
+            assert (await daemon.search("Example Person"))["items"][0]["id"] == first[
+                "item_id"
+            ]
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE analysis_jobs SET status='queued', next_attempt_at=now() WHERE item_id=%s",
+                    (first["item_id"],),
+                )
+            await daemon.store.analyze_next(tagger, vision, daemon.faces)
+            preserved = await daemon.face_review_item(include_assigned=True)
+            assert preserved["face_id"] == view.item["face_id"]
+            assert preserved["status"] == "confirmed"
+            assert preserved["suggested"] == "Example Person"
+
+            vision.analyze = lambda path, preview: {
+                "tags": [],
+                "ocr": "",
+                "faces": [{"box": [0.1, 0.1, 0.5, 0.5], "embedding": [0.5, 0.8660254]}],
+            }
+            uncertain = await submit_image("uncertain")
+            event = event_for(client)
+            await LibrarianCog.faces.callback(LibrarianCog(), event, False, False)
+            uncertain_view = event.followup.send.await_args.kwargs["view"]
+            assert uncertain_view.item["item_id"] == uncertain["item_id"]
+            assert uncertain_view.item["suggested"] == "Example Person"
+            await button(uncertain_view, "Confirm suggestion").callback(
+                event_for(client)
+            )
+            assert uncertain["item_id"] in {
+                row["id"] for row in (await daemon.search("Example Person"))["items"]
+            }
+
+            vision.analyze = lambda path, preview: {
+                "tags": [],
+                "ocr": "",
+                "faces": [{"box": [0.1, 0.1, 0.5, 0.5], "embedding": [1.0, 0.0]}],
+            }
+            second = await submit_image("second", nsfw=True)
+            assert (
+                not (await daemon.face_review_item(include_assigned=True))["item_id"]
+                == second["item_id"]
+            )
+            hidden = await daemon.face_review_item(
+                excluded=[view.item["face_id"], uncertain_view.item["face_id"]],
+                include_nsfw=True,
+                include_assigned=True,
+            )
+            assert hidden["item_id"] == second["item_id"]
+            assert hidden["status"] == "automatic"
+            assert hidden["suggested"] == "Example Person"
+            assert not (await daemon.face_assign(hidden["face_id"], "Other Person"))[
+                "found"
+            ]
+            assert (await daemon.face_assign(hidden["face_id"], "Other Person", True))[
+                "found"
+            ]
+            assert (await daemon.search("Other Person"))["items"] == []
+            assert (await daemon.search("Other Person", True))["items"][0][
+                "id"
+            ] == second["item_id"]
+        finally:
+            await server.close()
+            await daemon.shutdown()
+        await daemon.initialize()
+        try:
+            assert first["item_id"] in {
+                row["id"] for row in (await daemon.search("Example Person"))["items"]
+            }
+            assert (await daemon.search("Other Person", True))["items"][0][
+                "id"
+            ] == second["item_id"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())

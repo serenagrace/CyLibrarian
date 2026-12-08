@@ -18,7 +18,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
-      - name: Install an actual Cynthia release and the sample
+      - name: Install PostgreSQL for integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql
+          echo "$(pg_config --bindir)" >> "$GITHUB_PATH"
+      - name: Install an actual Cynthia release and CyLibrarian
         run: |
           tag="$CYNTHIA_RELEASE_TAG"
           if [ -z "$tag" ]; then
@@ -26,6 +31,7 @@ jobs:
           fi
           gh release view "$tag" --repo serenagrace/cynthia >/dev/null
           python -m pip install "cynthia @ git+https://github.com/serenagrace/cynthia.git@$tag"
+          python -m pip install "cyapi @ git+https://github.com/serenagrace/cyapi.git@v2.0.0"
           python -m pip install -e ".[dev]"
           python -m pip check
       - name: Check formatting

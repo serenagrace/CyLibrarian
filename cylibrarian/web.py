@@ -1,0 +1,372 @@
+"""Private Canalave portal routes hosted by CyAPI."""
+
+import asyncio
+import base64
+import hmac
+import ipaddress
+import json
+import mimetypes
+import os
+import re
+import secrets
+import stat
+import time
+from collections import defaultdict, deque
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from cynthia.utils.ipc import IPCError
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
+
+from .portal_auth import load_credentials, verify_password
+
+PRIVATE_NETWORKS = tuple(
+    ipaddress.ip_network(value)
+    for value in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "fc00::/7",
+        "127.0.0.0/8",
+        "::1/128",
+    )
+)
+COOKIE = "__Secure-canalave"
+ASSETS = Path(__file__).parent / "portal"
+INLINE_TYPES = {
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+}
+SECURITY_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'"
+    ),
+}
+
+
+async def json_body(request):
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        != "application/json"
+    ):
+        raise HTTPException(415)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 8192:
+            raise HTTPException(413)
+    try:
+        value = json.loads(body)
+    except (ValueError, UnicodeError):
+        raise HTTPException(400) from None
+    if not isinstance(value, dict):
+        raise HTTPException(400)
+    return value
+
+
+def create_router(context):
+    router = APIRouter()
+    router.cynthia_web_config_paths = (
+        "canalave.portal_enabled",
+        "canalave.portal_origin",
+        "canalave.portal_networks",
+    )
+    if not context.config.get("canalave.portal_enabled", False):
+        return router
+    origin = context.config.get("canalave.portal_origin", "")
+    try:
+        parsed = urlsplit(origin)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError
+        origin = f"https://{parsed.netloc.lower()}"
+        networks = context.config.get("canalave.portal_networks", [])
+        if not isinstance(networks, list) or not networks:
+            raise ValueError
+        networks = [ipaddress.ip_network(value, strict=True) for value in networks]
+        if any(
+            not any(
+                net.version == allowed.version and net.subnet_of(allowed)
+                for allowed in PRIVATE_NETWORKS
+            )
+            for net in networks
+        ):
+            raise ValueError
+        salt, expected, proxy_key = load_credentials(Path.cwd())
+    except (TypeError, ValueError, KeyError, OSError) as error:
+        raise ValueError(
+            "Invalid or missing private portal configuration or credentials"
+        ) from error
+
+    sessions = {}
+    attempts = defaultdict(deque)
+    hash_slots = asyncio.Semaphore(2)
+    root = Path(context.config.get("canalave.path")).expanduser()
+
+    async def proxy_check(request: Request):
+        try:
+            peer = ipaddress.ip_address(request.client.host)
+        except (ValueError, AttributeError):
+            raise HTTPException(404) from None
+        key = request.headers.get("x-canalave-proxy-key", "")
+        if (
+            request.url.scheme != "https"
+            or request.headers.get("host", "").lower() != parsed.netloc.lower()
+            or not any(peer.version == net.version and peer in net for net in networks)
+            or not hmac.compare_digest(key.encode("utf-8"), proxy_key.encode("ascii"))
+        ):
+            raise HTTPException(404)
+        return str(peer)
+
+    async def session_check(request: Request, peer=Depends(proxy_check)):
+        token = request.cookies.get(COOKIE, "")
+        now = time.monotonic()
+        expiry = sessions.get(token, 0)
+        if expiry <= now:
+            sessions.pop(token, None)
+            raise HTTPException(401)
+        return token
+
+    def check_origin(request):
+        if request.headers.get("origin") != origin:
+            raise HTTPException(403)
+
+    async def call(operation, **arguments):
+        try:
+            return await context.request(
+                "LibrarianDaemon", operation, timeout=15, **arguments
+            )
+        except (IPCError, TimeoutError):
+            raise HTTPException(503, "Canalave is unavailable") from None
+
+    @router.get("/canalave/", dependencies=[Depends(proxy_check)])
+    async def index():
+        return Response(
+            (ASSETS / "index.html").read_bytes(),
+            media_type="text/html",
+            headers=SECURITY_HEADERS,
+        )
+
+    @router.get("/canalave/portal.js", dependencies=[Depends(proxy_check)])
+    async def javascript():
+        return Response(
+            (ASSETS / "portal.js").read_bytes(),
+            media_type="text/javascript",
+            headers=SECURITY_HEADERS,
+        )
+
+    @router.get("/canalave/portal.css", dependencies=[Depends(proxy_check)])
+    async def stylesheet():
+        return Response(
+            (ASSETS / "portal.css").read_bytes(),
+            media_type="text/css",
+            headers=SECURITY_HEADERS,
+        )
+
+    @router.post("/canalave/api/login")
+    async def login(request: Request, peer=Depends(proxy_check)):
+        check_origin(request)
+        body = await json_body(request)
+        now = time.monotonic()
+        for address in list(attempts):
+            while attempts[address] and attempts[address][0] <= now - 300:
+                attempts[address].popleft()
+            if not attempts[address]:
+                del attempts[address]
+        if len(attempts) >= 4096 and peer not in attempts:
+            raise HTTPException(429)
+        history = attempts[peer]
+        if len(history) >= 5:
+            raise HTTPException(429)
+        history.append(now)
+        async with hash_slots:
+            valid = await asyncio.to_thread(
+                verify_password, body.get("password"), salt, expected
+            )
+        if not valid:
+            raise HTTPException(401, "Invalid login")
+        attempts.pop(peer, None)
+        for token, expiry in list(sessions.items()):
+            if expiry <= now:
+                del sessions[token]
+        if len(sessions) >= 256:
+            raise HTTPException(503)
+        sessions.pop(request.cookies.get(COOKIE, ""), None)
+        token = secrets.token_urlsafe(32)
+        sessions[token] = now + 12 * 60 * 60
+        response = Response(status_code=204, headers=SECURITY_HEADERS)
+        response.set_cookie(
+            COOKIE,
+            token,
+            max_age=12 * 60 * 60,
+            secure=True,
+            httponly=True,
+            samesite="strict",
+            path="/canalave",
+        )
+        return response
+
+    @router.post("/canalave/api/logout")
+    async def logout(request: Request, token=Depends(session_check)):
+        check_origin(request)
+        sessions.pop(token, None)
+        response = Response(status_code=204, headers=SECURITY_HEADERS)
+        response.delete_cookie(
+            COOKIE, secure=True, httponly=True, samesite="strict", path="/canalave"
+        )
+        return response
+
+    async def rpc(request, operation, keys, token):
+        check_origin(request)
+        body = await json_body(request)
+        if set(body) - set(keys):
+            raise HTTPException(400)
+        result = await call(operation, **body)
+        if operation == "portal_item":
+            result.pop("sha256", None)
+        if (
+            operation in {"review_item", "face_review_item"}
+            and result.get("preview") is not None
+        ):
+            result["preview"] = base64.b64encode(result["preview"]).decode("ascii")
+        return Response(
+            json.dumps(result, ensure_ascii=False),
+            media_type="application/json",
+            headers=SECURITY_HEADERS,
+        )
+
+    operations = {
+        "browse": ("portal_list", ("query", "offset", "include_nsfw")),
+        "item": ("portal_item", ("item_id", "include_nsfw")),
+        "status": ("ingest_status", ()),
+        "ingest": ("ingest_state", ("state",)),
+        "retry": ("ingest_retry", ("job_id",)),
+        "review": ("review_item", ("item_id", "excluded", "include_nsfw")),
+        "accept": ("review_accept", ("item_id", "review_id", "include_nsfw")),
+        "finish": ("review_finish", ("item_id", "review_ids", "include_nsfw")),
+        "tag": ("review_add_tag", ("item_id", "tag_name", "include_nsfw")),
+        "classify": ("review_classify", ("item_id", "nsfw", "include_nsfw")),
+        "face": ("face_review_item", ("excluded", "include_nsfw", "include_assigned")),
+        "face-assign": ("face_assign", ("face_id", "name", "include_nsfw")),
+        "similar": ("similar", ("item_id", "include_nsfw")),
+    }
+
+    def route_for(operation, keys):
+        async def handler(request: Request, token=Depends(session_check)):
+            return await rpc(request, operation, keys, token)
+
+        return handler
+
+    for path, (operation, keys) in operations.items():
+        router.add_api_route(
+            f"/canalave/api/{path}", route_for(operation, keys), methods=["POST"]
+        )
+
+    @router.get("/canalave/media/{item_id}")
+    async def media(
+        item_id: str,
+        request: Request,
+        include_nsfw: bool = False,
+        token=Depends(session_check),
+    ):
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", item_id):
+            raise HTTPException(404)
+        item = await call("portal_blob", item_id=item_id, include_nsfw=include_nsfw)
+        digest = item.get("sha256")
+        if (
+            not item.get("found")
+            or not item.get("archived")
+            or item.get("kind") != "file"
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise HTTPException(404)
+        path = root / "blobs" / digest[:2] / digest
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                os.close(fd)
+                raise HTTPException(404)
+        except OSError:
+            raise HTTPException(404) from None
+        start, end = 0, info.st_size - 1
+        range_header = request.headers.get("range")
+        if range_header:
+            match = (
+                re.fullmatch(r"bytes=(\d*)-(\d*)", range_header)
+                if len(range_header) <= 128
+                else None
+            )
+            if not match or (not match[1] and not match[2]) or info.st_size == 0:
+                os.close(fd)
+                raise HTTPException(
+                    416, headers={"Content-Range": f"bytes */{info.st_size}"}
+                )
+            if not match[1]:
+                length = int(match[2])
+                start = max(0, info.st_size - length)
+            else:
+                start = int(match[1])
+                if match[2]:
+                    end = min(end, int(match[2]))
+            if start > end:
+                os.close(fd)
+                raise HTTPException(
+                    416, headers={"Content-Range": f"bytes */{info.st_size}"}
+                )
+        media_type = mimetypes.guess_type(item["name"])[0] or "application/octet-stream"
+        inline = media_type in INLINE_TYPES
+        if not inline:
+            media_type = "application/octet-stream"
+        headers = {
+            **SECURITY_HEADERS,
+            "Content-Disposition": (
+                "inline" if inline else 'attachment; filename="canalave-download"'
+            ),
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(max(0, end - start + 1)),
+        }
+        if range_header:
+            headers["Content-Range"] = f"bytes {start}-{end}/{info.st_size}"
+
+        async def stream():
+            with os.fdopen(fd, "rb") as file:
+                file.seek(start)
+                remaining = end - start + 1
+                while remaining > 0:
+                    chunk = await asyncio.to_thread(
+                        file.read, min(256 * 1024, remaining)
+                    )
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+
+        return StreamingResponse(
+            stream(),
+            status_code=206 if range_header else 200,
+            media_type=media_type,
+            headers=headers,
+        )
+
+    return router

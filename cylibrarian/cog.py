@@ -1,0 +1,418 @@
+"""Owner-only Discord interface for Canalave."""
+
+import asyncio
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import aiohttp
+import discord
+from cynthia.utils.auth import is_owner
+from cynthia.utils.embeds import make_embed
+from cynthia.utils.ipc import IPCError
+from discord import app_commands
+from discord.ext import commands
+
+from .review import FaceReviewView, ReviewView, face_message, review_message
+
+
+async def request(interaction, operation, **arguments):
+    try:
+        return await interaction.client.dman.request(
+            "LibrarianDaemon", operation, timeout=15, **arguments
+        )
+    except (IPCError, TimeoutError) as error:
+        raise app_commands.CheckFailure(
+            "Canalave is unavailable or the request timed out; its outcome may be uncertain."
+        ) from error
+
+
+def provenance(interaction):
+    return {
+        "interaction_id": str(interaction.id),
+        "user_id": str(interaction.user.id),
+        "channel_id": str(interaction.channel_id) if interaction.channel_id else None,
+        "guild_id": str(interaction.guild_id) if interaction.guild_id else None,
+    }
+
+
+async def respond(interaction, title, description):
+    await interaction.followup.send(
+        embed=make_embed(title, description),
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+class LibrarianCog(commands.Cog):
+    library = app_commands.Group(
+        name="library", description="Review and manage Canalave."
+    )
+
+    async def submit(self, interaction, kind, value, name, nsfw):
+        result = await request(
+            interaction,
+            "submit",
+            kind=kind,
+            value=value,
+            item_name=name,
+            nsfw=nsfw,
+            provenance=provenance(interaction),
+        )
+        message = f"Job `{result['job_id']}` queued."
+        if kind == "url":
+            message = (
+                f"Job `{result['job_id']}` recorded. "
+                "Website capture is not implemented; the page is not archived."
+            )
+        await respond(interaction, "Canalave", message)
+
+    @app_commands.command(name="canalave_text", description="Queue text for Canalave.")
+    @is_owner()
+    async def text(
+        self,
+        interaction: discord.Interaction,
+        text: app_commands.Range[str, 1, 2000],
+        nsfw: bool = False,
+    ):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        await self.submit(interaction, "text", text, "Text submission", nsfw)
+
+    @app_commands.command(
+        name="canalave_url", description="Record a URL for later capture."
+    )
+    @is_owner()
+    async def url(
+        self,
+        interaction: discord.Interaction,
+        url: app_commands.Range[str, 1, 2000],
+        nsfw: bool = False,
+    ):
+        try:
+            parsed = urlsplit(url)
+        except ValueError as error:
+            raise app_commands.CheckFailure("Provide a valid HTTP(S) URL.") from error
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+        ):
+            raise app_commands.CheckFailure(
+                "Provide an HTTP(S) URL without credentials."
+            )
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        await self.submit(interaction, "url", url, url, nsfw)
+
+    @app_commands.command(
+        name="canalave_file", description="Queue a file for Canalave."
+    )
+    @is_owner()
+    async def file(
+        self,
+        interaction: discord.Interaction,
+        file: discord.Attachment,
+        nsfw: bool = False,
+    ):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        url = urlsplit(file.url)
+        if url.scheme != "https" or url.hostname not in {
+            "cdn.discordapp.com",
+            "media.discordapp.net",
+        }:
+            raise app_commands.CheckFailure("Unsupported Discord attachment URL.")
+        stage = await request(interaction, "prepare_upload")
+        path = Path(stage["path"])
+        try:
+            timeout = aiohttp.ClientTimeout(total=600)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(file.url, allow_redirects=False) as response:
+                    if response.status != 200:
+                        raise ValueError("Attachment download failed")
+                    size = 0
+                    with path.open("wb") as target:
+                        async for chunk in response.content.iter_chunked(1024 * 1024):
+                            size += len(chunk)
+                            if size > file.size:
+                                raise ValueError(
+                                    "Attachment exceeded its declared size"
+                                )
+                            target.write(chunk)
+                        target.flush()
+                        os.fsync(target.fileno())
+                    if size != file.size:
+                        raise ValueError("Attachment download was incomplete")
+        except (
+            aiohttp.ClientError,
+            OSError,
+            ValueError,
+            asyncio.TimeoutError,
+        ) as error:
+            path.unlink(missing_ok=True)
+            raise app_commands.CheckFailure(
+                "Could not save the Discord attachment."
+            ) from error
+        await self.submit(interaction, "file", stage["token"], file.filename, nsfw)
+
+    @app_commands.command(name="canalave_search", description="Search Canalave.")
+    @is_owner()
+    async def search(
+        self,
+        interaction: discord.Interaction,
+        query: app_commands.Range[str, 1, 200],
+        include_nsfw: bool = False,
+    ):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(
+            interaction, "search", query=query, include_nsfw=include_nsfw
+        )
+        lines = []
+        for item in result["items"]:
+            name = discord.utils.escape_markdown(item["name"].replace("\n", " "))[:200]
+            state = "archived" if item["archived_at"] else "not archived"
+            classification = ", NSFW" if item["classification"] == "nsfw" else ""
+            lines.append(
+                f"`{item['id']}` {name} ({item['kind']}, {state}{classification})"
+            )
+        await respond(interaction, "Canalave search", "\n".join(lines) or "No results.")
+
+    @app_commands.command(name="canalave_status", description="Check an ingest job.")
+    @is_owner()
+    async def status(self, interaction: discord.Interaction, job_id: str):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(interaction, "job_status", job_id=job_id)
+        await respond(interaction, "Canalave job", result["status"])
+
+    @library.command(
+        name="ingest_status", description="Show ingest and analysis progress."
+    )
+    @is_owner()
+    async def ingest_status(self, interaction: discord.Interaction):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(interaction, "ingest_status")
+        jobs = (
+            ", ".join(
+                f"{key}: {value}" for key, value in sorted(result["jobs"].items())
+            )
+            or "none"
+        )
+        analysis = (
+            ", ".join(
+                f"{key}: {value}" for key, value in sorted(result["analysis"].items())
+            )
+            or "none"
+        )
+        average = result["average_seconds"]
+        faces = (
+            ", ".join(
+                f"{key}: {value}" for key, value in sorted(result["faces"].items())
+            )
+            or "none"
+        )
+        lines = [
+            f"State: {result['state']}.",
+            f"Inbox jobs: {jobs}.",
+            f"Files archived from inbox: {result['files_processed']}.",
+            f"Analysis jobs: {analysis}.",
+            f"Face review: {faces}.",
+            (
+                f"Average image analysis: {average:.1f} seconds."
+                if average is not None
+                else "No image analysis completed yet."
+            ),
+        ]
+        if result["tags"]:
+            lines.append(
+                "Recent tags: "
+                + ", ".join(
+                    discord.utils.escape_markdown(tag) for tag in result["tags"]
+                )
+            )
+        for job in result["recent_jobs"]:
+            name = discord.utils.escape_markdown(job["name"].replace("\n", " ")[:150])
+            lines.append(
+                f"`{job['id']}` {name}: {job['status']} ({job['processed']} files)."
+            )
+            if job["error"]:
+                lines.append(job["error"])
+        await respond(interaction, "Canalave ingest", "\n".join(lines))
+
+    async def change_ingest_state(self, interaction, state):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        await request(interaction, "ingest_state", state=state)
+        await respond(interaction, "Canalave ingest", f"Ingest is {state}.")
+
+    @library.command(
+        name="ingest_pause", description="Pause ingest at a safe checkpoint."
+    )
+    @is_owner()
+    async def ingest_pause(self, interaction: discord.Interaction):
+        await self.change_ingest_state(interaction, "paused")
+
+    @library.command(
+        name="ingest_stop", description="Stop ingest and retain unfinished jobs."
+    )
+    @is_owner()
+    async def ingest_stop(self, interaction: discord.Interaction):
+        await self.change_ingest_state(interaction, "stopped")
+
+    @library.command(name="ingest_resume", description="Resume retained ingest jobs.")
+    @is_owner()
+    async def ingest_resume(self, interaction: discord.Interaction):
+        await self.change_ingest_state(interaction, "running")
+
+    @library.command(name="ingest_retry", description="Retry a failed inbox job.")
+    @is_owner()
+    async def ingest_retry(self, interaction: discord.Interaction, job_id: str):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(interaction, "ingest_retry", job_id=job_id)
+        await respond(
+            interaction,
+            "Canalave ingest",
+            "Job queued." if result["found"] else "Failed job not found.",
+        )
+
+    @library.command(name="review", description="Review suggestions with previews.")
+    @is_owner()
+    async def review(
+        self, interaction: discord.Interaction, include_nsfw: bool = False
+    ):
+        if interaction.guild_id is not None:
+            raise app_commands.CheckFailure("Use Canalave review in a direct message.")
+        await interaction.response.defer(thinking=True)
+        item = await request(
+            interaction,
+            "review_item",
+            item_id=None,
+            excluded=[],
+            include_nsfw=include_nsfw,
+        )
+        if not item["found"]:
+            await interaction.followup.send(
+                embed=make_embed("Canalave review", "No items awaiting review."),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        embed, attachments = review_message(item)
+        await interaction.followup.send(
+            embed=embed,
+            files=attachments,
+            view=ReviewView(request, item, include_nsfw),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @library.command(name="faces", description="Review and name detected faces.")
+    @is_owner()
+    async def faces(
+        self,
+        interaction: discord.Interaction,
+        include_nsfw: bool = False,
+        include_assigned: bool = False,
+    ):
+        if interaction.guild_id is not None:
+            raise app_commands.CheckFailure(
+                "Use Canalave face review in a direct message."
+            )
+        await interaction.response.defer(thinking=True)
+        item = await request(
+            interaction,
+            "face_review_item",
+            excluded=[],
+            include_nsfw=include_nsfw,
+            include_assigned=include_assigned,
+        )
+        if not item["found"]:
+            await interaction.followup.send(
+                embed=make_embed("Face review", "No faces awaiting review."),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        embed, attachments = face_message(item)
+        await interaction.followup.send(
+            embed=embed,
+            files=attachments,
+            view=FaceReviewView(request, item, include_nsfw, include_assigned),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @library.command(name="similar", description="Find possibly similar photos.")
+    @is_owner()
+    async def similar(
+        self, interaction: discord.Interaction, item_id: str, include_nsfw: bool = False
+    ):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(
+            interaction, "similar", item_id=item_id, include_nsfw=include_nsfw
+        )
+        if not result["found"]:
+            await respond(
+                interaction, "Similar photos", "Photo not found or not analyzed."
+            )
+            return
+        lines = []
+        for item in result["items"]:
+            name = discord.utils.escape_markdown(item["name"].replace("\n", " ")[:150])
+            timing = ", close capture time" if item["near_time"] else ""
+            lines.append(
+                f"`{item['id']}` {name} (hash distance {item['distance']}{timing})"
+            )
+        await respond(
+            interaction,
+            "Possible similar photos",
+            "\n".join(lines)
+            or "No matches found. Results are suggestions, not confirmed groups.",
+        )
+
+    @library.command(name="resolve", description="Accept or reject a suggested tag.")
+    @is_owner()
+    async def resolve(
+        self, interaction: discord.Interaction, review_id: int, accept: bool
+    ):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(
+            interaction, "resolve_tag", review_id=review_id, accept=accept
+        )
+        await respond(
+            interaction,
+            "Canalave review",
+            "Decision saved." if result["found"] else "Pending tag review not found.",
+        )
+
+    @library.command(name="classify", description="Set an item's NSFW classification.")
+    @is_owner()
+    async def classify(
+        self, interaction: discord.Interaction, item_id: str, nsfw: bool
+    ):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(interaction, "classify", item_id=item_id, nsfw=nsfw)
+        await respond(
+            interaction,
+            "Canalave classification",
+            "Decision saved." if result["found"] else "Item not found.",
+        )
+
+    @library.command(
+        name="tags", description="Inspect an item's tags and analysis status."
+    )
+    @is_owner()
+    async def tags(
+        self, interaction: discord.Interaction, item_id: str, include_nsfw: bool = False
+    ):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(
+            interaction, "item_tags", item_id=item_id, include_nsfw=include_nsfw
+        )
+        if not result["found"]:
+            await respond(interaction, "Canalave tags", "Item not found.")
+            return
+        lines = [f"Analysis: {result['status'] or 'not queued'}."]
+        if result["error"]:
+            lines.append(result["error"])
+        for tag in result["tags"][:20]:
+            name = discord.utils.escape_markdown(tag["name"])
+            source = discord.utils.escape_markdown(tag["source"])
+            lines.append(f"**{name}** ({source})")
+        await respond(interaction, "Canalave tags", "\n".join(lines))
+
+
+async def setup(bot):
+    await bot.add_cog(LibrarianCog())

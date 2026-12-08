@@ -1,1 +1,0 @@
-"""Minimal Cynthia plugin example."""

@@ -3,26 +3,34 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cynthia-sample"
-version = "1.0.1"
-description = "Minimal daemon and cog example for Cynthia"
+name = "cylibrarian"
+version = "1.0.0"
+description = "All purpose archivist plugin for Cynthia."
 readme = "README.md"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 requires-python = ">=3.11,<3.12"
-dependencies = ["cynthia>=2,<3"]
+dependencies = ["cynthia>=2.1,<3", "fastapi", "psycopg[binary]>=3.1,<4", "aiohttp>=3.9", "Pillow>=11,<13", "pillow-heif>=0.21,<2", "opencv-python-headless>=4.10,<5"]
 
 [project.optional-dependencies]
-dev = ["pytest", "black", "isort", "pre-commit"]
+dev = ["pytest", "black", "isort", "pre-commit", "httpx"]
 
 [tool.cynthia.plugin]
 api = 1
-name = "sample"
-daemons = ["cynthia_sample.daemon:SampleDaemon"]
-cogs = ["cynthia_sample.cog"]
+name = "cylibrarian"
+requires = ["cyapi"]
+dependency_repositories = { cyapi = "serenagrace/cyapi" }
+daemons = ["cylibrarian.daemon:LibrarianDaemon"]
+cogs = ["cylibrarian.cog"]
+web = ["cylibrarian.web:create_router"]
+config_defaults = '{"canalave": {"path": "/raidarchive/canalave", "postgres_user": "", "text_model": "llama3.2:3b", "image_model": "qwen2.5vl:7b", "second_image_model": "gemma3:4b", "analysis_threads": 2, "portal_enabled": false, "portal_origin": "", "portal_networks": []}}'
+config_schema = '{"canalave.path": "string", "canalave.postgres_user": "string", "canalave.text_model": "string", "canalave.image_model": "string", "canalave.second_image_model": "string", "canalave.analysis_threads": "integer", "canalave.portal_enabled": "boolean", "canalave.portal_origin": "string", "canalave.portal_networks": "array"}'
 
 [tool.setuptools.packages.find]
-include = ["cynthia_sample*"]
+include = ["cylibrarian*"]
+
+[tool.setuptools.package-data]
+cylibrarian = ["portal/*.html", "portal/*.js", "portal/*.css"]
 
 [tool.isort]
 profile = "black"

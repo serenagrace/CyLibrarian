@@ -8,3 +8,6 @@ build/
 dist/
 .env
 .env.*
+canalave/
+canalave-portal-auth.json
+canalave-portal-proxy.conf

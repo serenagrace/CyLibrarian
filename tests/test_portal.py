@@ -1,0 +1,499 @@
+import asyncio
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+from types import SimpleNamespace
+
+import aiohttp
+import httpx
+import pytest
+from cyapi.web import WebHost
+from cynthia.utils.config import Config
+from cynthia.utils.ipc import Client, Server
+from PIL import Image
+from test_canalave import daemon
+
+from cylibrarian.portal_auth import create_credentials, load_credentials
+from cylibrarian.web import create_router
+
+ORIGIN = "https://canalave.test"
+PASSWORD = "synthetic-password-for-test"
+
+
+def portal_config(root, networks=None):
+    return Config(
+        {
+            "canalave": {
+                "path": str(root),
+                "portal_enabled": True,
+                "portal_origin": ORIGIN,
+                "portal_networks": networks or ["192.168.20.0/24"],
+            }
+        }
+    )
+
+
+def test_portal_disabled_or_misconfigured_is_fail_closed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert not create_router(SimpleNamespace(config=Config({}))).routes
+    with pytest.raises(ValueError, match="configuration"):
+        create_router(SimpleNamespace(config=portal_config(tmp_path)))
+    create_credentials(tmp_path, PASSWORD)
+    with pytest.raises(FileExistsError):
+        create_credentials(tmp_path, "another-synthetic-password")
+    with pytest.raises(ValueError, match="configuration"):
+        create_router(SimpleNamespace(config=portal_config(tmp_path, ["0.0.0.0/0"])))
+    (tmp_path / "canalave-portal-auth.json").chmod(0o644)
+    with pytest.raises(ValueError, match="configuration"):
+        create_router(SimpleNamespace(config=portal_config(tmp_path)))
+
+
+def test_credential_setup_refuses_unignored_git_files(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    with pytest.raises(RuntimeError, match="ignored and untracked"):
+        create_credentials(tmp_path, PASSWORD)
+    assert not (tmp_path / "canalave-portal-auth.json").exists()
+    (tmp_path / ".git" / "info" / "exclude").write_text(
+        "/canalave-portal-auth.json\n/canalave-portal-proxy.conf\n"
+    )
+    create_credentials(tmp_path, PASSWORD)
+    assert (tmp_path / "canalave-portal-auth.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_portal_login_limits_failed_attempts(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    create_credentials(tmp_path, PASSWORD)
+    _, _, key = load_credentials(tmp_path)
+
+    async def run():
+        host = WebHost([8123])
+        context = SimpleNamespace(config=portal_config(tmp_path))
+        host.register_exports("cylibrarian", ["cylibrarian.web:create_router"], context)
+        app = host._servers[8123].config.app
+        transport = httpx.ASGITransport(app=app, client=("192.168.20.8", 5000))
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=ORIGIN,
+            headers={"x-canalave-proxy-key": key, "origin": ORIGIN},
+        ) as client:
+            for _ in range(5):
+                assert (
+                    await client.post("/canalave/api/login", json={"password": "wrong"})
+                ).status_code == 401
+            assert (
+                await client.post("/canalave/api/login", json={"password": PASSWORD})
+            ).status_code == 429
+
+    asyncio.run(run())
+
+
+def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    create_credentials(tmp_path, PASSWORD)
+    _, _, key = load_credentials(tmp_path)
+
+    async def run():
+        await daemon.initialize()
+        server = Server(str(tmp_path / "portal.sock"), daemon.operations)
+        await server.start()
+        ipc = Client({"LibrarianDaemon": str(tmp_path / "portal.sock")})
+        context = SimpleNamespace(
+            config=portal_config(daemon.root), request=ipc.request
+        )
+        host = WebHost([8123])
+        host.register_exports("cylibrarian", ["cylibrarian.web:create_router"], context)
+        app = host._servers[8123].config.app
+        transport = httpx.ASGITransport(app=app, client=("192.168.20.5", 5000))
+        headers = {"x-canalave-proxy-key": key, "origin": ORIGIN}
+        try:
+            data = io.BytesIO()
+            Image.new("RGB", (20, 20), "blue").save(data, format="PNG")
+
+            async def submit(name, nsfw):
+                stage = await daemon.prepare_upload()
+                with open(stage["path"], "wb") as file:
+                    file.write(data.getvalue())
+                item = await daemon.submit("file", stage["token"], name, nsfw, {})
+                await daemon.store.process_next()
+                return item
+
+            visible = await submit("visible.png", False)
+            hidden = await submit("hidden.png", True)
+            tagger = SimpleNamespace(
+                analyze=lambda *args: asyncio.sleep(
+                    0,
+                    result=(
+                        "test",
+                        {
+                            "tags": [{"name": "garden", "confidence": "medium"}],
+                            "safety": "uncertain",
+                        },
+                    ),
+                )
+            )
+            await daemon.store.analyze_next(tagger)
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO metadata (item_id,namespace,key,value,source)
+                       VALUES (%s,'ocr','text',%s::jsonb,'test')""",
+                    (visible["item_id"], json.dumps("synthetic archive words")),
+                )
+                await conn.execute(
+                    """INSERT INTO metadata (item_id,namespace,key,value,source)
+                       VALUES (%s,'google_photos','sidecar',%s::jsonb,'test')""",
+                    (visible["item_id"], json.dumps({"description": "x" * 5000})),
+                )
+                await daemon.faces.record(
+                    conn,
+                    visible["item_id"],
+                    [{"box": [0.1, 0.1, 0.5, 0.5], "embedding": [1.0, 0.0]}],
+                )
+            async with httpx.AsyncClient(
+                transport=transport, base_url=ORIGIN, headers=headers
+            ) as client:
+                assert (
+                    await client.get(
+                        "/canalave/", headers={"x-canalave-proxy-key": "wrong"}
+                    )
+                ).status_code == 404
+                assert (
+                    await client.post("/canalave/api/browse", json={})
+                ).status_code == 401
+                assert (
+                    await client.post(
+                        "/canalave/api/login",
+                        json={"password": PASSWORD},
+                        headers={"origin": "https://evil.test"},
+                    )
+                ).status_code == 403
+                assert (
+                    await client.post("/canalave/api/login", json={"password": "wrong"})
+                ).status_code == 401
+                login = await client.post(
+                    "/canalave/api/login", json={"password": PASSWORD}
+                )
+                assert login.status_code == 204
+                cookie = login.headers["set-cookie"]
+                assert (
+                    "Secure" in cookie
+                    and "HttpOnly" in cookie
+                    and "SameSite=strict" in cookie
+                )
+                page = await client.get("/canalave/")
+                assert (
+                    page.status_code == 200
+                    and "frame-ancestors 'none'"
+                    in page.headers["content-security-policy"]
+                )
+                assert (await client.get("/canalave/portal.js")).status_code == 200
+                result = await client.post(
+                    "/canalave/api/browse", json={"query": "synthetic archive"}
+                )
+                assert [row["id"] for row in result.json()["items"]] == [
+                    visible["item_id"]
+                ]
+                all_items = (await client.post("/canalave/api/browse", json={})).json()[
+                    "items"
+                ]
+                assert [row["id"] for row in all_items] == [visible["item_id"]]
+                detail = (
+                    await client.post(
+                        "/canalave/api/item", json={"item_id": visible["item_id"]}
+                    )
+                ).json()
+                assert detail["found"] and "sha256" not in detail
+                assert any(
+                    entry["namespace"] == "ocr"
+                    and entry["value"] == '"synthetic archive words"'
+                    for entry in detail["metadata"]
+                )
+                assert any(
+                    entry["namespace"] == "google_photos" and entry["truncated"]
+                    for entry in detail["metadata"]
+                )
+                assert (
+                    await client.get(f"/canalave/media/{hidden['item_id']}")
+                ).status_code == 404
+                image = await client.get(f"/canalave/media/{visible['item_id']}")
+                assert image.content == data.getvalue()
+                assert image.headers["cache-control"] == "no-store"
+                part = await client.get(
+                    f"/canalave/media/{visible['item_id']}",
+                    headers={"range": "bytes=0-9"},
+                )
+                assert part.status_code == 206 and part.content == data.getvalue()[:10]
+                assert (
+                    await client.get(
+                        f"/canalave/media/{hidden['item_id']}?include_nsfw=true"
+                    )
+                ).content == data.getvalue()
+                review = (
+                    await client.post("/canalave/api/review", json={"excluded": []})
+                ).json()
+                assert review["item_id"] == visible["item_id"] and review["preview"]
+                assert (
+                    await client.post(
+                        "/canalave/api/accept",
+                        json={
+                            "item_id": review["item_id"],
+                            "review_id": review["suggestions"][0]["id"],
+                        },
+                    )
+                ).json()["found"]
+                face = (
+                    await client.post("/canalave/api/face", json={"excluded": []})
+                ).json()
+                assert face["item_id"] == visible["item_id"] and face["preview"]
+                assert (
+                    await client.post(
+                        "/canalave/api/face-assign",
+                        json={"face_id": face["face_id"], "name": "Example Person"},
+                    )
+                ).json()["found"]
+                assert (
+                    await client.post(
+                        "/canalave/api/browse", json={"query": "Example Person"}
+                    )
+                ).json()["items"][0]["id"] == visible["item_id"]
+                assert (
+                    await client.post(
+                        "/canalave/api/ingest",
+                        json={"state": "paused"},
+                        headers={"origin": "https://evil.test"},
+                    )
+                ).status_code == 403
+                assert (await daemon.inbox.state()) == "running"
+                assert (
+                    await client.post("/canalave/api/ingest", json={"state": "paused"})
+                ).status_code == 200
+                assert (await daemon.inbox.state()) == "paused"
+                assert (await client.post("/canalave/api/logout")).status_code == 204
+                assert (
+                    await client.get(f"/canalave/media/{visible['item_id']}")
+                ).status_code == 401
+            public = httpx.ASGITransport(app=app, client=("8.8.8.8", 5000))
+            async with httpx.AsyncClient(
+                transport=public, base_url=ORIGIN, headers=headers
+            ) as client:
+                assert (await client.get("/canalave/")).status_code == 404
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://canalave.test", headers=headers
+            ) as client:
+                assert (await client.get("/canalave/")).status_code == 404
+        finally:
+            await server.close()
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
+    if not shutil.which("nginx") or not shutil.which("openssl"):
+        pytest.skip("nginx and openssl are required")
+    monkeypatch.chdir(tmp_path)
+    create_credentials(tmp_path, PASSWORD)
+
+    def unused_port():
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    upstream, tls_port = unused_port(), unused_port()
+    while upstream == tls_port:
+        tls_port = unused_port()
+    cert, key = tmp_path / "test-cert.pem", tmp_path / "test-key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    config = tmp_path / "nginx.conf"
+    config.write_text(f"""
+        daemon off;
+        pid {tmp_path / 'nginx.pid'};
+        error_log {tmp_path / 'nginx-error.log'} warn;
+        events {{ worker_connections 32; }}
+        http {{
+            access_log off;
+            server {{
+                listen 127.0.0.1:{tls_port} ssl;
+                ssl_certificate {cert};
+                ssl_certificate_key {key};
+                location ^~ /canalave/ {{
+                    include {tmp_path / 'canalave-portal-proxy.conf'};
+                    proxy_set_header Host $http_host;
+                    proxy_set_header X-Forwarded-Proto https;
+                    proxy_set_header X-Forwarded-For $remote_addr;
+                    proxy_pass http://127.0.0.1:{upstream};
+                }}
+            }}
+        }}
+        """)
+
+    async def run():
+        origin = f"https://localhost:{tls_port}"
+        context = SimpleNamespace(
+            config=Config(
+                {
+                    "canalave": {
+                        "path": str(tmp_path),
+                        "portal_enabled": True,
+                        "portal_origin": origin,
+                        "portal_networks": ["127.0.0.0/8"],
+                    }
+                }
+            ),
+            request=lambda *args, **kwargs: asyncio.sleep(
+                0, result={"items": [], "more": False}
+            ),
+        )
+        host = WebHost([upstream])
+        host.register_exports("cylibrarian", ["cylibrarian.web:create_router"], context)
+        await host.start()
+        nginx = subprocess.Popen(
+            ["nginx", "-c", str(config), "-p", str(tmp_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            async with httpx.AsyncClient(
+                base_url=origin, verify=False, trust_env=False
+            ) as client:
+                for _ in range(50):
+                    try:
+                        page = await client.get("/canalave/")
+                        break
+                    except httpx.ConnectError:
+                        await asyncio.sleep(0.1)
+                assert page.status_code == 200
+                assert (
+                    await client.post(
+                        "/canalave/api/login",
+                        json={"password": PASSWORD},
+                        headers={"Origin": origin},
+                    )
+                ).status_code == 204
+                result = await client.post(
+                    "/canalave/api/browse", json={}, headers={"Origin": origin}
+                )
+                assert result.status_code == 200 and result.json()["items"] == []
+            chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+            if chromium:
+                browser = subprocess.Popen(
+                    [
+                        chromium,
+                        "--headless",
+                        "--disable-gpu",
+                        "--ignore-certificate-errors",
+                        "--no-first-run",
+                        "--proxy-server=direct://",
+                        "--proxy-bypass-list=*",
+                        "--remote-debugging-port=0",
+                        f"--user-data-dir={tmp_path / 'browser-profile'}",
+                        "about:blank",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                try:
+                    port_file = tmp_path / "browser-profile" / "DevToolsActivePort"
+                    for _ in range(100):
+                        if port_file.exists():
+                            break
+                        if browser.poll() is not None:
+                            raise AssertionError(
+                                "Synthetic browser exited before startup"
+                            )
+                        await asyncio.sleep(0.1)
+                    port = int(port_file.read_text().splitlines()[0])
+                    async with aiohttp.ClientSession(trust_env=False) as session:
+                        async with session.get(
+                            f"http://127.0.0.1:{port}/json/list"
+                        ) as response:
+                            pages = await response.json()
+                        async with session.ws_connect(
+                            pages[0]["webSocketDebuggerUrl"]
+                        ) as ws:
+                            sequence = 0
+
+                            async def command(method, **params):
+                                nonlocal sequence
+                                sequence += 1
+                                ident = sequence
+                                await ws.send_json(
+                                    {"id": ident, "method": method, "params": params}
+                                )
+                                while True:
+                                    reply = await ws.receive_json(timeout=10)
+                                    if reply.get("id") == ident:
+                                        assert "error" not in reply
+                                        return reply.get("result", {})
+
+                            async def evaluate(expression):
+                                result = await command(
+                                    "Runtime.evaluate",
+                                    expression=expression,
+                                    returnByValue=True,
+                                )
+                                assert "exceptionDetails" not in result
+                                return result["result"].get("value")
+
+                            await command("Page.navigate", url=origin + "/canalave/")
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.readyState === 'complete' && "
+                                    "Boolean(document.querySelector('#login-form'))"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            await evaluate(
+                                "document.querySelector('#password').value = "
+                                + json.dumps(PASSWORD)
+                                + "; document.querySelector('#login-form').requestSubmit();"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "!document.querySelector('#app').hidden && "
+                                    "document.querySelector('#results').textContent.includes('No items found.')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                state = await evaluate(
+                                    "document.querySelector('#message').textContent"
+                                )
+                                raise AssertionError(
+                                    f"Browser did not render archive: {state}"
+                                )
+                finally:
+                    browser.terminate()
+                    try:
+                        await asyncio.to_thread(browser.wait, 10)
+                    except subprocess.TimeoutExpired:
+                        browser.kill()
+                        await asyncio.to_thread(browser.wait, 10)
+        finally:
+            nginx.terminate()
+            await asyncio.to_thread(nginx.wait, 10)
+            await host.close()
+
+    asyncio.run(run())

@@ -1,0 +1,510 @@
+"""Local inbox and streaming archive ingestion."""
+
+import asyncio
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tarfile
+import time
+import uuid
+from pathlib import Path, PurePosixPath
+
+from .store import sync_directory
+
+IMAGE_SUFFIXES = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".heif",
+    ".avif",
+}
+VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".3gp"}
+
+
+def fingerprint(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def in_use(path):
+    if not shutil.which("fuser"):
+        return False
+    try:
+        result = subprocess.run(
+            ["fuser", "-s", "--", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+
+
+class TarStream:
+    def __init__(self, source):
+        self.source = source
+        self.tail = b""
+
+    def read(self, size=-1):
+        data = self.source.read(size)
+        self.tail = (self.tail + data)[-1024:]
+        return data
+
+
+class Inbox:
+    def __init__(self, store):
+        self.store = store
+        self.inbox = store.root / "ingest-inbox"
+        self.sources = store.root / "ingest-sources"
+        self.seen = {}
+
+    async def scan(self):
+        now = time.monotonic()
+        present = set()
+        for path in self.inbox.iterdir():
+            if not (
+                path.name.lower().endswith((".tgz", ".tar.gz"))
+                or path.suffix.lower() in IMAGE_SUFFIXES | VIDEO_SUFFIXES
+            ):
+                continue
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            present.add(path.name)
+            identity = fingerprint(info)
+            previous = self.seen.get(path.name)
+            if previous is None or previous[0] != identity:
+                self.seen[path.name] = (identity, now)
+                continue
+            if now - previous[1] < 60 or await asyncio.to_thread(in_use, path):
+                continue
+            if fingerprint(path.lstat()) != identity:
+                self.seen.pop(path.name, None)
+                continue
+            async with await self.store.connect() as conn:
+                cur = await conn.execute(
+                    """INSERT INTO inbox_jobs (id, name, device, inode, size_bytes, mtime_ns, status)
+                       VALUES (%s, %s, %s, %s, %s, %s, 'queued') ON CONFLICT DO NOTHING
+                       RETURNING id, status""",
+                    (uuid.uuid4(), path.name, *identity),
+                )
+                job = await cur.fetchone()
+                if job is None:
+                    cur = await conn.execute(
+                        """SELECT id, status FROM inbox_jobs WHERE name=%s AND device=%s
+                           AND inode=%s AND size_bytes=%s AND mtime_ns=%s""",
+                        (path.name, *identity),
+                    )
+                    job = await cur.fetchone()
+            if job and job["status"] == "stored":
+                retained = self.sources / str(job["id"])
+                try:
+                    if (
+                        stat.S_ISREG(retained.lstat().st_mode)
+                        and fingerprint(retained.lstat()) == identity
+                        and fingerprint(path.lstat()) == identity
+                        and not await asyncio.to_thread(in_use, path)
+                    ):
+                        path.unlink()
+                        sync_directory(self.inbox)
+                except OSError:
+                    continue
+        self.seen = {
+            name: value for name, value in self.seen.items() if name in present
+        }
+
+    async def state(self):
+        async with await self.store.connect() as conn:
+            cur = await conn.execute("SELECT state FROM inbox_control WHERE singleton")
+            return (await cur.fetchone())["state"]
+
+    async def set_state(self, state):
+        if state not in {"running", "paused", "stopped"}:
+            raise ValueError("Invalid ingest state")
+        async with await self.store.connect() as conn:
+            await conn.execute(
+                "UPDATE inbox_control SET state=%s WHERE singleton", (state,)
+            )
+        return {"state": state}
+
+    async def status(self):
+        async with await self.store.connect() as conn:
+            cur = await conn.execute("SELECT state FROM inbox_control WHERE singleton")
+            state = (await cur.fetchone())["state"]
+            cur = await conn.execute(
+                "SELECT status, count(*) AS count FROM inbox_jobs GROUP BY status"
+            )
+            jobs = {row["status"]: row["count"] for row in await cur.fetchall()}
+            cur = await conn.execute("""SELECT j.id, j.name, j.status, j.error,
+                          (SELECT count(*) FROM inbox_entries e WHERE e.job_id=j.id) AS processed
+                   FROM inbox_jobs j ORDER BY j.created_at DESC LIMIT 5""")
+            recent_jobs = await cur.fetchall()
+            for job in recent_jobs:
+                job["id"] = str(job["id"])
+            cur = await conn.execute("SELECT count(*) AS count FROM inbox_entries")
+            processed = (await cur.fetchone())["count"]
+            cur = await conn.execute(
+                "SELECT status, count(*) AS count FROM analysis_jobs GROUP BY status"
+            )
+            analysis = {row["status"]: row["count"] for row in await cur.fetchall()}
+            cur = await conn.execute(
+                "SELECT status, count(*) AS count FROM faces GROUP BY status"
+            )
+            face_counts = {row["status"]: row["count"] for row in await cur.fetchall()}
+            cur = await conn.execute(
+                "SELECT avg(duration_seconds) AS seconds FROM analysis_metrics WHERE kind='image'"
+            )
+            average = (await cur.fetchone())["seconds"]
+            cur = await conn.execute("""SELECT name FROM (
+                       SELECT DISTINCT ON (t.name) t.name, a.completed_at
+                       FROM analysis_metrics a JOIN items i ON i.id=a.item_id
+                       JOIN item_tags it ON it.item_id=a.item_id
+                       JOIN tags t ON t.id=it.tag_id
+                       WHERE it.source LIKE 'ollama:%%' AND i.classification != 'nsfw'
+                       ORDER BY t.name, a.completed_at DESC
+                   ) recent ORDER BY completed_at DESC, name LIMIT 10""")
+            tags = [row["name"] for row in await cur.fetchall()]
+        return {
+            "state": state,
+            "jobs": jobs,
+            "recent_jobs": recent_jobs,
+            "files_processed": processed,
+            "analysis": analysis,
+            "faces": face_counts,
+            "average_seconds": average,
+            "tags": tags,
+        }
+
+    async def retry(self, job_id):
+        try:
+            job_id = uuid.UUID(job_id)
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("Invalid ingest job ID") from error
+        async with await self.store.connect() as conn:
+            cur = await conn.execute(
+                """UPDATE inbox_jobs SET status='queued', error=NULL
+                   WHERE id=%s AND status='failed' RETURNING id""",
+                (job_id,),
+            )
+            return {"found": bool(await cur.fetchone())}
+
+    async def process_next(self, running=lambda: True):
+        if await self.state() != "running":
+            return
+        async with await self.store.connect() as conn:
+            cur = await conn.execute(
+                """SELECT * FROM inbox_jobs WHERE status IN ('queued', 'processing')
+                   ORDER BY created_at LIMIT 1"""
+            )
+            job = await cur.fetchone()
+            if not job:
+                return
+            await conn.execute(
+                "UPDATE inbox_jobs SET status='processing', error=NULL WHERE id=%s",
+                (job["id"],),
+            )
+            cur = await conn.execute(
+                "SELECT ordinal FROM inbox_entries WHERE job_id=%s", (job["id"],)
+            )
+            processed = {row["ordinal"] for row in await cur.fetchall()}
+        path = self.inbox / job["name"]
+        expected = (job["device"], job["inode"], job["size_bytes"], job["mtime_ns"])
+        try:
+            if (
+                not stat.S_ISREG(path.lstat().st_mode)
+                or fingerprint(path.lstat()) != expected
+            ):
+                raise ValueError("Source changed or is missing")
+            iterator = self._entries(path, processed, expected)
+            try:
+                while running() and await self.state() == "running":
+                    entry = await asyncio.to_thread(next, iterator, None)
+                    if entry is None:
+                        break
+                    ordinal, name, token, info = entry
+                    try:
+                        await self._record(job, ordinal, name, token, info)
+                    finally:
+                        (self.store.root / "staging" / token).unlink(missing_ok=True)
+                else:
+                    return
+            finally:
+                await asyncio.to_thread(iterator.close)
+            if fingerprint(path.lstat()) != expected or await asyncio.to_thread(
+                in_use, path
+            ):
+                raise ValueError("Source changed during import")
+            digest = await asyncio.to_thread(self._hash, path)
+            if fingerprint(path.lstat()) != expected or await asyncio.to_thread(
+                in_use, path
+            ):
+                raise ValueError("Source changed during verification")
+            target = self.sources / str(job["id"])
+            try:
+                os.link(path, target, follow_symlinks=False)
+            except FileExistsError:
+                if fingerprint(target.lstat()) != expected:
+                    raise ValueError("Source destination already exists")
+            if (
+                not stat.S_ISREG(target.lstat().st_mode)
+                or fingerprint(target.lstat()) != expected
+                or fingerprint(path.lstat()) != expected
+            ):
+                raise ValueError("Source changed during retention")
+            sync_directory(self.sources)
+            async with await self.store.connect() as conn:
+                await conn.execute(
+                    """UPDATE inbox_jobs SET status='stored', source_sha256=%s,
+                       completed_at=now(), error=NULL WHERE id=%s""",
+                    (digest, job["id"]),
+                )
+            if fingerprint(path.lstat()) == expected:
+                path.unlink()
+                sync_directory(self.inbox)
+        except (OSError, EOFError, ValueError, tarfile.TarError, gzip.BadGzipFile):
+            async with await self.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE inbox_jobs SET status='failed', error=%s WHERE id=%s",
+                    ("Import failed or source changed; original retained.", job["id"]),
+                )
+
+    def _entries(self, path, processed, expected):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as raw:
+            if fingerprint(os.fstat(raw.fileno())) != expected:
+                raise ValueError("Source changed before opening")
+            yield from self._read_entries(path, raw, processed)
+
+    def _read_entries(self, path, raw, processed):
+        if not path.name.lower().endswith((".tgz", ".tar.gz")):
+            if 0 not in processed:
+                yield 0, path.name, self._stage(raw), {}
+            return
+        with gzip.GzipFile(fileobj=raw) as compressed:
+            stream = TarStream(compressed)
+            with tarfile.open(fileobj=stream, mode="r|") as archive:
+                for ordinal, member in enumerate(archive):
+                    if member.isdir():
+                        continue
+                    if not member.isfile():
+                        raise ValueError("Unsupported archive member")
+                    if ordinal in processed:
+                        continue
+                    source = archive.extractfile(member)
+                    if source is None:
+                        raise ValueError("Missing archive member")
+                    with source:
+                        token = self._stage(source)
+                    yield ordinal, member.name, token, {
+                        "mtime": member.mtime,
+                        "mode": member.mode,
+                        "size": member.size,
+                    }
+            while stream.read(1024 * 1024):
+                pass
+            if stream.tail != b"\0" * 1024:
+                raise ValueError("Incomplete tar archive")
+
+    def _stage(self, source):
+        token = uuid.uuid4().hex
+        path = self.store.root / "staging" / token
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "wb") as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+                target.flush()
+                os.fsync(target.fileno())
+            sync_directory(path.parent)
+            return token
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+
+    async def _record(self, job, ordinal, name, token, member_info):
+        path = PurePosixPath(name)
+        if not name or "\x00" in name:
+            raise ValueError("Invalid archive member")
+        stage = self.store.root / "staging" / token
+        sidecar = None
+        if path.suffix.lower() == ".json" and stage.stat().st_size <= 1024 * 1024:
+            try:
+                value = json.loads(stage.read_bytes())
+                if (
+                    isinstance(value, dict)
+                    and isinstance(value.get("title"), str)
+                    and any(
+                        key in value
+                        for key in (
+                            "photoTakenTime",
+                            "creationTime",
+                            "geoData",
+                            "geoDataExif",
+                            "googlePhotosOrigin",
+                            "description",
+                            "people",
+                        )
+                    )
+                ):
+                    sidecar = value
+            except (ValueError, UnicodeError):
+                pass
+        digest, size = await asyncio.to_thread(
+            self.store._store_blob, {"kind": "file", "staging_name": token}
+        )
+        blob = self.store.root / "blobs" / digest[:2] / digest
+        if not os.path.samefile(stage, blob) and (
+            blob.stat().st_size != size
+            or await asyncio.to_thread(self._hash, blob) != digest
+        ):
+            raise ValueError("Existing archived blob does not match")
+        item_id, source_id = uuid.uuid4(), uuid.uuid4()
+        async with await self.store.connect() as conn:
+            await conn.execute(
+                """INSERT INTO items (id,kind,name,sha256,size_bytes,classification,archived_at)
+                   VALUES (%s,'file',%s,%s,%s,'unknown',now())""",
+                (item_id, path.name, digest, size),
+            )
+            await conn.execute(
+                """INSERT INTO sources (id,item_id,kind,reference,metadata)
+                   VALUES (%s,%s,'inbox',%s,%s::jsonb)""",
+                (
+                    source_id,
+                    item_id,
+                    name,
+                    json.dumps(
+                        {
+                            "job_id": str(job["id"]),
+                            "archive": job["name"],
+                            "member": member_info,
+                        }
+                    ),
+                ),
+            )
+            await conn.execute(
+                """INSERT INTO inbox_entries (job_id,ordinal,item_id,path,parent,basename,sidecar)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb)""",
+                (
+                    job["id"],
+                    ordinal,
+                    item_id,
+                    name,
+                    str(path.parent),
+                    path.name,
+                    json.dumps(sidecar) if sidecar is not None else None,
+                ),
+            )
+            status = (
+                "queued"
+                if path.suffix.lower() in IMAGE_SUFFIXES | VIDEO_SUFFIXES
+                else "skipped"
+            )
+            await conn.execute(
+                "INSERT INTO analysis_jobs (item_id,status) VALUES (%s,%s)",
+                (item_id, status),
+            )
+            await self._associate_sidecars(conn, str(path.parent), path.name, sidecar)
+
+    async def _associate_sidecars(self, conn, parent, basename, sidecar):
+        title = sidecar["title"] if sidecar else basename
+        cur = await conn.execute(
+            """SELECT e.item_id, e.basename, e.sidecar FROM inbox_entries e
+               WHERE e.parent=%s AND e.sidecar IS NOT NULL
+                 AND (e.sidecar->>'title'=%s OR e.basename=%s
+                      OR e.basename=%s OR e.basename=%s)""",
+            (
+                parent,
+                title,
+                basename,
+                basename + ".supplemental-metadata.json",
+                basename + ".json",
+            ),
+        )
+        for candidate in await cur.fetchall():
+            source = f"google_takeout:{candidate['item_id']}"
+            await conn.execute(
+                "DELETE FROM metadata WHERE source=%s AND namespace='google_photos'",
+                (source,),
+            )
+            sidecar_name = candidate["basename"]
+            suffix = next(
+                (
+                    value
+                    for value in (".supplemental-metadata.json", ".json")
+                    if sidecar_name.lower().endswith(value)
+                ),
+                None,
+            )
+            filename = sidecar_name[: -len(suffix)] if suffix else ""
+            media = []
+            for name in dict.fromkeys((filename, candidate["sidecar"]["title"])):
+                if not name:
+                    continue
+                cur = await conn.execute(
+                    """SELECT e.item_id, i.sha256 FROM inbox_entries e JOIN items i ON i.id=e.item_id
+                       WHERE e.parent=%s AND e.basename=%s AND e.sidecar IS NULL""",
+                    (parent, name),
+                )
+                media = await cur.fetchall()
+                if media:
+                    break
+            if media and len({row["sha256"] for row in media}) == 1:
+                for row in media:
+                    await conn.execute(
+                        """INSERT INTO metadata (item_id,namespace,key,value,source)
+                           VALUES (%s,'google_photos','sidecar',%s::jsonb,%s)""",
+                        (row["item_id"], json.dumps(candidate["sidecar"]), source),
+                    )
+
+    @staticmethod
+    def _hash(path):
+        digest = hashlib.sha256()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as file:
+            while chunk := file.read(1024 * 1024):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    async def expire_sources(self):
+        async with await self.store.connect() as conn:
+            cur = await conn.execute("""SELECT * FROM inbox_jobs
+                   WHERE status='stored' AND completed_at <= now() - interval '30 days'
+                   AND source_sha256 IS NOT NULL""")
+            jobs = await cur.fetchall()
+        for job in jobs:
+            path = self.sources / str(job["id"])
+            try:
+                info = path.lstat()
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or (info.st_dev, info.st_ino) != (job["device"], job["inode"])
+                    or info.st_mtime > time.time() - 30 * 24 * 60 * 60
+                    or await asyncio.to_thread(in_use, path)
+                ):
+                    continue
+                digest = await asyncio.to_thread(self._hash, path)
+                if (
+                    digest != job["source_sha256"]
+                    or fingerprint(path.lstat()) != fingerprint(info)
+                    or await asyncio.to_thread(in_use, path)
+                ):
+                    continue
+                path.unlink()
+                sync_directory(self.sources)
+                async with await self.store.connect() as conn:
+                    await conn.execute(
+                        "UPDATE inbox_jobs SET status='expired' WHERE id=%s AND status='stored'",
+                        (job["id"],),
+                    )
+            except OSError:
+                continue

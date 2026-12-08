@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Canalave</title>
+  <link rel="stylesheet" href="/canalave/portal.css">
+  <script src="/canalave/portal.js" defer></script>
+</head>
+<body>
+  <header><h1>Canalave</h1><button id="logout" hidden>Log out</button></header>
+  <main>
+    <p id="message" role="status"></p>
+    <section id="login">
+      <h2>Sign in</h2>
+      <form id="login-form">
+        <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">Sign in</button>
+      </form>
+    </section>
+    <div id="app" hidden>
+      <p class="notice">Unclassified items can contain explicit content. Media stays hidden until you open it.</p>
+      <label><input id="nsfw" type="checkbox"> Include items marked NSFW</label>
+      <nav aria-label="Portal sections">
+        <button data-panel="browse">Browse</button>
+        <button data-panel="reviews">Tag review</button>
+        <button data-panel="faces">Face review</button>
+        <button data-panel="ingest">Ingest</button>
+      </nav>
+      <section id="browse">
+        <h2>Browse archive</h2>
+        <form id="search-form">
+          <label>Search <input id="query" maxlength="200" placeholder="Names, tags, OCR, metadata"></label>
+          <button type="submit">Search</button>
+        </form>
+        <div id="results"></div>
+        <div class="row"><button id="previous">Previous</button><button id="next">Next</button></div>
+        <article id="detail"></article>
+      </section>
+      <section id="reviews" hidden>
+        <h2>Tag and safety review</h2>
+        <button id="load-review">Load next item</button>
+        <div id="review"></div>
+      </section>
+      <section id="faces" hidden>
+        <h2>Face review</h2>
+        <label><input id="assigned" type="checkbox"> Include assigned faces for correction</label>
+        <button id="load-face">Load next face</button>
+        <div id="face"></div>
+      </section>
+      <section id="ingest" hidden>
+        <h2>Ingest</h2>
+        <div class="row">
+          <button id="refresh-status">Refresh</button>
+          <button data-ingest="paused">Pause</button>
+          <button data-ingest="stopped">Stop</button>
+          <button data-ingest="running">Resume</button>
+        </div>
+        <pre id="status"></pre>
+        <form id="retry-form"><label>Failed job ID <input id="job-id" required></label><button>Retry</button></form>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

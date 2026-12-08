@@ -1,52 +1,295 @@
-# Cynthia sample plugin
+# CyLibrarian
 
-[![Tests](https://github.com/serenagrace/cynthia-plugin/actions/workflows/tests.yml/badge.svg)](https://github.com/serenagrace/cynthia-plugin/actions/workflows/tests.yml)
-[![Cynthia release](https://img.shields.io/github/v/release/serenagrace/cynthia?label=Cynthia)](https://github.com/serenagrace/cynthia/releases/latest)
-[![Python 3.11](https://img.shields.io/badge/Python-3.11-blue)](https://www.python.org/downloads/)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-orange)](LICENSE)
+CyLibrarian is a Cynthia plugin for a local archive named Canalave.
 
-A minimal working example: one daemon, one cog, and an owner-only
-`/sample_echo text` command.
+## Current functionality
 
-`SampleDaemon` handles bounded IPC echo requests in its own process.
-`SampleCog` defers the Discord interaction, requests the daemon, and sends
-an ephemeral reply without mentions. Cynthia supplies daemon startup, the idle
-service loop, and shutdown; the sample does not duplicate them.
+Owner-only Discord commands queue text and file submissions:
 
-## Create and enable a plugin
+- `/canalave_text` stores the submitted text.
+- `/canalave_file` downloads the Discord attachment into local staging and queues it.
+- `/canalave_url` records a URL for a future capture pipeline. **It does not
+  download or preserve the page.**
+- `/canalave_status` checks a job ID.
+- `/canalave_search` searches names, submitted text, recorded URLs, and tags.
+- `/library review` shows one pending item with a text excerpt or image preview.
+  Use the suggested-tag buttons to keep tags, or **Add tag** to enter a new one.
+  **Next** rejects remaining displayed suggestions; **Skip** leaves them pending.
+  NSFW decisions remain pending until explicitly classified. Review is restricted
+  to owner DMs; previews are spoiler attachments because unclassified images
+  may contain explicit content.
+- `/library resolve` accepts or rejects a suggested tag.
+- `/library classify` records an item's NSFW decision.
+- `/library tags` shows an item's tags, their sources, and analysis status.
+- `/library ingest_status` shows queue counts, recent jobs, timings, and tags.
+  `/library ingest_pause` and `/library ingest_stop` retain work;
+  `/library ingest_resume` continues it. `/library ingest_retry` retries a
+  failed inbox job by its ID.
+- `/library faces` reviews detected faces in owner DMs. **Name or correct**
+  saves a name; **Skip** leaves the face pending. Set `include_assigned: true`
+  to review and correct automatic or confirmed assignments. Face previews are
+  spoiler attachments. `include_nsfw: true` includes marked NSFW items.
+- `/library similar` lists possible visually similar photos by item ID.
+  These are suggestions, not confirmed groups, and originals are never merged.
 
-Cynthia rejects `serenagrace/cynthia-plugin` itself: it is a template, not a
-loadable plugin. Create a separate repository from it, adapt the names as
-described below, and publish a stable release tag. Add the new repository to
-Cynthia's working-directory `plugins.toml`, using its actual owner, repository,
-manifest name, and release tag:
+Files and text are stored as SHA-256-addressed blobs. Queue records, source
+information, tags, and metadata have separate PostgreSQL tables. A separate
+background queue analyzes text, photos, and sampled video frames locally.
+HEIC/HEIF photos are decoded through `pillow-heif`.
+Tesseract OCR text and imported Google Photos metadata are searchable. Possible
+conversation speakers are unverified model suggestions corroborated by OCR,
+not verified identities. Video analysis samples up to three frames, so it can
+miss content, text, faces, and explicit material. Face review currently covers
+photos, not videos. Search results identify items but do not yet provide a
+retrieval command. Collection tables exist, but collection management is not
+implemented. The worker does not capture websites.
 
-```toml
-[[plugins]]
-name = "example"
-repository = "your-account/cynthia-example"
-ref = "v1.0.0"
+The model assigns high, medium, or low confidence to each tag. High and medium
+tags are searchable immediately; medium tags are also queued for review. Low
+tags are discarded. These are model self-assessments, not calibrated
+probabilities. Rejected tags are removed from search for that model source;
+other sources are retained. For new text or photos, Canalave uses the initial
+tags to find up to three related items with owner-reviewed tags. It sends their
+accepted, rejected, and manually added tags and reviewed NSFW decisions to the
+local model for a second analysis. These examples guide tagging preferences;
+they are not rules, and do not train the model. Skipped and pending suggestions
+are not feedback. Relatedness is based on exact tag matches, so examples may
+not be available or relevant. The extra analysis can increase processing time.
+If it fails, Canalave keeps the first result. It never lowers the initial
+safety classification based on the feedback pass.
+
+Each submission accepts an `nsfw` flag. Default searches exclude items marked
+NSFW by you or the model; `include_nsfw: true` includes them. Borderline
+classifications enter the review queue. Until reviewed, borderline and other
+unclassified items **are included** in default searches. The model can miss
+explicit material, so this filter cannot guarantee that it is hidden. Owner
+decisions override subsequent AI classifications. Review notifications are
+best-effort; pending decisions remain in `/library review`.
+
+Image classification combines two independently generated model results and
+OpenCV MobileNet predictions. Tags supported by one model remain searchable and
+are queued for review; agreement is not proof of correctness. OCR and image
+classifiers can miss screenshots, speakers, or other content. Face detection
+and SFace embeddings are local. Automatic face assignments compare against
+owner-confirmed examples; the thresholds are heuristic, not calibrated.
+Review and correct automatic assignments. Image similarity uses a perceptual
+hash and, when available, Google Photos capture times. It may miss bursts or
+suggest unrelated images; candidate search is limited to 1,000 hashes.
+
+Discord receives command arguments, review excerpts, and spoiler previews,
+including face crops.
+Do not submit tokens, passwords, or other secrets
+through Discord. Canalave does not encrypt the database, originals, or backups.
+Restrict filesystem access and use encrypted storage and backups where
+appropriate.
+
+## Local setup
+
+Install PostgreSQL server binaries (`initdb`, `pg_ctl`, and `postgres`) on the
+host and make them available on Cynthia's `PATH`. A non-root Cynthia user must
+have write access to the archive path. If Cynthia runs as root, configure
+`canalave.postgres_user` as an existing non-root account with access to the
+archive path. PostgreSQL runs as that account, while the Librarian worker stays
+root. PostgreSQL and its socket use that account; the worker can create
+root-owned archive files. The account must be trusted with the archive.
+On first startup, the
+daemon initializes a dedicated PostgreSQL cluster in that directory. It uses a
+private Unix socket and disables TCP connections. The daemon starts the
+cluster and stops it on shutdown. An existing nonempty, uninitialized data
+directory is never overwritten. Existing PostgreSQL clusters without a
+Canalave ownership marker are not started or stopped.
+
+The default path is `/raidarchive/canalave`. Override it in Cynthia's
+`config.yaml`:
+
+```yaml
+canalave:
+  path: /raidarchive/canalave
+  # Required only when Cynthia runs as root:
+  # postgres_user: your-local-user
 ```
 
-Set `name` to the manifest name if it differs from the repository name. This
-short repository form requires Cynthia 2.0.3 or later. Older hosts require a full
-GitHub HTTPS URL. If you already use a `plugins = [...]` array, add this entry
-as an inline table rather than combining it with `[[plugins]]` sections. Omit
-`ref` to follow stable release tags; branch names are not valid refs on
-Cynthia 2.0.5.
+The path must be absolute. Set it before starting the plugin; changing it does
+not move an existing archive and requires a restart. The directory contains
+`postgres/`, `socket/`, `staging/`, `blobs/`, `ingest-inbox/`,
+`ingest-sources/`, `vision-models/`, `ollama-models/`, and `postgres.log`. Failed or
+interrupted uploads may leave staging files; do not delete them without
+checking the associated jobs. PostgreSQL major-version upgrades require a
+separate database migration.
 
-Restart Cynthia to install and load it.
-Only install plugins you trust: plugins are not sandboxed. Plugin installation
-requires a non-root Python 3.11 virtual environment.
+Stop the cluster before changing Cynthia's runtime user. Changing runtime
+identity may require adjusting archive and lock-file ownership; do not
+recursively change permissions without checking existing data. The PostgreSQL
+account for an existing cluster must match the account that initialized it.
 
-## Develop
+Back up both the blobs and PostgreSQL using PostgreSQL-aware backup tools.
+Do not copy a running PostgreSQL data directory as a database backup.
+The database contains OCR, names, facial embeddings, and source metadata.
 
-Clone this repository and use a non-root virtual environment:
+## Private web portal
+
+The portal is a CyAPI router, not a separate web server. It is disabled by
+default and requires Cynthia 2.1 or later and CyAPI 2.0 or later. CyAPI
+listens on localhost; Nginx must provide LAN HTTPS and restrict access. Do not
+enable this portal on a publicly reachable listener. Its LAN-only checks and
+password login are not a public-service security review.
+
+The portal browses and searches items, shows available metadata and originals,
+and supports tag, safety, and face review and ingest controls. Media previews
+remain hidden until revealed. Marked NSFW items are excluded unless selected;
+unclassified items may still contain explicit material. Original downloads,
+OCR, metadata, and face crops are sensitive. Long text and metadata are shown
+as labeled excerpts; the stored originals and metadata are not truncated.
+
+While Cynthia is stopped, run the following from **Cynthia's application
+working directory** with its Python environment. Enter a new password at the
+prompts; do not put it in a command argument or Discord:
+
+```bash
+printf '\n/canalave-portal-auth.json\n/canalave-portal-proxy.conf\n' >> .git/info/exclude
+python -m cylibrarian.portal_auth
+```
+
+This creates `canalave-portal-auth.json` and `canalave-portal-proxy.conf` with
+mode 0600. Both contain secrets, must remain in that working directory, and
+must never be committed or copied to shared storage. Existing files are never
+overwritten. In a Git working tree, setup refuses to create either file unless
+both names are ignored and untracked; the first command adds local Git
+exclusions without changing tracked files. The Nginx configuration reader needs access to the proxy include;
+do not make either file world-readable. Back up these files securely if needed.
+Changing credentials requires updating both files and restarting Cynthia and
+reloading Nginx during an explicitly scheduled maintenance window.
+
+Configure an HTTPS origin and explicit private networks in `config.yaml`. Use
+the actual trusted LAN subnets, not the examples below:
+
+```yaml
+canalave:
+  portal_enabled: true
+  portal_origin: https://canalave.home.arpa
+  portal_networks: ["192.168.10.0/24"]
+```
+
+Only IPv4 RFC 1918, IPv6 ULA, or loopback subnets are accepted. The configured
+origin must match the browser URL, including any non-default port. Use a
+certificate trusted by your devices for that hostname. Failed or missing
+credentials and invalid network settings prevent portal route registration.
+Sessions are lost when CyAPI restarts.
+
+For an existing Nginx host, adapt this example **without applying it until its
+addresses, TLS files, firewall rules, and other virtual hosts are checked**:
+
+```nginx
+server {
+    listen LAN_PRIVATE_IP:443 ssl;
+    server_name canalave.home.arpa;
+    ssl_certificate /path/to/lan-certificate.pem;
+    ssl_certificate_key /path/to/lan-private-key.pem;
+
+    location ^~ /canalave/ {
+        allow 192.168.10.0/24;
+        deny all;
+        access_log off;
+        client_max_body_size 16k;
+        include /path/to/cynthia-working-directory/canalave-portal-proxy.conf;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_pass http://127.0.0.1:8000;
+    }
+}
+```
+
+Use the configured CyAPI port. The proxy must replace, not append or trust,
+client-provided forwarding headers; review any Nginx real-IP configuration.
+Only the private location may include the portal proxy credential. Explicitly
+deny `/canalave` and `/canalave/` on every public virtual host, including
+catch-all proxy routes. Restrict the private listener with host/network
+firewalls; verify IPv6, VPNs, UPnP, and router rules as well as IPv4 forwarding.
+For example, public Nginx can listen on internal port 1443 with external 443
+forwarded to it, while the separate private LAN listener uses port 443. Do not
+forward the private port. No example configuration is installed automatically.
+
+## Inbox and retention
+
+Place image files, videos, or Google Takeout `.tgz` / `.tar.gz` archives in
+`ingest-inbox/`. The inbox starts running by default. It waits for one minute
+without size, inode, or modification-time changes and checks for open handles
+when `fuser` is available. These checks cannot reliably detect every stalled
+or inaccessible writer; copy into a different directory first, then move the
+finished file into the inbox. Archives stream into stored blobs without
+extracting member paths. Non-regular members fail the import.
+
+Successfully imported sources move to `ingest-sources/`. They are deleted
+automatically after 30 days from successful import or last modification,
+whichever is later, if identity and checksum still match. Failed or changed
+sources are retained. The deletion check is best effort, not a substitute for
+backups. Metadata sidecars are retained as blobs; unambiguous exact
+same-directory sidecar-filename or title matches are attached to photos,
+including across archives.
+Ambiguous or renamed sidecars may remain unmatched.
+
+Pause and stop take effect between archive members or model calls, not
+immediately. Both states persist across restart and require explicit resume.
+Completed archive members remain checkpointed; resuming a gzip archive must
+decompress earlier members again. Failed unchanged jobs need an explicit retry.
+
+## Local AI setup
+
+Install Ollama, Tesseract, and FFmpeg (`ffmpeg` and `ffprobe`) on the host.
+Install checksum-pinned OpenCV models and licenses from the repository:
+
+```bash
+env/bin/python bin/setup_vision_models.py /raidarchive/canalave/vision-models
+```
+
+The daemon starts its own low-priority Ollama server using the private
+`ollama-models/` directory, with cloud and GPU use disabled. It requests
+CPU-only inference, two threads by default, and one loaded model at a time.
+Provision the models in that same directory before use. For example, with an
+unused loopback port, start a temporary provisioning server:
+
+```bash
+OLLAMA_MODELS=/raidarchive/canalave/ollama-models OLLAMA_HOST=127.0.0.1:11435 \
+  OLLAMA_NO_CLOUD=1 CUDA_VISIBLE_DEVICES=-1 ROCR_VISIBLE_DEVICES=-1 \
+  HIP_VISIBLE_DEVICES=-1 OLLAMA_VULKAN=0 ollama serve
+```
+
+In another terminal, pull the defaults, then stop the temporary server:
+
+```bash
+OLLAMA_HOST=127.0.0.1:11435 ollama pull llama3.2:3b
+OLLAMA_HOST=127.0.0.1:11435 ollama pull qwen2.5vl:7b
+OLLAMA_HOST=127.0.0.1:11435 ollama pull gemma3:4b
+```
+
+Pulling models and installing vision assets requires network access. Analysis
+uses only local assets. Choose different local models in `config.yaml`:
+
+```yaml
+canalave:
+  path: /raidarchive/canalave
+  text_model: llama3.2:3b
+  image_model: qwen2.5vl:7b
+  second_image_model: gemma3:4b
+  analysis_threads: 2
+```
+
+Both photo models must support images. Restart Cynthia after changing models.
+Missing or unavailable models leave analysis queued and retry every five
+minutes; ingest continues independently. Previously archived text and files
+are queued for analysis on startup. A new search or review may take time while
+analysis runs. Model output may be incomplete, incorrect, or refused.
+
+## Development
 
 ```bash
 python3.11 -m venv env
 source env/bin/activate
-python -m pip install "cynthia @ git+https://github.com/serenagrace/cynthia.git@v2.0.5"
+python -m pip install "cynthia @ git+https://github.com/serenagrace/cynthia.git@v2.1.0"
+python -m pip install "cyapi @ git+https://github.com/serenagrace/cyapi.git@v2.0.0"
 python -m pip install -e ".[dev]"
 pre-commit install --install-hooks
 bin/black.sh
@@ -54,21 +297,7 @@ python -m cynthia.plugin_conformance .
 python -m pytest -m "not discord_live" -q
 ```
 
-The sample uses interfaces available in Cynthia 2.0.0 and later and is tested
-against 2.0.5. The hooks check isort and Black on commits and pushes. Activate
-`env` before running `bin/black.sh`.
-
-CI checks formatting, plugin conformance, and tests against a published Cynthia
-release tag. Set the repository variable `CYNTHIA_RELEASE_TAG` to the release
-used for your plugin's publication; otherwise CI uses the latest release.
-Use `bin/bump_version.py` to update the plugin version, and publish tested
-commits with immutable version tags.
-
-## Adapt
-
-Rename the project, Python package, plugin name, daemon class, and command to
-unique names, and update their manifest references. Put subsystem work in the
-daemon; keep Discord adaptation in the cog. Add configuration, permissions,
-dependencies, or hooks only when your plugin actually needs them.
-Keep the offline real-host test and extend it for your plugin's commands and
-configuration. Mock external services and hardware, not Cynthia's host APIs.
+The database integration test starts a temporary local PostgreSQL cluster and
+skips when server binaries are unavailable. It never uses the configured
+archive. CI tests against a published Cynthia release selected by the
+`CYNTHIA_RELEASE_TAG` repository variable.

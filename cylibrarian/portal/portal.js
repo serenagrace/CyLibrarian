@@ -1,0 +1,241 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+let offset = 0;
+let reviewSeen = [];
+let faceSeen = [];
+
+function message(text) { $("message").textContent = text; }
+function node(tag, text) {
+  const result = document.createElement(tag);
+  if (text !== undefined) result.textContent = text;
+  return result;
+}
+function button(text, action) {
+  const result = node("button", text);
+  result.type = "button";
+  result.addEventListener("click", () => run(action));
+  return result;
+}
+async function run(action) {
+  try { message(""); await action(); }
+  catch (error) {
+    if (error.status === 401) showLogin();
+    message(error.message || "Request failed.");
+  }
+}
+function showLogin() {
+  $("app").hidden = true;
+  $("logout").hidden = true;
+  $("login").hidden = false;
+  $("results").replaceChildren();
+  $("detail").replaceChildren();
+  $("review").replaceChildren();
+  $("face").replaceChildren();
+  $("status").textContent = "";
+}
+async function api(path, body = {}) {
+  const response = await fetch(`/canalave/api/${path}`, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body),
+    credentials: "same-origin",
+    cache: "no-store"
+  });
+  if (!response.ok) {
+    const error = new Error(response.status === 401 ? "Please sign in." : `Request failed (${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
+  return response.status === 204 ? null : response.json();
+}
+function includeNsfw() { return $("nsfw").checked; }
+function mediaUrl(id) {
+  return `/canalave/media/${encodeURIComponent(id)}?include_nsfw=${includeNsfw()}`;
+}
+function preview(container, base64) {
+  if (!base64) return;
+  container.append(button("Reveal preview", () => {
+    const image = node("img");
+    image.alt = "Revealed preview";
+    image.src = `data:image/jpeg;base64,${base64}`;
+    container.append(image);
+  }));
+}
+function panel(name) {
+  for (const id of ["browse", "reviews", "faces", "ingest"]) $(id).hidden = id !== name;
+}
+document.querySelectorAll("[data-panel]").forEach((entry) => {
+  entry.addEventListener("click", () => {
+    panel(entry.dataset.panel);
+    if (entry.dataset.panel === "ingest") run(status);
+  });
+});
+$("login-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  run(async () => {
+    const password = $("password").value;
+    $("password").value = "";
+    await api("login", {password});
+    $("login").hidden = true;
+    $("logout").hidden = false;
+    $("app").hidden = false;
+    await browse();
+  });
+});
+$("logout").addEventListener("click", () => run(async () => {
+  await api("logout");
+  showLogin();
+}));
+$("nsfw").addEventListener("change", () => run(async () => {
+  offset = 0;
+  reviewSeen = [];
+  faceSeen = [];
+  $("detail").replaceChildren();
+  $("review").replaceChildren();
+  $("face").replaceChildren();
+  await browse();
+}));
+$("search-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  offset = 0;
+  run(browse);
+});
+async function browse() {
+  const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw()});
+  const target = $("results");
+  target.replaceChildren();
+  if (!data.items.length) target.append(node("p", "No items found."));
+  for (const item of data.items) {
+    const suffix = item.classification === "nsfw" ? " · NSFW" : "";
+    const entry = button(`${item.name} (${item.kind}${suffix})`, () => showItem(item.id));
+    entry.className = "item";
+    target.append(entry);
+  }
+  $("previous").disabled = offset === 0;
+  $("next").disabled = !data.more;
+}
+$("previous").addEventListener("click", () => run(async () => { offset = Math.max(0, offset - 30); await browse(); }));
+$("next").addEventListener("click", () => run(async () => { offset += 30; await browse(); }));
+async function showItem(id) {
+  const item = await api("item", {item_id: id, include_nsfw: includeNsfw()});
+  const target = $("detail");
+  target.replaceChildren();
+  if (!item.found) { target.append(node("p", "Item not found.")); return; }
+  target.append(node("h3", item.name), node("p", `ID: ${item.id} · ${item.classification}`));
+  if (item.content) target.append(node("pre", item.content));
+  if (item.content_truncated) target.append(node("p", "Text preview truncated."));
+  if (item.tags.length) target.append(node("p", `Tags: ${item.tags.join(", ")}`));
+  for (const entry of item.metadata) {
+    const data = node("pre", `${entry.namespace} / ${entry.key}: ${entry.value}${entry.truncated ? " … [truncated]" : ""}`);
+    data.className = "metadata";
+    target.append(data);
+  }
+  if (item.metadata_more) target.append(node("p", "Additional metadata records are not shown."));
+  if (item.kind === "file" && item.archived) {
+    target.append(button("Reveal media", () => {
+      const extension = item.name.toLowerCase().split(".").pop();
+      const type = ["jpg", "jpeg", "png", "gif", "webp"].includes(extension) ? "img"
+        : ["mp4", "m4v", "mov", "webm"].includes(extension) ? "video" : null;
+      if (!type) { message("This format must be downloaded to view."); return; }
+      const media = node(type);
+      if (type === "img") media.alt = "Revealed original";
+      else { media.controls = true; media.preload = "metadata"; }
+      media.src = mediaUrl(item.id);
+      target.append(media);
+    }));
+    const link = node("a", "Open or download original");
+    link.href = mediaUrl(item.id);
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    target.append(node("p")).append(link);
+    target.append(button("Find similar photos", async () => {
+      const similar = await api("similar", {item_id: item.id, include_nsfw: includeNsfw()});
+      const results = node("div");
+      results.append(node("p", "Possible matches; these are not confirmed groups."));
+      for (const match of similar.items) results.append(button(match.name, () => showItem(match.id)));
+      if (!similar.items.length) results.append(node("p", "No matches found."));
+      target.append(results);
+    }));
+  }
+}
+
+$("load-review").addEventListener("click", () => run(() => loadReview()));
+async function loadReview(id = null) {
+  const item = await api("review", {item_id: id, excluded: reviewSeen, include_nsfw: includeNsfw()});
+  const target = $("review");
+  target.replaceChildren();
+  if (!item.found) { target.append(node("p", "No more items in this session.")); return; }
+  target.append(node("h3", item.name), node("p", `ID: ${item.item_id} · ${item.classification}`));
+  if (item.excerpt) target.append(node("pre", item.excerpt));
+  preview(target, item.preview);
+  if (item.tags.length) target.append(node("p", `Tags: ${item.tags.join(", ")}`));
+  for (const tag of item.suggestions) {
+    target.append(button(`Accept: ${tag.suggestion}`, async () => {
+      await api("accept", {item_id: item.item_id, review_id: tag.id, include_nsfw: includeNsfw()});
+      await loadReview(item.item_id);
+    }));
+  }
+  target.append(button("Add tag", async () => {
+    const tag = window.prompt("Tag name:");
+    if (!tag) return;
+    await api("tag", {item_id: item.item_id, tag_name: tag, include_nsfw: includeNsfw()});
+    await loadReview(item.item_id);
+  }));
+  if (item.safety_pending) {
+    for (const [label, nsfw] of [["Mark NSFW", true], ["Mark not NSFW", false]]) {
+      target.append(button(label, async () => {
+        await api("classify", {item_id: item.item_id, nsfw, include_nsfw: includeNsfw()});
+        await loadReview(item.item_id);
+      }));
+    }
+  }
+  target.append(button("Reject displayed suggestions and next", async () => {
+    const result = await api("finish", {item_id: item.item_id, review_ids: item.suggestions.map((tag) => tag.id), include_nsfw: includeNsfw()});
+    if (result.found && result.remaining_tags) await loadReview(item.item_id);
+    else { reviewSeen.push(item.item_id); await loadReview(); }
+  }));
+  target.append(button("Skip", async () => { reviewSeen.push(item.item_id); await loadReview(); }));
+}
+
+$("load-face").addEventListener("click", () => run(loadFace));
+async function loadFace() {
+  const face = await api("face", {excluded: faceSeen, include_nsfw: includeNsfw(), include_assigned: $("assigned").checked});
+  const target = $("face");
+  target.replaceChildren();
+  if (!face.found) { target.append(node("p", "No more faces in this session.")); return; }
+  target.append(node("h3", face.name), node("p", `Status: ${face.status}`));
+  if (face.suggested) target.append(node("p", `Suggested: ${face.suggested}`));
+  preview(target, face.preview);
+  async function assign(name) {
+    await api("face-assign", {face_id: face.face_id, name, include_nsfw: includeNsfw()});
+    faceSeen.push(face.face_id);
+    await loadFace();
+  }
+  if (face.suggested) target.append(button("Confirm suggestion", () => assign(face.suggested)));
+  target.append(button("Name or correct", async () => {
+    const name = window.prompt("Name:");
+    if (name) await assign(name);
+  }));
+  target.append(button("Skip", async () => { faceSeen.push(face.face_id); await loadFace(); }));
+}
+
+async function status() {
+  const data = await api("status");
+  $("status").textContent = JSON.stringify(data, null, 2);
+}
+$("refresh-status").addEventListener("click", () => run(status));
+document.querySelectorAll("[data-ingest]").forEach((entry) => {
+  entry.addEventListener("click", () => run(async () => {
+    await api("ingest", {state: entry.dataset.ingest});
+    await status();
+  }));
+});
+$("retry-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  run(async () => {
+    const result = await api("retry", {job_id: $("job-id").value});
+    message(result.found ? "Job queued." : "Failed job not found.");
+    await status();
+  });
+});

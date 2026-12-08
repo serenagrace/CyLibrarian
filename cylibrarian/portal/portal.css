@@ -1,0 +1,19 @@
+:root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101923; color: #e8eef5; }
+body { margin: 0; }
+header, main { max-width: 70rem; margin: auto; padding: 1rem; }
+header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #40536a; }
+h1 { margin: .2rem 0; }
+nav, .row { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; }
+section, article { margin: 1rem 0; }
+button, input { font: inherit; padding: .5rem; border-radius: .3rem; }
+button { cursor: pointer; border: 1px solid #66809d; background: #263c50; color: inherit; }
+button:hover { background: #38536c; }
+input { max-width: 100%; }
+input[type="checkbox"] { width: auto; }
+label { display: inline-block; margin: .4rem; }
+.notice { border-left: .3rem solid #e8b44b; padding: .6rem; }
+.item { display: block; width: 100%; text-align: left; margin: .4rem 0; }
+.metadata, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+img, video { display: block; max-width: 100%; max-height: 65vh; margin: 1rem 0; }
+a { color: #9dcfff; }
+[hidden] { display: none !important; }
