@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cynthia-sample"
+version = "1.0.1"
+description = "Minimal daemon and cog example for Cynthia"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.12"
+dependencies = ["cynthia>=2,<3"]
+
+[project.optional-dependencies]
+dev = ["pytest", "black", "isort", "pre-commit"]
+
+[tool.cynthia.plugin]
+api = 1
+name = "sample"
+daemons = ["cynthia_sample.daemon:SampleDaemon"]
+cogs = ["cynthia_sample.cog"]
+
+[tool.setuptools.packages.find]
+include = ["cynthia_sample*"]
+
+[tool.isort]
+profile = "black"
+py_version = 311
+skip_gitignore = true
+extend_skip = ["env", "__pycache__", ".cache", ".pytest_cache", ".ruff_cache"]
+
+[tool.black]
+target-version = ["py311"]
+force-exclude = '(^|/)(env|venv|\.venv|__pycache__|\.cache|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.tox|build|dist)/'
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

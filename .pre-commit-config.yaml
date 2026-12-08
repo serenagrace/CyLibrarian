@@ -1,0 +1,18 @@
+default_install_hook_types: [pre-commit, pre-push]
+repos:
+  - repo: local
+    hooks:
+      - id: isort
+        name: isort
+        entry: isort --check-only --filter-files
+        language: python
+        language_version: python3.11
+        additional_dependencies: [isort]
+        types: [python]
+      - id: black
+        name: black
+        entry: black --check --target-version py311
+        language: python
+        language_version: python3.11
+        additional_dependencies: [black]
+        types: [python]

@@ -1,0 +1,38 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CYNTHIA_RELEASE_TAG: ${{ vars.CYNTHIA_RELEASE_TAG }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install an actual Cynthia release and the sample
+        run: |
+          tag="$CYNTHIA_RELEASE_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(gh release view --repo serenagrace/cynthia --json tagName --jq .tagName)
+          fi
+          gh release view "$tag" --repo serenagrace/cynthia >/dev/null
+          python -m pip install "cynthia @ git+https://github.com/serenagrace/cynthia.git@$tag"
+          python -m pip install -e ".[dev]"
+          python -m pip check
+      - name: Check formatting
+        run: |
+          isort --check-only .
+          black --check --target-version py311 .
+      - name: Check plugin conformance
+        run: python -m cynthia.plugin_conformance .
+      - name: Run tests
+        run: python -m pytest -m "not discord_live" -q
