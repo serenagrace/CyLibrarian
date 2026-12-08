@@ -396,7 +396,11 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                     "/canalave/api/browse", json={}, headers={"Origin": origin}
                 )
                 assert result.status_code == 200 and result.json()["items"] == []
-            chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+            chromium = (
+                shutil.which("google-chrome")
+                or shutil.which("chromium")
+                or shutil.which("chromium-browser")
+            )
             if chromium:
                 browser = subprocess.Popen(
                     [
@@ -416,7 +420,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                 )
                 try:
                     port_file = tmp_path / "browser-profile" / "DevToolsActivePort"
-                    for _ in range(100):
+                    for _ in range(200):
                         if port_file.exists():
                             break
                         if browser.poll() is not None:
@@ -424,6 +428,8 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                                 "Synthetic browser exited before startup"
                             )
                         await asyncio.sleep(0.1)
+                    else:
+                        raise AssertionError("Synthetic browser did not start in 20s")
                     port = int(port_file.read_text().splitlines()[0])
                     async with aiohttp.ClientSession(trust_env=False) as session:
                         async with session.get(
