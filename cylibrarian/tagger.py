@@ -9,6 +9,7 @@ import re
 import shutil
 import socket
 import warnings
+from datetime import datetime
 
 import aiohttp
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -52,8 +53,9 @@ class AnalysisUnavailable(Exception):
 
 
 class LocalRuntime:
-    def __init__(self, models):
+    def __init__(self, models, gpu=False):
         self.models = str(models)
+        self.gpu = gpu
         self.process = None
         self.endpoint = None
         self.lock = asyncio.Lock()
@@ -77,10 +79,11 @@ class LocalRuntime:
                 OLLAMA_VULKAN="0",
                 OLLAMA_NUM_PARALLEL="1",
                 OLLAMA_MAX_LOADED_MODELS="1",
-                CUDA_VISIBLE_DEVICES="-1",
                 ROCR_VISIBLE_DEVICES="-1",
                 HIP_VISIBLE_DEVICES="-1",
             )
+            if not self.gpu:
+                env["CUDA_VISIBLE_DEVICES"] = "-1"
             nice = shutil.which("nice")
             command = (
                 [nice, "-n", "10", program, "serve"] if nice else [program, "serve"]
@@ -125,6 +128,18 @@ class LocalRuntime:
                 await process.wait()
 
 
+def image_capture_date(image):
+    try:
+        exif = image.getexif()
+        nested = exif.get_ifd(0x8769)
+        value = nested.get(0x9003) or exif.get(0x9003)
+        if not isinstance(value, str):
+            return None
+        return datetime.strptime(value, "%Y:%m:%d %H:%M:%S").date().isoformat()
+    except (ValueError, TypeError, OSError, SyntaxError):
+        return None
+
+
 def image_preview(path):
     try:
         with warnings.catch_warnings():
@@ -134,6 +149,7 @@ def image_preview(path):
                     "format": image.format,
                     "width": image.width,
                     "height": image.height,
+                    "capture_date": image_capture_date(image),
                 }
                 image = ImageOps.exif_transpose(image)
                 image.thumbnail((1024, 1024))
@@ -201,12 +217,14 @@ class Tagger:
         endpoint="http://127.0.0.1:11434",
         runtime=None,
         threads=2,
+        gpu=False,
     ):
         self.text_model = text_model
         self.image_model = image_model
         self.endpoint = endpoint.rstrip("/")
         self.runtime = runtime
         self.threads = threads
+        self.gpu = gpu
 
     async def analyze(self, kind, content, preview, *, feedback=None):
         model = self.text_model if kind == "text" else self.image_model
@@ -236,10 +254,11 @@ class Tagger:
             "options": {
                 "temperature": 0,
                 "num_predict": 768,
-                "num_gpu": 0,
                 "num_thread": self.threads,
             },
         }
+        if not self.gpu:
+            payload["options"]["num_gpu"] = 0
         if preview is not None:
             payload["images"] = [preview]
         try:

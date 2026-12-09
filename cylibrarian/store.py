@@ -16,7 +16,21 @@ import psycopg
 from PIL import Image
 from psycopg.rows import dict_row
 
-from .tagger import AnalysisUnavailable, image_preview
+from .tagger import AnalysisUnavailable, image_capture_date, image_preview
+
+SEARCH_VECTOR = """(
+    to_tsvector('simple', coalesce(i.name, '') || ' ' || coalesce(i.content, ''))
+    || to_tsvector('simple', coalesce((
+        SELECT string_agg(t.name, ' ') FROM item_tags it JOIN tags t ON t.id=it.tag_id
+        WHERE it.item_id=i.id), ''))
+    || coalesce((
+        SELECT jsonb_to_tsvector('simple', jsonb_agg(m.value), '"string"'::jsonb)
+        FROM metadata m WHERE m.item_id=i.id AND m.namespace IN ('google_photos', 'ocr')
+    ), ''::tsvector)
+    || to_tsvector('simple', coalesce((
+        SELECT string_agg(p.name, ' ') FROM faces f JOIN people p ON p.id=f.person_id
+        WHERE f.item_id=i.id), ''))
+)"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS canalave_schema (version integer PRIMARY KEY);
@@ -955,27 +969,11 @@ class Store:
             raise ValueError("Invalid search")
         async with await self.connect() as conn:
             cursor = await conn.execute(
-                """SELECT id, name, kind, classification, archived_at
-                   FROM items WHERE (classification != 'nsfw' OR %s)
-                   AND (to_tsvector('simple', coalesce(name, '') || ' ' || coalesce(content, ''))
-                       @@ plainto_tsquery('simple', %s)
-                       OR EXISTS (
-                           SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
-                           WHERE it.item_id=items.id
-                             AND to_tsvector('simple', t.name) @@ plainto_tsquery('simple', %s)
-                       )
-                       OR EXISTS (
-                           SELECT 1 FROM metadata m WHERE m.item_id=items.id
-                             AND m.namespace IN ('google_photos', 'ocr')
-                             AND to_tsvector('simple', m.value::text) @@ plainto_tsquery('simple', %s)
-                       )
-                       OR EXISTS (
-                           SELECT 1 FROM faces f JOIN people p ON p.id=f.person_id
-                           WHERE f.item_id=items.id
-                             AND to_tsvector('simple', p.name) @@ plainto_tsquery('simple', %s)
-                       ))
-                   ORDER BY created_at DESC LIMIT 10""",
-                (include_nsfw, query, query, query, query),
+                f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at
+                   FROM items i WHERE (i.classification != 'nsfw' OR %s)
+                   AND {SEARCH_VECTOR} @@ plainto_tsquery('simple', %s)
+                   ORDER BY i.created_at DESC LIMIT 10""",
+                (include_nsfw, query),
             )
             rows = await cursor.fetchall()
         return {
@@ -984,6 +982,44 @@ class Store:
                 for row in rows
             ]
         }
+
+    async def backfill_capture_date(self, offset=0):
+        async with await self.connect() as conn:
+            cur = await conn.execute(
+                """SELECT i.id, i.sha256 FROM items i
+                   WHERE i.kind='file' AND i.sha256 IS NOT NULL AND i.archived_at IS NOT NULL
+                   AND i.name ~* '[.](jpg|jpeg|png|gif|webp|bmp|tif|tiff|heic|heif|avif)$'
+                   AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.item_id=i.id
+                                   AND m.namespace='image' AND m.key='capture_date'
+                                   AND m.source='pillow')
+                   ORDER BY i.created_at, i.id LIMIT 1 OFFSET %s""",
+                (offset,),
+            )
+            item = await cur.fetchone()
+            if not item:
+                return False
+            digest = item["sha256"]
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("Invalid archive digest")
+
+            def read_date():
+                fd = os.open(
+                    self.root / "blobs" / digest[:2] / digest,
+                    os.O_RDONLY | os.O_NOFOLLOW,
+                )
+                with os.fdopen(fd, "rb") as file, Image.open(file) as image:
+                    return image_capture_date(image)
+
+            date = await asyncio.to_thread(read_date)
+            await conn.execute(
+                """INSERT INTO metadata (item_id,namespace,key,value,source)
+                   SELECT %s,'image','capture_date',%s::jsonb,'pillow'
+                   WHERE NOT EXISTS (SELECT 1 FROM metadata WHERE item_id=%s
+                                     AND namespace='image' AND key='capture_date'
+                                     AND source='pillow')""",
+                (item["id"], json.dumps(date), item["id"]),
+            )
+            return True
 
     async def portal_list(self, query="", offset=0, include_nsfw=False):
         if (
@@ -997,8 +1033,11 @@ class Store:
         query = query.strip()
         async with await self.connect() as conn:
             cur = await conn.execute(
-                """SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
+                f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
                           a.status AS analysis_status, (a.error IS NOT NULL) AS retry_pending,
+                          COALESCE(d.taken, d.exif, d.file_date) AS date,
+                          CASE WHEN d.taken IS NOT NULL OR d.exif IS NOT NULL THEN 'capture'
+                               WHEN d.file_date IS NOT NULL THEN 'file' END AS date_source,
                           ARRAY(SELECT DISTINCT t.name FROM item_tags it
                                 JOIN tags t ON t.id=it.tag_id
                                 WHERE it.item_id=i.id ORDER BY t.name LIMIT 10) AS tags,
@@ -1013,24 +1052,32 @@ class Store:
                                                            WHEN 'ocr' THEN 1 ELSE 2 END,
                                            id LIMIT 3) m), '[]'::json) AS metadata
                    FROM items i LEFT JOIN analysis_jobs a ON a.item_id=i.id
+                   LEFT JOIN LATERAL (
+                     SELECT
+                       (SELECT to_char(to_timestamp((m.value->'photoTakenTime'->>'timestamp')::numeric)
+                                      AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+                        FROM metadata m WHERE m.item_id=i.id AND m.namespace='google_photos'
+                          AND CASE WHEN m.value->'photoTakenTime'->>'timestamp' ~ '^[0-9]{{1,12}}$'
+                            THEN (m.value->'photoTakenTime'->>'timestamp')::numeric
+                              BETWEEN 0 AND 253402300799 ELSE false END
+                        ORDER BY m.id LIMIT 1) AS taken,
+                       (SELECT m.value #>> '{{}}' FROM metadata m
+                        WHERE m.item_id=i.id AND m.namespace='image' AND m.key='capture_date'
+                          AND jsonb_typeof(m.value)='string'
+                        ORDER BY m.id LIMIT 1) AS exif,
+                       (SELECT to_char(to_timestamp((s.metadata->'member'->>'mtime')::numeric)
+                                      AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+                        FROM sources s WHERE s.item_id=i.id
+                          AND CASE WHEN s.metadata->'member'->>'mtime' ~ '^[0-9]{{1,12}}([.][0-9]{{1,6}})?$'
+                            THEN (s.metadata->'member'->>'mtime')::numeric
+                              BETWEEN 0 AND 253402300799 ELSE false END
+                        ORDER BY s.imported_at LIMIT 1) AS file_date
+                   ) d ON true
                    WHERE (i.classification != 'nsfw' OR %s)
-                   AND (%s = '' OR
-                        to_tsvector('simple', coalesce(i.name,'') || ' ' || coalesce(i.content,''))
-                            @@ plainto_tsquery('simple', %s)
-                        OR EXISTS (
-                            SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
-                            WHERE it.item_id=i.id AND to_tsvector('simple',t.name)
-                                  @@ plainto_tsquery('simple',%s))
-                        OR EXISTS (
-                            SELECT 1 FROM metadata m WHERE m.item_id=i.id
-                              AND m.namespace IN ('google_photos','ocr')
-                              AND to_tsvector('simple',m.value::text) @@ plainto_tsquery('simple',%s))
-                        OR EXISTS (
-                            SELECT 1 FROM faces f JOIN people p ON p.id=f.person_id
-                            WHERE f.item_id=i.id AND to_tsvector('simple',p.name)
-                                  @@ plainto_tsquery('simple',%s)))
-                   ORDER BY i.created_at DESC, i.id DESC LIMIT 31 OFFSET %s""",
-                (include_nsfw, query, query, query, query, query, offset),
+                   AND (%s = '' OR {SEARCH_VECTOR} @@ plainto_tsquery('simple', %s))
+                   ORDER BY COALESCE(d.taken, d.exif, d.file_date) DESC NULLS LAST,
+                            i.id DESC LIMIT 31 OFFSET %s""",
+                (include_nsfw, query, query, offset),
             )
             rows = await cur.fetchall()
         return {
@@ -1070,7 +1117,18 @@ class Store:
             rows = await cur.fetchall()
             metadata = []
             for row in rows[:32]:
-                value = json.dumps(row["value"], ensure_ascii=False)
+                if (
+                    row["namespace"] == "ocr"
+                    and row["key"] == "text"
+                    and isinstance(row["value"], str)
+                ):
+                    value = "\n".join(
+                        re.sub(r"[^\S\n]+", " ", line).strip()
+                        for line in row["value"].splitlines()
+                    ).strip()
+                    value = re.sub(r"\n{3,}", "\n\n", value)
+                else:
+                    value = json.dumps(row["value"], ensure_ascii=False)
                 metadata.append(
                     {
                         "namespace": row["namespace"],

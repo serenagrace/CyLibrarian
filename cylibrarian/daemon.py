@@ -192,7 +192,10 @@ class LibrarianDaemon(ServiceDaemon):
             threads = self.context.config.get("canalave.analysis_threads", 2)
             if type(threads) is not int or not 1 <= threads <= 8:
                 raise ValueError("canalave.analysis_threads must be between 1 and 8")
-            self.runtime = LocalRuntime(self.root / "ollama-models")
+            gpu = self.context.config.get("canalave.analysis_gpu", False)
+            if type(gpu) is not bool:
+                raise ValueError("canalave.analysis_gpu must be a boolean")
+            self.runtime = LocalRuntime(self.root / "ollama-models", gpu=gpu)
             self.vision = VisualAnalyzer(self.root / "vision-models", threads)
             text_model = self.context.config.get("canalave.text_model", "llama3.2:3b")
             self.tagger = EnsembleTagger(
@@ -201,12 +204,14 @@ class LibrarianDaemon(ServiceDaemon):
                     self.context.config.get("canalave.image_model", "qwen2.5vl:7b"),
                     runtime=self.runtime,
                     threads=threads,
+                    gpu=gpu,
                 ),
                 Tagger(
                     text_model,
                     self.context.config.get("canalave.second_image_model", "gemma3:4b"),
                     runtime=self.runtime,
                     threads=threads,
+                    gpu=gpu,
                 ),
             )
             await self.store.initialize()
@@ -360,8 +365,27 @@ class LibrarianDaemon(ServiceDaemon):
 
     async def run(self):
         await asyncio.gather(
-            self._ingest_loop(), self._analysis_loop(), self._inbox_loop()
+            self._ingest_loop(),
+            self._analysis_loop(),
+            self._inbox_loop(),
+            self._date_loop(),
         )
+
+    async def _date_loop(self):
+        offset = 0
+        while self.ns.run:
+            try:
+                indexed = False
+                if await self.inbox.state() == "running":
+                    indexed = await self.store.backfill_capture_date(offset)
+                    if not indexed:
+                        offset = 0
+            except Exception:
+                logger.exception("Canalave capture date indexing failed")
+                offset += 1
+                await asyncio.sleep(5)
+            else:
+                await asyncio.sleep(1 if indexed else 60)
 
     async def _ingest_loop(self):
         while self.ns.run:

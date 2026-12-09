@@ -141,6 +141,14 @@ items are excluded unless selected; the model can
 miss explicit material, including in analyzed items. Original downloads,
 OCR, metadata, and face crops are sensitive. Long text and metadata are shown
 as labeled excerpts; the stored originals and metadata are not truncated.
+Browse groups items by date, using Google Photos capture time, then EXIF
+original capture date, then the source file's modification time. File dates
+are labeled and may not be capture dates. Google Photos and file timestamps
+use UTC dates; EXIF dates use the camera's recorded date. Items without a
+usable date appear last. Archived images receive EXIF dates
+gradually while ingest is running. Search matches words across names, text,
+tags, OCR, Google Photos metadata, and named people. OCR display normalizes
+whitespace; the database retains the raw OCR output.
 
 While Cynthia is stopped, run the following from **Cynthia's application
 working directory** with its Python environment. Enter a new password at the
@@ -176,6 +184,12 @@ origin must match the browser URL, including any non-default port. Use a
 certificate trusted by your devices for that hostname. Failed or missing
 credentials and invalid network settings prevent portal route registration.
 Sessions are lost when CyAPI restarts.
+
+For temporary testing only, `canalave.portal_password_bypass: true` disables
+the password prompt. Anyone on an allowed LAN can then access and control the
+archive. HTTPS, the proxy credential, private network checks, sessions, and
+origin checks remain required. The bypass defaults to false; remove it and
+restart Cynthia after testing.
 
 For an existing Nginx host, adapt this example **without applying it until its
 addresses, TLS files, firewall rules, and other virtual hosts are checked**:
@@ -247,8 +261,12 @@ env/bin/python bin/setup_vision_models.py /raidarchive/canalave/vision-models
 ```
 
 The daemon starts its own low-priority Ollama server using the private
-`ollama-models/` directory, with cloud and GPU use disabled. It requests
-CPU-only inference, two threads by default, and one loaded model at a time.
+`ollama-models/` directory, with cloud and GPU use disabled by default. It
+requests CPU-only inference, two threads by default, and one loaded model at a
+time. Set `canalave.analysis_gpu: true` and restart to allow Ollama to use
+NVIDIA GPU acceleration. Ollama decides how much of each model fits in VRAM
+and may fall back to CPU. GPU use can interfere with OBS or other workloads;
+disable the option if needed. OpenCV and Tesseract remain CPU-only.
 Provision the models in that same directory before use. For example, with an
 unused loopback port, start a temporary provisioning server:
 

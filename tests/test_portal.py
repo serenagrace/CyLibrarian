@@ -5,6 +5,7 @@ import os
 import shutil
 import socket
 import subprocess
+import uuid
 from types import SimpleNamespace
 
 import aiohttp
@@ -90,6 +91,156 @@ def test_portal_login_limits_failed_attempts(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_password_bypass_keeps_proxy_session_and_origin_checks(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    create_credentials(tmp_path, PASSWORD)
+    _, _, key = load_credentials(tmp_path)
+
+    async def run():
+        config = portal_config(tmp_path)
+        config["canalave.portal_password_bypass"] = True
+
+        async def request(*args, **kwargs):
+            return {"items": [], "more": False}
+
+        host = WebHost([8123])
+        host.register_exports(
+            "cylibrarian",
+            ["cylibrarian.web:create_router"],
+            SimpleNamespace(config=config, request=request),
+        )
+        app = host._servers[8123].config.app
+        transport = httpx.ASGITransport(app=app, client=("192.168.20.8", 5000))
+        headers = {"x-canalave-proxy-key": key, "origin": ORIGIN}
+        async with httpx.AsyncClient(
+            transport=transport, base_url=ORIGIN, headers=headers
+        ) as client:
+            assert (await client.get("/canalave/api/session-mode")).json()[
+                "password_bypass"
+            ]
+            assert (
+                await client.post("/canalave/api/browse", json={})
+            ).status_code == 401
+            assert (
+                await client.post(
+                    "/canalave/api/login",
+                    json={},
+                    headers={"origin": "https://evil.test"},
+                )
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/canalave/api/login",
+                    json={},
+                    headers={"x-canalave-proxy-key": "wrong"},
+                )
+            ).status_code == 404
+            assert (
+                await client.post("/canalave/api/login", json={})
+            ).status_code == 204
+            assert (
+                await client.post("/canalave/api/browse", json={})
+            ).status_code == 200
+            assert (
+                await client.post(
+                    "/canalave/api/browse",
+                    json={},
+                    headers={"origin": "https://evil.test"},
+                )
+            ).status_code == 403
+            assert (
+                await client.get(
+                    "/canalave/media/00000000-0000-0000-0000-000000000001",
+                    headers={"x-canalave-proxy-key": "wrong"},
+                )
+            ).status_code == 404
+        public = httpx.ASGITransport(app=app, client=("8.8.8.8", 5000))
+        async with httpx.AsyncClient(
+            transport=public, base_url=ORIGIN, headers=headers
+        ) as client:
+            assert (
+                await client.post("/canalave/api/login", json={})
+            ).status_code == 404
+
+    asyncio.run(run())
+
+
+def test_browse_dates_and_existing_image_backfill(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            exif = Image.Exif()
+            exif[36867] = "2020:06:07 12:34:56"
+            image = io.BytesIO()
+            Image.new("RGB", (20, 20), "blue").save(image, format="JPEG", exif=exif)
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as file:
+                file.write(image.getvalue())
+            photo = await daemon.submit("file", stage["token"], "photo.jpg", False, {})
+            await daemon.store.process_next()
+            tagger = SimpleNamespace(
+                analyze=lambda *args: asyncio.sleep(
+                    0, result=("test", {"tags": [], "safety": "safe"})
+                )
+            )
+            await daemon.store.analyze_next(tagger)
+            fallback = await daemon.submit("text", "file date", "file", False, {})
+            taken = await daemon.submit("text", "capture date", "taken", False, {})
+            unknown = await daemon.submit("text", "no date", "unknown", False, {})
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "DELETE FROM metadata WHERE item_id=%s AND namespace='image' AND key='capture_date'",
+                    (photo["item_id"],),
+                )
+                await conn.execute(
+                    "INSERT INTO sources (id,item_id,kind,metadata) VALUES (%s,%s,'inbox',%s::jsonb)",
+                    (
+                        uuid.uuid4(),
+                        fallback["item_id"],
+                        json.dumps({"member": {"mtime": 1640995200}}),
+                    ),
+                )
+                await conn.execute(
+                    "INSERT INTO metadata (item_id,namespace,key,value,source) VALUES (%s,'google_photos','sidecar',%s::jsonb,'test')",
+                    (
+                        taken["item_id"],
+                        json.dumps({"photoTakenTime": {"timestamp": "1609459200"}}),
+                    ),
+                )
+                await conn.execute(
+                    "INSERT INTO metadata (item_id,namespace,key,value,source) VALUES (%s,'image','capture_date',%s::jsonb,'pillow')",
+                    (taken["item_id"], json.dumps("2010-01-01")),
+                )
+                await conn.execute(
+                    "INSERT INTO metadata (item_id,namespace,key,value,source) VALUES (%s,'google_photos','sidecar',%s::jsonb,'test')",
+                    (
+                        unknown["item_id"],
+                        json.dumps(
+                            {"photoTakenTime": {"timestamp": "99999999999999999999"}}
+                        ),
+                    ),
+                )
+            assert await daemon.store.backfill_capture_date()
+            assert not await daemon.store.backfill_capture_date()
+            result = (await daemon.store.portal_list())["items"]
+            assert [item["id"] for item in result] == [
+                fallback["item_id"],
+                taken["item_id"],
+                photo["item_id"],
+                unknown["item_id"],
+            ]
+            assert [(item["date"], item["date_source"]) for item in result] == [
+                ("2022-01-01", "file"),
+                ("2021-01-01", "capture"),
+                ("2020-06-07", "capture"),
+                (None, None),
+            ]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     create_credentials(tmp_path, PASSWORD)
@@ -142,7 +293,10 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 await conn.execute(
                     """INSERT INTO metadata (item_id,namespace,key,value,source)
                        VALUES (%s,'ocr','text',%s::jsonb,'test')""",
-                    (visible["item_id"], json.dumps("synthetic archive words")),
+                    (
+                        visible["item_id"],
+                        json.dumps("synthetic\n archive   words\n\n\n end"),
+                    ),
                 )
                 await conn.execute(
                     """INSERT INTO metadata (item_id,namespace,key,value,source)
@@ -198,6 +352,18 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 assert [row["id"] for row in result.json()["items"]] == [
                     visible["item_id"]
                 ]
+                for query in ("archive garden", "words garden"):
+                    assert [
+                        row["id"]
+                        for row in (
+                            await client.post(
+                                "/canalave/api/browse", json={"query": query}
+                            )
+                        ).json()["items"]
+                    ] == [visible["item_id"]]
+                    assert (await daemon.search(query))["items"][0]["id"] == visible[
+                        "item_id"
+                    ]
                 all_items = (await client.post("/canalave/api/browse", json={})).json()[
                     "items"
                 ]
@@ -207,7 +373,7 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 assert "garden" in by_id[visible["item_id"]]["tags"]
                 assert any(
                     entry["namespace"] == "ocr"
-                    and entry["value"] == '"synthetic archive words"'
+                    and entry["value"] == '"synthetic\\n archive   words\\n\\n\\n end"'
                     for entry in by_id[visible["item_id"]]["metadata"]
                 )
                 assert by_id[pending["item_id"]]["analysis_status"] == "queued"
@@ -221,7 +387,7 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 assert detail["found"] and "sha256" not in detail
                 assert any(
                     entry["namespace"] == "ocr"
-                    and entry["value"] == '"synthetic archive words"'
+                    and entry["value"] == "synthetic\narchive words\n\nend"
                     for entry in detail["metadata"]
                 )
                 assert any(
@@ -317,7 +483,8 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bypass", [False, True])
+def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
     if not shutil.which("nginx") or not shutil.which("openssl"):
         pytest.skip("nginx and openssl are required")
     monkeypatch.chdir(tmp_path)
@@ -402,10 +569,14 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
             "files_processed": 1,
             "analysis": {"queued": 1},
         }
+        pagination = {"enabled": False}
 
         async def request(daemon, operation, **kwargs):
             if operation == "portal_list":
-                return {"items": [item], "more": False}
+                return {
+                    "items": [item],
+                    "more": pagination["enabled"] and kwargs.get("offset", 0) == 0,
+                }
             if operation == "portal_item":
                 return {
                     "found": True,
@@ -438,6 +609,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                     "canalave": {
                         "path": str(tmp_path),
                         "portal_enabled": True,
+                        "portal_password_bypass": bypass,
                         "portal_origin": origin,
                         "portal_networks": ["127.0.0.0/8"],
                     }
@@ -467,7 +639,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                 assert (
                     await client.post(
                         "/canalave/api/login",
-                        json={"password": PASSWORD},
+                        json={} if bypass else {"password": PASSWORD},
                         headers={"Origin": origin},
                     )
                 ).status_code == 204
@@ -553,18 +725,21 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                                 ):
                                     break
                                 await asyncio.sleep(0.1)
-                            await evaluate(
-                                "document.querySelector('#password').value = "
-                                + json.dumps(PASSWORD)
-                                + "; document.querySelector('#login-form').requestSubmit();"
-                            )
+                            if not bypass:
+                                await evaluate(
+                                    "document.querySelector('#password').value = "
+                                    + json.dumps(PASSWORD)
+                                    + "; document.querySelector('#login-form').requestSubmit();"
+                                )
                             for _ in range(100):
                                 if await evaluate(
                                     "!document.querySelector('#app').hidden && "
                                     "document.querySelector('#results img') !== null && "
-                                    "document.querySelector('#results').textContent.includes('garden') && "
-                                    "document.querySelector('#results').textContent.includes('image / width: 20') && "
-                                    "document.querySelector('#results').textContent.includes('Classification pending') && "
+                                    "!document.querySelector('#results').textContent.includes('garden') && "
+                                    "!document.querySelector('#results').textContent.includes('image / width: 20') && "
+                                    "document.querySelector('#results').textContent.includes('Pending') && "
+                                    "document.querySelector('#previous').hidden && "
+                                    "document.querySelector('#next').hidden && "
                                     "document.querySelector('#progress-label').textContent.includes('0/1')"
                                 ):
                                     break
@@ -576,12 +751,36 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                                 raise AssertionError(
                                     f"Browser did not render archive: {state}"
                                 )
+                            pagination["enabled"] = True
+                            await evaluate(
+                                "document.querySelector('#search-form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "!document.querySelector('#next').hidden"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Next page was not shown")
+                            await evaluate("document.querySelector('#next').click()")
+                            for _ in range(100):
+                                if await evaluate(
+                                    "!document.querySelector('#previous').hidden && "
+                                    "document.querySelector('#next').hidden"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Previous page was not shown")
                             await evaluate(
                                 "document.querySelector('#results button').click()"
                             )
                             for _ in range(100):
                                 if await evaluate(
-                                    "document.querySelector('#detail img') !== null"
+                                    "document.querySelector('#detail img') !== null && "
+                                    "document.querySelector('#detail').textContent.includes('garden') && "
+                                    "document.querySelector('#detail').textContent.includes('image / width: 20')"
                                 ):
                                     break
                                 await asyncio.sleep(0.1)

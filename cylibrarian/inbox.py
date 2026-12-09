@@ -289,7 +289,9 @@ class Inbox:
     def _read_entries(self, path, raw, processed):
         if not path.name.lower().endswith((".tgz", ".tar.gz")):
             if 0 not in processed:
-                yield 0, path.name, self._stage(raw), {}
+                yield 0, path.name, self._stage(raw), {
+                    "mtime": os.fstat(raw.fileno()).st_mtime
+                }
             return
         with gzip.GzipFile(fileobj=raw) as compressed:
             stream = TarStream(compressed)

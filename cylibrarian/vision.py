@@ -126,6 +126,15 @@ class VisualAnalyzer:
                     image = ImageOps.exif_transpose(image)
                     image.thumbnail((4096, 4096))
                     image = image.convert("RGB")
+                    if max(image.size) < 1200:
+                        scale = min(2, 1200 / max(image.size))
+                        image = image.resize(
+                            (
+                                max(1, round(image.width * scale)),
+                                max(1, round(image.height * scale)),
+                            ),
+                            Image.Resampling.LANCZOS,
+                        )
                     data = io.BytesIO()
                     image.save(data, format="PNG")
             env = dict(os.environ, OMP_THREAD_LIMIT=str(self.threads))

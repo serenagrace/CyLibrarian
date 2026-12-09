@@ -23,8 +23,8 @@ dependency_repositories = { cyapi = "serenagrace/cyapi" }
 daemons = ["cylibrarian.daemon:LibrarianDaemon"]
 cogs = ["cylibrarian.cog"]
 web = ["cylibrarian.web:create_router"]
-config_defaults = '{"canalave": {"path": "/raidarchive/canalave", "postgres_user": "", "text_model": "llama3.2:3b", "image_model": "qwen2.5vl:7b", "second_image_model": "gemma3:4b", "analysis_threads": 2, "portal_enabled": false, "portal_origin": "", "portal_networks": []}}'
-config_schema = '{"canalave.path": "string", "canalave.postgres_user": "string", "canalave.text_model": "string", "canalave.image_model": "string", "canalave.second_image_model": "string", "canalave.analysis_threads": "integer", "canalave.portal_enabled": "boolean", "canalave.portal_origin": "string", "canalave.portal_networks": "array"}'
+config_defaults = '{"canalave": {"path": "/raidarchive/canalave", "postgres_user": "", "text_model": "llama3.2:3b", "image_model": "qwen2.5vl:7b", "second_image_model": "gemma3:4b", "analysis_threads": 2, "analysis_gpu": false, "portal_enabled": false, "portal_password_bypass": false, "portal_origin": "", "portal_networks": []}}'
+config_schema = '{"canalave.path": "string", "canalave.postgres_user": "string", "canalave.text_model": "string", "canalave.image_model": "string", "canalave.second_image_model": "string", "canalave.analysis_threads": "integer", "canalave.analysis_gpu": "boolean", "canalave.portal_enabled": "boolean", "canalave.portal_password_bypass": "boolean", "canalave.portal_origin": "string", "canalave.portal_networks": "array"}'
 
 [tool.setuptools.packages.find]
 include = ["cylibrarian*"]

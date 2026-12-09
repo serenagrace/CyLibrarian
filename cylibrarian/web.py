@@ -82,6 +82,7 @@ def create_router(context):
     router = APIRouter()
     router.cynthia_web_config_paths = (
         "canalave.portal_enabled",
+        "canalave.portal_password_bypass",
         "canalave.portal_origin",
         "canalave.portal_networks",
     )
@@ -89,6 +90,9 @@ def create_router(context):
         return router
     origin = context.config.get("canalave.portal_origin", "")
     try:
+        password_bypass = context.config.get("canalave.portal_password_bypass", False)
+        if type(password_bypass) is not bool:
+            raise ValueError
         parsed = urlsplit(origin)
         if (
             parsed.scheme != "https"
@@ -195,16 +199,19 @@ def create_router(context):
                 attempts[address].popleft()
             if not attempts[address]:
                 del attempts[address]
-        if len(attempts) >= 4096 and peer not in attempts:
-            raise HTTPException(429)
-        history = attempts[peer]
-        if len(history) >= 5:
-            raise HTTPException(429)
-        history.append(now)
-        async with hash_slots:
-            valid = await asyncio.to_thread(
-                verify_password, body.get("password"), salt, expected
-            )
+        if password_bypass:
+            valid = not body
+        else:
+            if len(attempts) >= 4096 and peer not in attempts:
+                raise HTTPException(429)
+            history = attempts[peer]
+            if len(history) >= 5:
+                raise HTTPException(429)
+            history.append(now)
+            async with hash_slots:
+                valid = await asyncio.to_thread(
+                    verify_password, body.get("password"), salt, expected
+                )
         if not valid:
             raise HTTPException(401, "Invalid login")
         attempts.pop(peer, None)
@@ -227,6 +234,14 @@ def create_router(context):
             path="/canalave",
         )
         return response
+
+    @router.get("/canalave/api/session-mode", dependencies=[Depends(proxy_check)])
+    async def session_mode():
+        return Response(
+            json.dumps({"password_bypass": password_bypass}),
+            media_type="application/json",
+            headers=SECURITY_HEADERS,
+        )
 
     @router.post("/canalave/api/logout")
     async def logout(request: Request, token=Depends(session_check)):

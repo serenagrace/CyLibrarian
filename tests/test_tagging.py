@@ -16,9 +16,11 @@ from cylibrarian.cog import LibrarianCog
 from cylibrarian.tagger import (
     AnalysisUnavailable,
     EnsembleTagger,
+    LocalRuntime,
     Tagger,
     parse_response,
 )
+from cylibrarian.vision import VisualAnalyzer
 
 
 def test_response_validation_and_confidence():
@@ -34,6 +36,68 @@ def test_response_validation_and_confidence():
     }
     with pytest.raises(AnalysisUnavailable):
         parse_response('{"safety":"safe","tags":[{"name":"x","confidence":"99%"}]}')
+
+
+def test_ocr_upscales_small_images_and_preserves_output(monkeypatch):
+    source = io.BytesIO()
+    Image.new("RGB", (200, 100), "white").save(source, format="PNG")
+    original = source.getvalue()
+    monkeypatch.setattr("cylibrarian.vision.shutil.which", lambda name: "/tesseract")
+
+    def run(command, *, input, **kwargs):
+        with Image.open(io.BytesIO(input)) as image:
+            assert image.size == (400, 200)
+        return SimpleNamespace(stdout=b"synthetic  text\n\nline\n")
+
+    monkeypatch.setattr("cylibrarian.vision.subprocess.run", run)
+    assert VisualAnalyzer(None).ocr(io.BytesIO(original)) == "synthetic  text\n\nline\n"
+    assert source.getvalue() == original
+
+
+def test_local_runtime_respects_gpu_opt_in(tmp_path, monkeypatch):
+    async def run():
+        envs = []
+        process = SimpleNamespace(returncode=None)
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        monkeypatch.setattr(
+            "cylibrarian.tagger.shutil.which", lambda name: "/bin/" + name
+        )
+
+        async def create(*args, **kwargs):
+            envs.append(kwargs["env"])
+            return process
+
+        class Response:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+        class Session:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            def get(self, url):
+                return Response()
+
+        monkeypatch.setattr("cylibrarian.tagger.asyncio.create_subprocess_exec", create)
+        monkeypatch.setattr("cylibrarian.tagger.aiohttp.ClientSession", Session)
+        await LocalRuntime(tmp_path).start()
+        await LocalRuntime(tmp_path, gpu=True).start()
+        assert envs[0]["CUDA_VISIBLE_DEVICES"] == "-1"
+        assert "CUDA_VISIBLE_DEVICES" not in envs[1]
+        assert all(env["OLLAMA_NO_CLOUD"] == "1" for env in envs)
+
+    asyncio.run(run())
 
 
 def test_video_sampling_queues_tags_and_uncertain_safety(daemon, tmp_path):
@@ -216,6 +280,11 @@ def test_tagger_uses_only_installed_local_model():
             assert requests[0]["stream"] is False
             assert requests[0]["options"]["num_gpu"] == 0
             assert requests[0]["options"]["num_thread"] == 2
+            gpu_tagger = Tagger(
+                "local:1", "local:1", endpoint=f"http://127.0.0.1:{port}", gpu=True
+            )
+            await gpu_tagger.analyze("text", "synthetic", None)
+            assert "num_gpu" not in requests[-1]["options"]
             with pytest.raises(AnalysisUnavailable):
                 await tagger.analyze("image", None, "image")
             tagger.image_model = "local:1"
@@ -227,16 +296,16 @@ def test_tagger_uses_only_installed_local_model():
                 }
             ]
             await tagger.analyze("image", None, "image", feedback=feedback)
-            assert requests[1]["images"] == ["image"]
-            assert json.dumps(feedback) in requests[1]["prompt"]
+            assert requests[-1]["images"] == ["image"]
+            assert json.dumps(feedback) in requests[-1]["prompt"]
             assert (
                 "Judge this item's content and safety independently"
-                in requests[1]["prompt"]
+                in requests[-1]["prompt"]
             )
             tagger.text_model = "remote-cloud"
             with pytest.raises(AnalysisUnavailable):
                 await tagger.analyze("text", "private", None)
-            assert len(requests) == 2
+            assert len(requests) == 3
         finally:
             await runner.cleanup()
 
@@ -541,7 +610,12 @@ def test_photo_metadata_and_unavailable_model(daemon):
                     (photo["item_id"],),
                 )
                 metadata = {row["key"]: row["value"] for row in await cursor.fetchall()}
-            assert metadata == {"width": 30, "height": 20, "format": "PNG"}
+            assert metadata == {
+                "width": 30,
+                "height": 20,
+                "format": "PNG",
+                "capture_date": None,
+            }
         finally:
             await daemon.shutdown()
 

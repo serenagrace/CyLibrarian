@@ -6,6 +6,7 @@ let reviewSeen = [];
 let faceSeen = [];
 let progressTimer = null;
 let lastProgress = null;
+let passwordBypass = false;
 
 function message(text) { $("message").textContent = text; }
 function node(tag, text) {
@@ -40,13 +41,18 @@ function showLogin() {
   $("status").textContent = "";
 }
 async function api(path, body = {}) {
-  const response = await fetch(`/canalave/api/${path}`, {
+  const options = {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify(body),
     credentials: "same-origin",
     cache: "no-store"
-  });
+  };
+  let response = await fetch(`/canalave/api/${path}`, options);
+  if (response.status === 401 && passwordBypass && path !== "login") {
+    const login = await fetch("/canalave/api/login", {...options, body: "{}"});
+    if (login.ok) response = await fetch(`/canalave/api/${path}`, options);
+  }
   if (!response.ok) {
     const error = new Error(response.status === 401 ? "Please sign in." : `Request failed (${response.status}).`);
     error.status = response.status;
@@ -83,16 +89,28 @@ $("login-form").addEventListener("submit", (event) => {
     const password = $("password").value;
     $("password").value = "";
     await api("login", {password});
-    $("login").hidden = true;
-    $("logout").hidden = false;
-    $("app").hidden = false;
-    await browse();
-    await status();
-    clearInterval(progressTimer);
-    progressTimer = setInterval(() => status().catch((error) => {
-      if (error.status === 401) showLogin();
-    }), 15000);
+    await startApp(true);
   });
+});
+async function startApp(showLogout) {
+  $("login").hidden = true;
+  $("logout").hidden = !showLogout;
+  $("app").hidden = false;
+  await browse();
+  await status();
+  clearInterval(progressTimer);
+  progressTimer = setInterval(() => status().catch((error) => {
+    if (error.status === 401) showLogin();
+  }), 15000);
+}
+run(async () => {
+  const response = await fetch("/canalave/api/session-mode", {credentials: "same-origin", cache: "no-store"});
+  if (!response.ok) throw new Error(`Request failed (${response.status}).`);
+  passwordBypass = (await response.json()).password_bypass;
+  if (passwordBypass) {
+    await api("login");
+    await startApp(false);
+  }
 });
 $("logout").addEventListener("click", () => run(async () => {
   await api("logout");
@@ -117,35 +135,43 @@ async function browse() {
   const target = $("results");
   target.replaceChildren();
   if (!data.items.length) target.append(node("p", "No items found."));
+  let dateGroup;
+  let grid;
   for (const item of data.items) {
+    const label = item.date || "Unknown date";
+    if (label !== dateGroup) {
+      dateGroup = label;
+      target.append(node("h3", label));
+      grid = node("div");
+      grid.className = "grid";
+      target.append(grid);
+    }
     const card = node("article");
     card.className = "item";
-    const open = button(item.name, () => showItem(item.id));
+    const open = button("", () => showItem(item.id));
+    open.setAttribute("aria-label", `${item.name}${item.analysis_status === "queued" ? " — classification pending" : ""}`);
     if (item.kind === "file" && item.archived_at && imageType(item.name)) {
       const image = node("img");
       image.alt = item.name;
       image.loading = "lazy";
       image.src = mediaUrl(item.id, true);
       open.append(image);
-    }
+    } else open.textContent = item.name;
     card.append(open);
-    if (item.classification === "nsfw") card.append(node("p", "NSFW"));
     if (item.analysis_status === "queued") {
-      card.append(node("p", item.retry_pending ? "Classification pending (retry scheduled)" : "Classification pending"));
+      const badge = node("span", item.retry_pending ? "Pending (retry)" : "Pending");
+      badge.className = "pending";
+      card.append(badge);
     }
-    card.append(node("p", item.tags.length ? `Tags: ${item.tags.join(", ")}` :
-      item.analysis_status === "queued" ? "No tags yet." : "No tags found."));
-    for (const entry of item.metadata) {
-      const data = node("pre", `${entry.namespace} / ${entry.key}: ${entry.value}${entry.truncated ? " … [truncated]" : ""}`);
-      data.className = "metadata";
-      card.append(data);
+    if (item.date_source === "file") {
+      const badge = node("span", "File date");
+      badge.className = "file-date";
+      card.append(badge);
     }
-    if (!item.metadata.length) card.append(node("p", "No metadata yet."));
-    else card.append(node("p", "Open for full details."));
-    target.append(card);
+    grid.append(card);
   }
-  $("previous").disabled = offset === 0;
-  $("next").disabled = !data.more;
+  $("previous").hidden = offset === 0;
+  $("next").hidden = !data.more;
 }
 $("previous").addEventListener("click", () => run(async () => { offset = Math.max(0, offset - 30); await browse(); }));
 $("next").addEventListener("click", () => run(async () => { offset += 30; await browse(); }));
@@ -189,6 +215,7 @@ async function showItem(id) {
       target.append(results);
     }));
   }
+  target.scrollIntoView({behavior: "smooth", block: "start"});
 }
 
 $("load-review").addEventListener("click", () => run(() => loadReview()));
