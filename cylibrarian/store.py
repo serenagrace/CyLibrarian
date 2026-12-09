@@ -1709,11 +1709,15 @@ class Store:
         item_id = uuid.UUID(item_id)
         if not isinstance(name, str) or type(include_nsfw) is not bool:
             raise ValueError("Invalid tag")
-        name = normalize_tag(name)
-        if not 1 <= len(name) <= 1024 or not name.isprintable():
+        names = list(
+            dict.fromkeys(
+                normalize_tag(part) for part in name.split(",") if part.strip()
+            )
+        )
+        if not names or any(
+            not 1 <= len(tag) <= 1024 or not tag.isprintable() for tag in names
+        ):
             raise ValueError("Invalid tag")
-        if name == "nsfw":
-            return await self.review_classify(str(item_id), True, include_nsfw)
         async with await self.connect() as conn:
             await conn.execute(
                 "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
@@ -1721,17 +1725,32 @@ class Store:
             )
             cursor = await conn.execute(
                 """SELECT id FROM items WHERE id=%s
-                   AND (classification != 'nsfw' OR %s) FOR SHARE""",
+                   AND (classification != 'nsfw' OR %s) FOR UPDATE""",
                 (item_id, include_nsfw),
             )
             if not await cursor.fetchone():
                 return {"found": False}
+            if "nsfw" in names:
+                await conn.execute(
+                    """INSERT INTO analysis_jobs (item_id,status,reviewed_nsfw)
+                       VALUES (%s,'queued',true) ON CONFLICT (item_id)
+                       DO UPDATE SET reviewed_nsfw=true,updated_at=now()""",
+                    (item_id,),
+                )
+                await conn.execute(
+                    "UPDATE items SET classification='nsfw' WHERE id=%s", (item_id,)
+                )
+                await conn.execute(
+                    """UPDATE review_queue SET status='accepted'
+                       WHERE item_id=%s AND kind='safety' AND status='pending'""",
+                    (item_id,),
+                )
             await conn.execute(
                 """DELETE FROM review_queue WHERE item_id=%s AND kind='tag'
-                   AND suggestion=%s AND source='user' AND status='rejected'""",
-                (item_id, name),
+                   AND suggestion=ANY(%s::text[]) AND source='user' AND status='rejected'""",
+                (item_id, names),
             )
-            await self._add_tags(conn, item_id, [name], "user")
+            await self._add_tags(conn, item_id, names, "user")
             return {"found": True}
 
     async def review_remove_tag(self, item_id, name, include_nsfw=False):
@@ -1755,13 +1774,11 @@ class Store:
             )
             if not await cur.fetchone():
                 return {"found": False}
-            cur = await conn.execute(
+            await conn.execute(
                 """DELETE FROM item_tags it USING tags t
-                   WHERE it.item_id=%s AND it.tag_id=t.id AND t.name=%s RETURNING it.tag_id""",
+                   WHERE it.item_id=%s AND it.tag_id=t.id AND t.name=%s""",
                 (item_id, name),
             )
-            if not await cur.fetchone():
-                return {"found": False}
             await conn.execute(
                 """UPDATE review_queue SET status='rejected', confidence=NULL
                    WHERE item_id=%s AND kind='tag' AND suggestion=%s""",

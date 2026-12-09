@@ -54,8 +54,10 @@ async def owner_check(interaction):
     return False
 
 
-class AddTagModal(discord.ui.Modal, title="Add a tag"):
-    tag = discord.ui.TextInput(label="Tag", min_length=1, max_length=1024)
+class AddTagModal(discord.ui.Modal, title="Add tags"):
+    tag = discord.ui.TextInput(
+        label="Tags, separated by commas", min_length=1, max_length=1024
+    )
 
     def __init__(self, view):
         super().__init__(timeout=600)
@@ -65,10 +67,13 @@ class AddTagModal(discord.ui.Modal, title="Add a tag"):
         return await owner_check(interaction)
 
     async def on_submit(self, interaction):
-        name = normalize_tag(str(self.tag.value))
-        if not 1 <= len(name) <= 1024 or not name.isprintable():
+        name = str(self.tag.value)
+        tags = [normalize_tag(part) for part in name.split(",") if part.strip()]
+        if not tags or any(
+            not 1 <= len(tag) <= 1024 or not tag.isprintable() for tag in tags
+        ):
             await interaction.response.send_message(
-                "Enter a valid tag.", ephemeral=True
+                "Enter valid tags separated by commas.", ephemeral=True
             )
             return
         await interaction.response.defer()

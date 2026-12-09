@@ -240,18 +240,18 @@ async function browse() {
     }
     grid.append(card);
   }
-  $("collection-filter").addEventListener("change", () => run(async () => { offset = 0; await browse(); }));
-  $("collection-create").addEventListener("submit", (event) => {
-    event.preventDefault();
-    run(async () => {
-      await api("collection-create", {name: $("collection-name").value});
-      $("collection-name").value = "";
-      await browse();
-    });
-  });
   $("previous").hidden = offset === 0;
   $("next").hidden = !data.more;
 }
+$("collection-filter").addEventListener("change", () => run(async () => { offset = 0; await browse(); }));
+$("collection-create").addEventListener("submit", (event) => {
+  event.preventDefault();
+  run(async () => {
+    await api("collection-create", {name: $("collection-name").value});
+    $("collection-name").value = "";
+    await browse();
+  });
+});
 $("previous").addEventListener("click", () => run(async () => { offset = Math.max(0, offset - 30); await browse(); }));
 $("next").addEventListener("click", () => run(async () => { offset += 30; await browse(); }));
 async function showItem(id) {
@@ -321,7 +321,7 @@ async function showItem(id) {
   tagSection.append(tags);
   const addTag = node("form");
   const input = node("input");
-  input.placeholder = "Add tag";
+  input.placeholder = "Add tags, separated by commas";
   input.maxLength = 1024;
   input.required = true;
   input.setAttribute("aria-label", "New tag");
@@ -342,10 +342,19 @@ async function showItem(id) {
     const suggestions = node("div");
     suggestions.className = "tags";
     for (const tag of item.suggested_tags) {
-      suggestions.append(button(`✓ ${tag}`, async () => {
+      const bubble = node("span");
+      bubble.className = "tag";
+      bubble.append(button(`✓ ${tag}`, async () => {
         await api("tag", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
         await showItem(id);
       }));
+      const reject = button("×", async () => {
+        await api("tag-remove", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
+        await showItem(id);
+      });
+      reject.setAttribute("aria-label", `Reject ${tag}`);
+      bubble.append(reject);
+      suggestions.append(bubble);
     }
     tagSection.append(suggestions);
   }
@@ -480,7 +489,7 @@ async function loadReview(id = null) {
     }));
   }
   tagSection.append(button("Add tag", async () => {
-    const tag = window.prompt("Tag name:");
+    const tag = window.prompt("Tags, separated by commas:");
     if (!tag) return;
     await api("tag", {item_id: item.item_id, tag_name: tag, include_nsfw: includeNsfw()});
     await loadReview(item.item_id);

@@ -41,6 +41,39 @@ def test_exif_geolocation(tmp_path):
     assert image_location(path) == {"latitude": 12.5, "longitude": -23.5}
 
 
+def test_comma_delimited_manual_tags(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "sample", "sample", False, {})
+            await daemon.store.process_next()
+            item_id = item["item_id"]
+            assert (
+                await daemon.review_add_tag(item_id, " #Garden, blue sky, ,garden, ")
+            )["found"]
+            assert (await daemon.store.portal_item(item_id))["tags"] == [
+                "blue_sky",
+                "garden",
+            ]
+            for invalid in (", ,", "valid, #", "valid, bad\x00tag"):
+                with pytest.raises(ValueError):
+                    await daemon.review_add_tag(item_id, invalid)
+            assert "valid" not in (await daemon.store.portal_item(item_id))["tags"]
+            assert (await daemon.review_remove_tag(item_id, "garden"))["found"]
+            assert (await daemon.review_add_tag(item_id, "garden, NSFW, flowers"))[
+                "found"
+            ]
+            assert not (await daemon.store.portal_item(item_id))["found"]
+            detail = await daemon.store.portal_item(item_id, True)
+            assert detail["classification"] == "nsfw"
+            assert detail["tags"] == ["blue_sky", "flowers", "garden"]
+            assert not (await daemon.review_add_tag(item_id, "hidden, tags"))["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_separate_browse_collections_and_nsfw_tag(daemon):
     async def run():
         await daemon.initialize()
@@ -497,6 +530,16 @@ def test_item_tag_controls_and_manual_face(daemon, tmp_path, monkeypatch):
                     "found"
                 ]
                 assert not (await post("item", item_id=first))["pending_tags"]
+                assert (await post("tag-remove", item_id=first, tag_name="orchid"))[
+                    "found"
+                ]
+                assert not (await post("item", item_id=first))["suggested_tags"]
+                async with await daemon.store.connect() as conn:
+                    await daemon.store._add_tags(conn, first, ["orchid"], "new-model")
+                    assert not await daemon.store._add_review(
+                        conn, first, "tag", "orchid", "new-model"
+                    )
+                assert "orchid" not in (await post("item", item_id=first))["tags"]
                 assert (await post("tag", item_id=first, tag_name="orchid"))["found"]
                 assert (
                     "orchid"
@@ -887,7 +930,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             "tag_counts": {"garden": 2},
             "tag_scores": {"garden": 0.73, "orchid": 0.35},
             "pending_tags": ["garden"],
-            "suggested_tags": ["orchid"],
+            "suggested_tags": ["orchid", "lily"],
             "metadata": [
                 {
                     "namespace": "image",
@@ -915,6 +958,8 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 }
             if operation == "portal_collections":
                 return {"collections": []}
+            if operation == "portal_collection_create":
+                return {"id": "00000000-0000-0000-0000-000000000002"}
             if operation == "portal_tags":
                 return {"tags": [{"name": "garden", "item_count": 1}], "more": False}
             if operation == "portal_item":
@@ -951,12 +996,16 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 item["pending_tags"].remove(kwargs["tag_name"])
                 return {"found": True}
             if operation == "review_add_tag":
-                item["tags"].append(kwargs["tag_name"])
-                if kwargs["tag_name"] in item["suggested_tags"]:
-                    item["suggested_tags"].remove(kwargs["tag_name"])
+                for tag in kwargs["tag_name"].split(","):
+                    tag = tag.strip()
+                    item["tags"].append(tag)
+                    if tag in item["suggested_tags"]:
+                        item["suggested_tags"].remove(tag)
                 return {"found": True}
             if operation == "review_remove_tag":
-                item["tags"].remove(kwargs["tag_name"])
+                for names in (item["tags"], item["suggested_tags"]):
+                    if kwargs["tag_name"] in names:
+                        names.remove(kwargs["tag_name"])
                 return {"found": True}
             if operation == "face_add":
                 return {
@@ -1177,6 +1226,25 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 await asyncio.sleep(0.1)
                             else:
                                 raise AssertionError("Previous page was not shown")
+                            calls.clear()
+                            await evaluate(
+                                "document.querySelector('#collection-name').value = 'Favorites'; "
+                                "document.querySelector('#collection-create').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#collection-name').value === ''"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Collection creation did not finish"
+                                )
+                            assert (
+                                sum(op == "portal_collection_create" for op, _ in calls)
+                                == 1
+                            )
                             await evaluate(
                                 "document.querySelector('#results button').click()"
                             )
@@ -1246,6 +1314,23 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             else:
                                 raise AssertionError("Pending tag was not accepted")
                             await evaluate(
+                                "document.querySelector('[aria-label=\"Reject lily\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('[aria-label=\"Reject lily\"]') === null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Low-confidence suggestion was not rejected"
+                                )
+                            assert any(
+                                op == "review_remove_tag" and args["tag_name"] == "lily"
+                                for op, args in calls
+                            )
+                            await evaluate(
                                 "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent.startsWith('✓ orchid')).click()"
                             )
                             for _ in range(100):
@@ -1268,12 +1353,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             else:
                                 raise AssertionError("Tag was not removed")
                             await evaluate(
-                                "document.querySelector('[aria-label=\"New tag\"]').value = 'custom'; "
+                                "document.querySelector('[aria-label=\"New tag\"]').value = 'custom, extra'; "
                                 "document.querySelector('#detail form').requestSubmit()"
                             )
                             for _ in range(100):
                                 if await evaluate(
                                     "document.querySelector('[aria-label=\"Remove custom\"]') !== null && "
+                                    "document.querySelector('[aria-label=\"Remove extra\"]') !== null && "
                                     "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Add face')"
                                 ):
                                     break
