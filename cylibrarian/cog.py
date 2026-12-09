@@ -237,6 +237,8 @@ class LibrarianCog(commands.Cog):
             f"Canalave disk usage: {disk_size(result['disk_usage_bytes'])}",
             f"Active ingest time since startup: {duration(result['active_seconds'])}",
             f"Average analysis time: {duration(result['average_analysis_seconds'])}",
+            f"Active ingest time per completed analysis this uptime: "
+            f"{duration(result.get('average_ingest_uptime_seconds'))}",
             f"Analysis queue ETA: {duration(result['analysis_eta_seconds'])} "
             "(current queue only; excludes future imports)",
         ]

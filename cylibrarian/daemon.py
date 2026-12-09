@@ -12,6 +12,7 @@ import tempfile
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 import psycopg
@@ -181,6 +182,25 @@ class LibrarianDaemon(ServiceDaemon):
             threads = self.context.config.get("canalave.analysis_threads", 2)
             if type(threads) is not int or not 1 <= threads <= 8:
                 raise ValueError("canalave.analysis_threads must be between 1 and 8")
+            idle_threads = self.context.config.get("canalave.analysis_idle_threads", 4)
+            if type(idle_threads) is not int or not 1 <= idle_threads <= 8:
+                raise ValueError(
+                    "canalave.analysis_idle_threads must be between 1 and 8"
+                )
+            batch_size = self.context.config.get("canalave.analysis_batch_size", 64)
+            if type(batch_size) is not int or not 1 <= batch_size <= 256:
+                raise ValueError(
+                    "canalave.analysis_batch_size must be between 1 and 256"
+                )
+            gpu_reserve = self.context.config.get("canalave.gpu_reserve_mib", 4096)
+            if type(gpu_reserve) is not int or gpu_reserve < 0:
+                raise ValueError(
+                    "canalave.gpu_reserve_mib must be a non-negative integer"
+                )
+            self.analysis_threads = threads
+            self.analysis_idle_threads = idle_threads
+            self.analysis_batch_size = batch_size
+            self.gpu_reserve_mib = gpu_reserve
             gpu = self.context.config.get("canalave.analysis_gpu", False)
             if type(gpu) is not bool:
                 raise ValueError("canalave.analysis_gpu must be a boolean")
@@ -189,6 +209,7 @@ class LibrarianDaemon(ServiceDaemon):
             if self.gpu_fallback_pending:
                 gpu = False
             self.runtime = LocalRuntime(self.root / "ollama-models", gpu=gpu)
+            self.runtime.gpu_reserve_mib = self.gpu_reserve_mib
             self.runtime.on_gpu_oom = self._notify_gpu_oom
             self.vision = VisualAnalyzer(self.root / "vision-models", threads)
             text_model = self.context.config.get("canalave.text_model", "llama3.2:3b")
@@ -219,6 +240,7 @@ class LibrarianDaemon(ServiceDaemon):
             self.ingest_active = 0
             self.analysis_active = False
             self.work_active = 0
+            self.started_at = datetime.now(timezone.utc)
             self.work_started = None
             self.work_seconds = 0.0
             self.disk_usage_bytes = None
@@ -466,6 +488,12 @@ class LibrarianDaemon(ServiceDaemon):
 
     async def ingest_status(self):
         result = await self.inbox.status()
+        async with await self.store.connect() as conn:
+            cursor = await conn.execute(
+                "SELECT count(*) AS count FROM analysis_metrics WHERE completed_at >= %s",
+                (self.started_at,),
+            )
+            completed = (await cursor.fetchone())["count"]
         now = time.monotonic()
         task = self.disk_usage_task
         if task is not None and task.done():
@@ -485,6 +513,9 @@ class LibrarianDaemon(ServiceDaemon):
         result["disk_usage_bytes"] = self.disk_usage_bytes
         result["active_seconds"] = self.work_seconds + (
             now - self.work_started if self.work_started is not None else 0
+        )
+        result["average_ingest_uptime_seconds"] = (
+            result["active_seconds"] / completed if completed else None
         )
         average = result["average_analysis_seconds"]
         queued = result["queued_analysis"]
@@ -527,7 +558,7 @@ class LibrarianDaemon(ServiceDaemon):
             except (OSError, ValueError, UnicodeError, TimeoutError):
                 free = None
                 await self._warn_gpu_memory()
-            if free is not None and free < 4096 and workload is True:
+            if free is not None and free < self.gpu_reserve_mib and workload is True:
                 return {"enabled": False, "reason": "GPU memory is below the reserve."}
             await self.runtime.close()
             await self.context.patch_config({"canalave.analysis_gpu": True})
@@ -541,7 +572,7 @@ class LibrarianDaemon(ServiceDaemon):
             self.runtime.gpu_reserve_mib = (
                 0
                 if workload is False and time.monotonic() >= self.gpu_reserve_until
-                else 4096
+                else self.gpu_reserve_mib
             )
             self.tagger.first.gpu = True
             self.tagger.second.gpu = True
@@ -550,9 +581,10 @@ class LibrarianDaemon(ServiceDaemon):
     async def prepare_gpu_workload(self):
         async with self.gpu_check_lock:
             self.gpu_reserve_until = time.monotonic() + 60
+            self._set_analysis_threads(self.analysis_threads)
             if self.runtime.gpu:
                 await self.runtime.close()
-            self.runtime.gpu_reserve_mib = 4096
+            self.runtime.gpu_reserve_mib = self.gpu_reserve_mib
             return {"prepared": True}
 
     async def ingest_cpu_enable(self):
@@ -796,8 +828,8 @@ class LibrarianDaemon(ServiceDaemon):
             self.gpu_workload_warning = True
             try:
                 await self.context.notify(
-                    "Canalave cannot confirm OBS or CV state; the GPU reserve "
-                    "remains enabled.",
+                    "Canalave cannot confirm OBS or CV state; normal resource "
+                    "limits remain enabled.",
                     alert=True,
                 )
             except Exception:
@@ -830,18 +862,28 @@ class LibrarianDaemon(ServiceDaemon):
         except Exception:
             logger.exception("Could not send Canalave GPU memory warning")
 
+    def _set_analysis_threads(self, threads):
+        self.vision.threads = threads
+        if isinstance(self.tagger, EnsembleTagger):
+            self.tagger.first.threads = threads
+            self.tagger.second.threads = threads
+        else:
+            self.tagger.threads = threads
+
     async def _check_gpu_memory(self):
         async with self.gpu_check_lock:
             if self.gpu_fallback_pending:
                 await self._persist_cpu_fallback()
-            if not self.runtime.gpu or not self.analysis_active:
+            if not self.analysis_active:
                 return
             workload = await self._gpu_workload_state()
-            reserve = (
-                0
-                if workload is False and time.monotonic() >= self.gpu_reserve_until
-                else 4096
+            idle = workload is False and time.monotonic() >= self.gpu_reserve_until
+            self._set_analysis_threads(
+                self.analysis_idle_threads if idle else self.analysis_threads
             )
+            if not self.runtime.gpu:
+                return
+            reserve = 0 if idle else self.gpu_reserve_mib
             if self.runtime.gpu_reserve_mib != reserve:
                 await self.runtime.close()
                 self.runtime.gpu_reserve_mib = reserve
@@ -851,7 +893,7 @@ class LibrarianDaemon(ServiceDaemon):
                 await self._warn_gpu_memory()
                 return
             self.gpu_memory_warning = False
-            if workload is not True or available >= 4096:
+            if workload is not True or available >= self.gpu_reserve_mib:
                 return
             self.runtime.gpu = False
             self.tagger.first.gpu = False
@@ -869,7 +911,7 @@ class LibrarianDaemon(ServiceDaemon):
             await self.runtime.close()
             await self._persist_cpu_fallback()
             await self.context.notify(
-                "Canalave switched to CPU: GPU memory is below the 4096 MiB reserve "
+                f"Canalave switched to CPU: GPU memory is below the {self.gpu_reserve_mib} MiB reserve "
                 "while OBS or CV is active. Re-enable GPU manually after resolving it.",
                 alert=True,
             )
@@ -987,7 +1029,7 @@ class LibrarianDaemon(ServiceDaemon):
                 await asyncio.sleep(1)
 
     async def _analyze_batch(self):
-        items = await self.store.analysis_batch_items()
+        items = await self.store.analysis_batch_items(limit=self.analysis_batch_size)
         notify = False
         for stage in ("first", "second", "refine_first", "refine_second", "finish"):
             for item_id in items:

@@ -694,6 +694,7 @@ async function status() {
     `Files analyzed or skipped: ${data.processed_files ?? "Unavailable"}`,
     `Active ingest time since startup: ${duration(data.active_seconds)}`,
     `Average analysis time: ${duration(data.average_analysis_seconds)}`,
+    `Active ingest time per completed analysis this uptime: ${duration(data.average_ingest_uptime_seconds)}`,
     ...(recent.length ? ["Recent inbox jobs:", ...recent] : []),
     ...(recentSubmissions.length ? ["Recent submission jobs:", ...recentSubmissions] : [])
   ].join("\n");

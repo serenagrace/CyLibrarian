@@ -27,7 +27,6 @@ class VisualAnalyzer:
     def analyze(self, path, preview):
         if self.classifier is None:
             try:
-                cv2.setNumThreads(self.threads)
                 self.classifier = cv2.dnn.readNet(str(self.models / "mobilenet.onnx"))
                 self.classifier.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
                 self.classifier.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
@@ -48,6 +47,7 @@ class VisualAnalyzer:
                     "Local image classifier unavailable"
                 ) from error
         try:
+            cv2.setNumThreads(self.threads)
             image = cv2.imdecode(
                 np.frombuffer(base64.b64decode(preview, validate=True), dtype=np.uint8),
                 cv2.IMREAD_COLOR,

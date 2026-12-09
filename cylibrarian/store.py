@@ -1463,7 +1463,7 @@ class Store:
         ]
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
-    async def analysis_batch_items(self, limit=4):
+    async def analysis_batch_items(self, limit=64):
         async with await self.connect() as conn:
             cursor = await conn.execute(
                 """SELECT a.item_id FROM analysis_jobs a JOIN items i ON i.id=a.item_id

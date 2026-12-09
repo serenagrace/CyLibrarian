@@ -137,6 +137,9 @@ def test_status_counts_files_and_estimates_current_analysis_queue(daemon):
     async def run():
         await daemon.initialize()
         try:
+            assert (await daemon.ingest_status())[
+                "average_ingest_uptime_seconds"
+            ] is None
             ids = []
             for content in (b"one", b"two", b"three"):
                 stage = await daemon.prepare_upload()
@@ -158,14 +161,22 @@ def test_status_counts_files_and_estimates_current_analysis_queue(daemon):
                        VALUES (%s,'image',10)""",
                     (uuid.UUID(ids[0]),),
                 )
+                await conn.execute(
+                    """INSERT INTO analysis_metrics (item_id,kind,duration_seconds,completed_at)
+                       VALUES (%s,'image',100,%s - interval '1 second')""",
+                    (uuid.UUID(ids[2]), daemon.started_at),
+                )
             await daemon.store.review_trash(ids[2])
-            await daemon.disk_usage_task
+            if daemon.disk_usage_task is not None:
+                await daemon.disk_usage_task
+            daemon.work_seconds = 20
             status = await daemon.ingest_status()
             assert status["archived_files"] == 3
             assert status["queued_files"] == 1
             assert status["processed_files"] == 1
             assert status["queued_analysis"] == 2
             assert status["average_analysis_seconds"] == 10
+            assert status["average_ingest_uptime_seconds"] == 20
             assert status["analysis_eta_seconds"] == 20
             assert status["disk_usage_bytes"] > 0
             assert status["submission_jobs"] == {"complete": 4}

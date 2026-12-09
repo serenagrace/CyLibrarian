@@ -1139,6 +1139,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             "disk_usage_bytes": 2048,
             "active_seconds": 65,
             "average_analysis_seconds": 10,
+            "average_ingest_uptime_seconds": 13,
             "analysis_eta_seconds": 10,
         }
         pagination = {"enabled": False, "total": 60}
@@ -1396,6 +1397,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "document.querySelector('#archive-stats').textContent.includes('12') && "
                                     "document.querySelector('#archive-stats').textContent.includes('2.0 KiB') && "
                                     "document.querySelector('#analysis-eta').textContent.includes('10s') && "
+                                    "document.querySelector('#status').textContent.includes('analysis this uptime: 13s') && "
                                     "document.querySelector('#progress-label').textContent.includes('0/1')"
                                 ):
                                     break

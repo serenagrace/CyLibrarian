@@ -358,15 +358,22 @@ env/bin/python bin/setup_vision_models.py /raidarchive/canalave/vision-models
 The daemon starts its own low-priority Ollama server using the private
 `ollama-models/` directory, with cloud and GPU use disabled by default. It
 requests CPU-only inference, two threads by default, and one loaded model at a
-time. Image and video analysis uses batches of up to four items: each model
-processes the batch before the next model loads. Partial model results are
-checkpointed so interrupted batches can resume; models unload after each batch.
+time. Image and video analysis uses configurable batches of up to 64 items by
+default: each model processes the batch before the next model loads. Partial
+model results are checkpointed so interrupted batches can resume; models unload
+after each batch.
 Feedback passes are grouped similarly. Actual throughput depends on the models
-and hardware. Set `canalave.analysis_gpu: true` and restart to allow Ollama to use
-NVIDIA GPU acceleration. Canalave reserves 4096 MiB unless managed OBS is
-closed and CV is paused. If free VRAM falls below that reserve while OBS or CV
-is active, analysis switches to CPU and warns. Owners can switch modes with
-`/library ingest_mode`; an interrupted analysis will retry. GPU out-of-memory
+and hardware. The status shows active ingest time per completed analysis since
+startup, including current work; this measures throughput rather than individual
+model latency and excludes idle time. Set `canalave.analysis_gpu: true` and restart
+to allow Ollama to use NVIDIA GPU acceleration. Canalave reserves 4096 MiB by
+default unless managed OBS is closed and CV is paused. Analysis uses the idle CPU
+thread limit only when those states are confirmed; otherwise it uses the normal
+limit. Changes apply to the
+next model request and image-analysis or OCR operation. If free VRAM falls below
+the configured reserve while OBS or CV is active, analysis switches to CPU and
+warns. Owners can switch modes with `/library ingest_mode`; an interrupted
+analysis will retry. GPU out-of-memory
 errors or unavailable VRAM readings produce a warning and retry without an
 automatic CPU switch. If workload state is unknown, the reserve remains in
 place. The reserve and monitoring reduce contention but cannot guarantee
@@ -406,9 +413,14 @@ canalave:
   image_model: qwen2.5vl:7b
   second_image_model: gemma3:4b
   analysis_threads: 2
+  analysis_idle_threads: 4
+  analysis_batch_size: 64
+  gpu_reserve_mib: 4096
 ```
 
-Both photo models must support images. Restart Cynthia after changing models.
+Thread limits must be 1-8, batch size 1-256, and the GPU reserve a non-negative
+number of MiB. A zero reserve removes the VRAM protection. Both photo models
+must support images. Restart Cynthia after changing these settings.
 Missing or unavailable models leave analysis queued and retry every five
 minutes; ingest continues independently. Previously archived text and files
 are queued for analysis on startup. A new search or review may take time while

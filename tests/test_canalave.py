@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import psycopg
 import pytest
@@ -499,6 +499,7 @@ def test_status_command_displays_summary():
         "disk_usage_bytes": 2048,
         "active_seconds": 65,
         "average_analysis_seconds": 10,
+        "average_ingest_uptime_seconds": 13,
         "analysis_eta_seconds": 30,
     }
     request = AsyncMock(return_value=result)
@@ -515,6 +516,7 @@ def test_status_command_displays_summary():
         "2.0 KiB",
         "1m 5s",
         "10s",
+        "Active ingest time per completed analysis this uptime: 13s",
         "30s",
         "excludes future imports",
     ):
@@ -639,9 +641,13 @@ def test_low_gpu_memory_switches_to_cpu_and_warns(tmp_path):
         daemon.root = tmp_path
         daemon.gpu_fallback_marker = tmp_path / ".gpu-cpu-fallback"
         daemon.gpu_fallback_pending = False
+        daemon.analysis_threads = 2
+        daemon.analysis_idle_threads = 4
+        daemon.gpu_reserve_mib = 2048
+        daemon._set_analysis_threads = Mock()
         daemon.gpu_check_lock = asyncio.Lock()
         daemon.runtime = SimpleNamespace(
-            gpu=True, gpu_reserve_mib=4096, close=AsyncMock()
+            gpu=True, gpu_reserve_mib=2048, close=AsyncMock()
         )
         daemon.tagger = SimpleNamespace(
             first=SimpleNamespace(gpu=True), second=SimpleNamespace(gpu=True)
@@ -649,7 +655,7 @@ def test_low_gpu_memory_switches_to_cpu_and_warns(tmp_path):
         daemon.context = SimpleNamespace(patch_config=AsyncMock(), notify=AsyncMock())
         daemon.gpu_reserve_until = 0
         daemon._gpu_workload_state = AsyncMock(return_value=True)
-        daemon._gpu_free_mib = AsyncMock(return_value=4095)
+        daemon._gpu_free_mib = AsyncMock(return_value=2047)
         await asyncio.gather(daemon._check_gpu_memory(), daemon._check_gpu_memory())
         assert not daemon.runtime.gpu
         assert not daemon.tagger.first.gpu and not daemon.tagger.second.gpu
@@ -659,9 +665,80 @@ def test_low_gpu_memory_switches_to_cpu_and_warns(tmp_path):
         )
         daemon.context.notify.assert_awaited_once()
         assert daemon.gpu_fallback_marker.is_file()
-        daemon._gpu_free_mib.return_value = 4096
+        daemon._gpu_free_mib.return_value = 2048
         assert await daemon.ingest_gpu_enable() == {"enabled": True}
         assert daemon.runtime.gpu and not daemon.gpu_fallback_marker.exists()
+
+    asyncio.run(run())
+
+
+def test_configured_limits_and_idle_threads(daemon):
+    async def run():
+        daemon.context.config = Config(
+            {
+                "canalave": {
+                    "path": str(daemon.context.config.get("canalave.path")),
+                    "analysis_threads": 3,
+                    "analysis_idle_threads": 6,
+                    "analysis_batch_size": 17,
+                    "gpu_reserve_mib": 2048,
+                }
+            }
+        )
+        await daemon.initialize()
+        try:
+            assert daemon.runtime.gpu_reserve_mib == 2048
+            daemon.store.analysis_batch_items = AsyncMock(return_value=[])
+            await daemon._analyze_batch()
+            daemon.store.analysis_batch_items.assert_awaited_once_with(limit=17)
+            daemon.analysis_active = True
+            daemon._gpu_workload_state = AsyncMock(return_value=False)
+            await daemon._check_gpu_memory()
+            assert daemon.vision.threads == 6
+            assert daemon.tagger.first.threads == daemon.tagger.second.threads == 6
+            daemon._gpu_workload_state.return_value = None
+            await daemon._check_gpu_memory()
+            assert daemon.vision.threads == 3
+            assert daemon.tagger.first.threads == daemon.tagger.second.threads == 3
+            daemon._gpu_workload_state.return_value = True
+            await daemon._check_gpu_memory()
+            assert daemon.vision.threads == 3
+            daemon._gpu_workload_state.return_value = False
+            await daemon._check_gpu_memory()
+            await daemon.prepare_gpu_workload()
+            assert daemon.vision.threads == 3
+            await daemon._check_gpu_memory()
+            assert daemon.vision.threads == 3
+            assert daemon.runtime.gpu_reserve_mib == 2048
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("analysis_idle_threads", 0),
+        ("analysis_idle_threads", 9),
+        ("analysis_batch_size", 0),
+        ("analysis_batch_size", 257),
+        ("gpu_reserve_mib", -1),
+        ("gpu_reserve_mib", True),
+    ],
+)
+def test_invalid_analysis_limits_are_rejected(daemon, name, value):
+    async def run():
+        daemon.context.config = Config(
+            {
+                "canalave": {
+                    "path": daemon.context.config.get("canalave.path"),
+                    name: value,
+                }
+            }
+        )
+        with pytest.raises(ValueError, match=name):
+            await daemon.initialize()
 
     asyncio.run(run())
 
@@ -709,6 +786,10 @@ def test_fallback_marker_survives_failed_config_update(tmp_path):
         daemon.gpu_fallback_marker = tmp_path / ".gpu-cpu-fallback"
         daemon.gpu_fallback_pending = False
         daemon.analysis_active = True
+        daemon.analysis_threads = 2
+        daemon.analysis_idle_threads = 4
+        daemon.gpu_reserve_mib = 4096
+        daemon._set_analysis_threads = Mock()
         daemon.gpu_check_lock = asyncio.Lock()
         daemon.runtime = SimpleNamespace(
             gpu=True, gpu_reserve_mib=4096, close=AsyncMock()
@@ -763,6 +844,10 @@ def test_gpu_guard_warns_without_fallback_when_memory_unavailable():
         daemon.gpu_check_lock = asyncio.Lock()
         daemon.gpu_fallback_pending = False
         daemon.analysis_active = True
+        daemon.analysis_threads = 2
+        daemon.analysis_idle_threads = 4
+        daemon.gpu_reserve_mib = 4096
+        daemon._set_analysis_threads = Mock()
         daemon.gpu_reserve_until = 0
         daemon.runtime = SimpleNamespace(
             gpu=True, gpu_reserve_mib=4096, close=AsyncMock()
@@ -785,6 +870,10 @@ def test_gpu_reserve_releases_only_when_both_workloads_inactive():
         daemon.gpu_check_lock = asyncio.Lock()
         daemon.gpu_fallback_pending = False
         daemon.analysis_active = True
+        daemon.analysis_threads = 2
+        daemon.analysis_idle_threads = 4
+        daemon.gpu_reserve_mib = 4096
+        daemon._set_analysis_threads = Mock()
         daemon.gpu_reserve_until = 0
         daemon.runtime = SimpleNamespace(
             gpu=True, gpu_reserve_mib=4096, close=AsyncMock()

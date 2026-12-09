@@ -597,6 +597,40 @@ def test_ensemble_retains_single_model_tags_and_conservative_safety():
     asyncio.run(run())
 
 
+def test_analysis_batch_selects_up_to_64_ready_items(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO items (id,kind,name,classification,archived_at,created_at)
+                       SELECT md5(n::text)::uuid,'file',n::text,'unknown',now(),
+                              now() + n * interval '1 second'
+                       FROM generate_series(1,65) AS n"""
+                )
+                await conn.execute("""INSERT INTO analysis_jobs (item_id,status)
+                       SELECT id,'queued' FROM items""")
+            items = await daemon.store.analysis_batch_items()
+            assert len(items) == 64
+            assert await daemon.store.analysis_batch_items(limit=3) == items[:3]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_vision_updates_cpu_threads_for_each_analysis(monkeypatch, tmp_path):
+    set_threads = Mock()
+    monkeypatch.setattr("cylibrarian.vision.cv2.setNumThreads", set_threads)
+    vision = VisualAnalyzer(tmp_path, threads=4)
+    vision.classifier = Mock()
+    for threads in (4, 2):
+        vision.threads = threads
+        with pytest.raises(AnalysisUnavailable):
+            vision.analyze(None, "invalid")
+    assert [call.args for call in set_threads.call_args_list] == [(4,), (2,)]
+
+
 def test_model_batch_resumes_checkpoints_and_groups_model_calls(daemon):
     async def run():
         await daemon.initialize()
