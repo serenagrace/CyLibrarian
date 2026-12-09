@@ -61,6 +61,8 @@ class LocalRuntime:
     def __init__(self, models, gpu=False):
         self.models = str(models)
         self.gpu = gpu
+        self.gpu_reserve_mib = 4096
+        self.on_gpu_oom = None
         self.process = None
         self.endpoint = None
         self.lock = asyncio.Lock()
@@ -86,7 +88,7 @@ class LocalRuntime:
                 OLLAMA_MAX_LOADED_MODELS="1",
                 ROCR_VISIBLE_DEVICES="-1",
                 HIP_VISIBLE_DEVICES="-1",
-                OLLAMA_GPU_OVERHEAD=str(4096 * 1024 * 1024),
+                OLLAMA_GPU_OVERHEAD=str(self.gpu_reserve_mib * 1024 * 1024),
                 OLLAMA_KEEP_ALIVE="0",
             )
             if not self.gpu:
@@ -292,8 +294,22 @@ class Tagger:
                 async with session.post(
                     f"{endpoint}/api/generate", json=payload, allow_redirects=False
                 ) as response:
+                    if response.status >= 400 and self.runtime and self.runtime.gpu:
+                        body = await response.content.read(4096)
+                        if b"out of memory" in body.lower():
+                            if self.runtime.on_gpu_oom:
+                                await self.runtime.on_gpu_oom()
                     response.raise_for_status()
                     result = await response.json()
+            if isinstance(result, dict) and isinstance(result.get("error"), str):
+                if (
+                    self.runtime
+                    and self.runtime.gpu
+                    and "out of memory" in result["error"].lower()
+                    and self.runtime.on_gpu_oom
+                ):
+                    await self.runtime.on_gpu_oom()
+                raise AnalysisUnavailable("Local model unavailable")
             return model, parse_response(result["response"])
         except (aiohttp.ClientError, TimeoutError, ValueError, KeyError) as error:
             raise AnalysisUnavailable("Local model unavailable") from error

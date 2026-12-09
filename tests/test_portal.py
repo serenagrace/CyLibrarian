@@ -84,6 +84,31 @@ def test_separate_browse_collections_and_nsfw_tag(daemon):
                 "name": "common_tag",
                 "item_count": 2,
             }
+            async with await daemon.store.connect() as conn:
+                await daemon.store._add_tags(
+                    conn, safe["item_id"], [f"tag_{n:03}" for n in range(101)], "test"
+                )
+            alphabetic = await daemon.store.portal_tags(sort="alphabetical")
+            assert alphabetic["more"]
+            assert alphabetic["tags"][0]["name"] == "common_tag"
+            second_page = await daemon.store.portal_tags(
+                offset=100, sort="alphabetical"
+            )
+            assert [row["name"] for row in second_page["tags"]] == [
+                "tag_098",
+                "tag_099",
+                "tag_100",
+            ]
+            assert [
+                row["name"]
+                for row in (
+                    await daemon.store.portal_tags(
+                        include_nsfw=True, nsfw_only=True, sort="alphabetical"
+                    )
+                )["tags"]
+            ] == ["adult_only", "common_tag"]
+            with pytest.raises(ValueError):
+                await daemon.store.portal_tags(sort="invalid")
             assert not (await daemon.store.portal_item(safe["item_id"], True, True))[
                 "found"
             ]
@@ -301,7 +326,20 @@ def test_browse_dates_and_existing_image_backfill(daemon):
             fallback = await daemon.submit("text", "file date", "file", False, {})
             taken = await daemon.submit("text", "capture date", "taken", False, {})
             unknown = await daemon.submit("text", "no date", "unknown", False, {})
+            await daemon.store.process_next()
+            await daemon.store.process_next()
+            await daemon.store.process_next()
+            queued = await daemon.submit("text", "queued", "queued", False, {})
             async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """UPDATE items SET created_at='2019-01-01 00:00:00+00',
+                       archived_at='2023-02-03 00:00:00+00' WHERE id=%s""",
+                    (unknown["item_id"],),
+                )
+                await conn.execute(
+                    "UPDATE items SET created_at='2024-03-04 00:00:00+00' WHERE id=%s",
+                    (queued["item_id"],),
+                )
                 await conn.execute(
                     "DELETE FROM metadata WHERE item_id=%s AND namespace='image' AND key='capture_date'",
                     (photo["item_id"],),
@@ -341,13 +379,15 @@ def test_browse_dates_and_existing_image_backfill(daemon):
                 fallback["item_id"],
                 taken["item_id"],
                 photo["item_id"],
+                queued["item_id"],
                 unknown["item_id"],
             ]
             assert [(item["date"], item["date_source"]) for item in result] == [
                 ("2022-01-01", "file"),
                 ("2021-01-01", "capture"),
                 ("2020-06-07", "capture"),
-                (None, None),
+                ("2024-03-04", "ingest"),
+                ("2023-02-03", "ingest"),
             ]
         finally:
             await daemon.shutdown()
@@ -831,6 +871,8 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             "archived_at": True,
             "analysis_status": "queued",
             "retry_pending": False,
+            "date": "2024-03-04",
+            "date_source": "ingest",
             "tags": ["garden"],
             "tag_counts": {"garden": 2},
             "tag_scores": {"garden": 0.73, "orchid": 0.35},
@@ -1052,6 +1094,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "!document.querySelector('#results').textContent.includes('garden') && "
                                     "!document.querySelector('#results').textContent.includes('image / width: 20') && "
                                     "document.querySelector('#results').textContent.includes('Pending') && "
+                                    "document.querySelector('#results h3') === null && "
                                     "document.querySelector('#previous').hidden && "
                                     "document.querySelector('#next').hidden && "
                                     "document.querySelector('#progress-label').textContent.includes('0/1')"
@@ -1084,6 +1127,21 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 await asyncio.sleep(0.1)
                             else:
                                 raise AssertionError("Ranked tag page did not load")
+                            await evaluate(
+                                "document.querySelector('#tag-order').value = 'alphabetical'; "
+                                "document.querySelector('#tag-order').dispatchEvent(new Event('change'))"
+                            )
+                            for _ in range(100):
+                                if any(
+                                    op == "portal_tags"
+                                    and args.get("sort") == "alphabetical"
+                                    and args.get("offset") == 0
+                                    for op, args in calls
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Tag ordering was not requested")
                             await evaluate(
                                 "document.querySelector('[data-panel=\"browse\"]').click()"
                             )
@@ -1138,6 +1196,20 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "getComputedStyle(document.querySelector('.tag > span')).paddingLeft === '8px' && "
                                 "document.querySelector('[aria-label=\"Accept garden\"]') !== null && "
                                 "document.querySelector('#detail').textContent.includes('orchid')"
+                            )
+                            assert await evaluate(
+                                "document.querySelector('#detail .tag-section').open && "
+                                "document.querySelector('#detail .tag-section').contains(document.querySelector('[aria-label=\"New tag\"]')) && "
+                                "!document.querySelector('#detail .tag-section').contains(document.querySelector('.metadata'))"
+                            )
+                            await evaluate(
+                                "document.querySelector('#detail .tag-section summary').click()"
+                            )
+                            assert await evaluate(
+                                "!document.querySelector('#detail .tag-section').open"
+                            )
+                            await evaluate(
+                                "document.querySelector('#detail .tag-section summary').click()"
                             )
                             await evaluate(
                                 "document.querySelector('[aria-label=\"Accept garden\"]').click()"

@@ -54,6 +54,11 @@ site tags. Some sources are marked NSFW automatically; others honor available
 content labels and the submission's `nsfw` override. The uploader
 is not assumed to be the artist. Original media is retained; source HTML is
 not. Repeated imports of an unchanged attachment reuse the archived item.
+After a successful import, link-item annotations are copied to every imported
+attachment and the redundant link item is removed. Existing successful links
+are migrated on startup; their original records are retained in the
+`web_ingest_backups` database table. Conflicting annotations leave the link
+item intact and produce a warning instead of discarding data.
 Source access errors appear in `/canalave_status`; failed URL jobs can be
 retried. Imports are limited to 50 attachments, 100 MiB per attachment, and
 500 MiB per post. Redirects and private network destinations are refused.
@@ -177,7 +182,8 @@ Browse groups items by date, using Google Photos capture time, then EXIF
 original capture date, then the source file's modification time. File dates
 are labeled and may not be capture dates. Google Photos and file timestamps
 use UTC dates; EXIF dates use the camera's recorded date. Items without a
-usable date appear last. Archived images receive EXIF dates
+usable date use their ingest date and appear last without a date heading.
+Archived images receive EXIF dates
 gradually while ingest is running. Search matches words across names, text,
 tags, OCR, Google Photos metadata, and named people. OCR storage removes
 consecutive blank lines, including from existing records on startup. The
@@ -303,13 +309,14 @@ The daemon starts its own low-priority Ollama server using the private
 `ollama-models/` directory, with cloud and GPU use disabled by default. It
 requests CPU-only inference, two threads by default, and one loaded model at a
 time. Set `canalave.analysis_gpu: true` and restart to allow Ollama to use
-NVIDIA GPU acceleration. Canalave reserves 4096 MiB for other GPU workloads.
-If free VRAM drops below that reserve, or cannot be checked with `nvidia-smi`,
-analysis switches to CPU and sends a warning. GPU remains disabled until
-`/library ingest_gpu_enable` is used after resolving the pressure. The reserve
-and monitoring reduce contention but cannot guarantee uninterrupted CV or
-streaming when other workloads change suddenly. OpenCV and Tesseract remain
-CPU-only.
+NVIDIA GPU acceleration. Canalave reserves 4096 MiB unless managed OBS is
+closed and CV is paused. If free VRAM falls below that reserve while OBS or CV
+is active, analysis switches to CPU and warns. Owners can switch modes with
+`/library ingest_mode`; an interrupted analysis will retry. GPU out-of-memory
+errors or unavailable VRAM readings produce a warning and retry without an
+automatic CPU switch. If workload state is unknown, the reserve remains in
+place. The reserve and monitoring reduce contention but cannot guarantee
+uninterrupted CV or streaming. OpenCV and Tesseract remain CPU-only.
 
 Set `canalave.coordinate_llm_ingest: true` only with a compatible CyLLM
 installation. Canalave waits for CyLLM to disable and unload its model before

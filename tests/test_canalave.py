@@ -463,11 +463,15 @@ def test_low_gpu_memory_switches_to_cpu_and_warns(tmp_path):
         daemon.gpu_fallback_marker = tmp_path / ".gpu-cpu-fallback"
         daemon.gpu_fallback_pending = False
         daemon.gpu_check_lock = asyncio.Lock()
-        daemon.runtime = SimpleNamespace(gpu=True, close=AsyncMock())
+        daemon.runtime = SimpleNamespace(
+            gpu=True, gpu_reserve_mib=4096, close=AsyncMock()
+        )
         daemon.tagger = SimpleNamespace(
             first=SimpleNamespace(gpu=True), second=SimpleNamespace(gpu=True)
         )
         daemon.context = SimpleNamespace(patch_config=AsyncMock(), notify=AsyncMock())
+        daemon.gpu_reserve_until = 0
+        daemon._gpu_workload_state = AsyncMock(return_value=True)
         daemon._gpu_free_mib = AsyncMock(return_value=4095)
         await asyncio.gather(daemon._check_gpu_memory(), daemon._check_gpu_memory())
         assert not daemon.runtime.gpu
@@ -485,6 +489,42 @@ def test_low_gpu_memory_switches_to_cpu_and_warns(tmp_path):
     asyncio.run(run())
 
 
+def test_cpu_ingest_mode_is_persisted_and_gpu_runtime_stopped():
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.gpu_check_lock = asyncio.Lock()
+        daemon.runtime = SimpleNamespace(
+            gpu=True, gpu_reserve_mib=4096, close=AsyncMock()
+        )
+        daemon.tagger = SimpleNamespace(
+            first=SimpleNamespace(gpu=True), second=SimpleNamespace(gpu=True)
+        )
+        daemon.context = SimpleNamespace(patch_config=AsyncMock())
+        assert await daemon.ingest_cpu_enable() == {"enabled": True}
+        assert not daemon.runtime.gpu
+        assert not daemon.tagger.first.gpu and not daemon.tagger.second.gpu
+        daemon.context.patch_config.assert_awaited_once_with(
+            {"canalave.analysis_gpu": False}
+        )
+        daemon.runtime.close.assert_awaited_once()
+        await daemon.ingest_cpu_enable()
+        daemon.runtime.close.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_discord_ingest_mode_selects_cpu_or_gpu():
+    async def run():
+        request = AsyncMock(return_value={"enabled": True})
+        event = interaction(request)
+        await LibrarianCog.ingest_mode.callback(LibrarianCog(), event, False)
+        assert request.await_args.args[:2] == ("LibrarianDaemon", "ingest_cpu_enable")
+        await LibrarianCog.ingest_mode.callback(LibrarianCog(), event, True)
+        assert request.await_args.args[:2] == ("LibrarianDaemon", "ingest_gpu_enable")
+
+    asyncio.run(run())
+
+
 def test_fallback_marker_survives_failed_config_update(tmp_path):
     async def run():
         daemon = LibrarianDaemon.__new__(LibrarianDaemon)
@@ -493,7 +533,9 @@ def test_fallback_marker_survives_failed_config_update(tmp_path):
         daemon.gpu_fallback_pending = False
         daemon.analysis_active = True
         daemon.gpu_check_lock = asyncio.Lock()
-        daemon.runtime = SimpleNamespace(gpu=True, close=AsyncMock())
+        daemon.runtime = SimpleNamespace(
+            gpu=True, gpu_reserve_mib=4096, close=AsyncMock()
+        )
         daemon.tagger = SimpleNamespace(
             first=SimpleNamespace(gpu=True), second=SimpleNamespace(gpu=True)
         )
@@ -501,7 +543,9 @@ def test_fallback_marker_survives_failed_config_update(tmp_path):
             patch_config=AsyncMock(side_effect=RuntimeError("offline")),
             notify=AsyncMock(),
         )
-        daemon._gpu_free_mib = AsyncMock(side_effect=OSError("unavailable"))
+        daemon.gpu_reserve_until = 0
+        daemon._gpu_workload_state = AsyncMock(return_value=True)
+        daemon._gpu_free_mib = AsyncMock(return_value=4095)
         await daemon._check_gpu_memory()
         assert daemon.gpu_fallback_marker.is_file()
         assert daemon.gpu_fallback_pending and not daemon.runtime.gpu
@@ -509,6 +553,75 @@ def test_fallback_marker_survives_failed_config_update(tmp_path):
         await daemon._check_gpu_memory()
         assert daemon.gpu_fallback_marker.is_file()
         assert not daemon.gpu_fallback_pending
+
+    asyncio.run(run())
+
+
+def test_gpu_reserve_depends_on_confirmed_obs_and_cv_state():
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.context = SimpleNamespace(
+            _endpoints={"CVDaemon": "cv", "OBSDaemon": "obs"},
+            uns=SimpleNamespace(cv_resource_managed=True, cv_resource_state="paused"),
+            request=AsyncMock(return_value={"closed": True}),
+            notify=AsyncMock(),
+        )
+        assert await daemon._gpu_workload_state() is False
+        daemon.context.uns.cv_resource_state = "running"
+        assert await daemon._gpu_workload_state() is True
+        daemon.context.uns.cv_resource_state = "paused"
+        daemon.context.request.return_value = {"closed": False}
+        assert await daemon._gpu_workload_state() is True
+        daemon.context.request.return_value = {}
+        assert await daemon._gpu_workload_state() is None
+        assert await daemon._gpu_workload_state() is None
+        daemon.context.notify.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_gpu_guard_warns_without_fallback_when_memory_unavailable():
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.gpu_check_lock = asyncio.Lock()
+        daemon.gpu_fallback_pending = False
+        daemon.analysis_active = True
+        daemon.gpu_reserve_until = 0
+        daemon.runtime = SimpleNamespace(
+            gpu=True, gpu_reserve_mib=4096, close=AsyncMock()
+        )
+        daemon.context = SimpleNamespace(notify=AsyncMock())
+        daemon._gpu_workload_state = AsyncMock(return_value=True)
+        daemon._gpu_free_mib = AsyncMock(side_effect=OSError("unavailable"))
+        await daemon._check_gpu_memory()
+        await daemon._check_gpu_memory()
+        assert daemon.runtime.gpu
+        daemon.runtime.close.assert_not_awaited()
+        daemon.context.notify.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_gpu_reserve_releases_only_when_both_workloads_inactive():
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.gpu_check_lock = asyncio.Lock()
+        daemon.gpu_fallback_pending = False
+        daemon.analysis_active = True
+        daemon.gpu_reserve_until = 0
+        daemon.runtime = SimpleNamespace(
+            gpu=True, gpu_reserve_mib=4096, close=AsyncMock()
+        )
+        daemon.context = SimpleNamespace(notify=AsyncMock())
+        daemon._gpu_workload_state = AsyncMock(return_value=False)
+        daemon._gpu_free_mib = AsyncMock(return_value=100)
+        await daemon._check_gpu_memory()
+        assert daemon.runtime.gpu and daemon.runtime.gpu_reserve_mib == 0
+        assert await daemon.prepare_gpu_workload() == {"prepared": True}
+        assert daemon.runtime.gpu_reserve_mib == 4096
+        await daemon._check_gpu_memory()
+        assert daemon.runtime.gpu
+        assert daemon.runtime.gpu_reserve_mib == 4096
 
     asyncio.run(run())
 
@@ -632,6 +745,7 @@ def test_commands_are_owner_only():
         LibrarianCog.resolve,
         LibrarianCog.classify,
         LibrarianCog.tags,
+        LibrarianCog.ingest_mode,
     ):
         event = interaction(AsyncMock())
         event.user.id = 2

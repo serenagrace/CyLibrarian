@@ -281,6 +281,23 @@ class LibrarianCog(commands.Cog):
         await respond(interaction, "Canalave ingest", message)
 
     @library.command(
+        name="ingest_mode", description="Switch ingest analysis between CPU and GPU."
+    )
+    @is_owner()
+    async def ingest_mode(self, interaction: discord.Interaction, gpu: bool):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(
+            interaction, "ingest_gpu_enable" if gpu else "ingest_cpu_enable"
+        )
+        message = (
+            f"{'GPU' if gpu else 'CPU'} analysis enabled. "
+            "An interrupted analysis will retry."
+            if result["enabled"]
+            else result.get("reason", "Analysis mode could not be changed.")
+        )
+        await respond(interaction, "Canalave ingest", message)
+
+    @library.command(
         name="ingest_recover",
         description="Resume after checking an interrupted ingest.",
     )

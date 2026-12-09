@@ -236,6 +236,7 @@ def test_web_jobs_retry_atomically_and_deduplicate(daemon, monkeypatch):
             FakeClient.fail = False
             await daemon.store.process_next()
             assert (await daemon.job_status(job["job_id"]))["status"] == "complete"
+            assert not (await daemon.store.portal_item(job["item_id"], True))["found"]
             assert not [
                 item
                 for item in (await daemon.store.portal_list())["items"]
@@ -255,6 +256,9 @@ def test_web_jobs_retry_atomically_and_deduplicate(daemon, monkeypatch):
             repeat = await daemon.submit("url", post["url"], "again", False, {})
             await daemon.store.process_next()
             assert (await daemon.job_status(repeat["job_id"]))["status"] == "complete"
+            assert not (await daemon.store.portal_item(repeat["item_id"], True))[
+                "found"
+            ]
             updated = await daemon.store.portal_item(items[0]["id"], True, True)
             assert "blue_sky" not in updated["tags"]
             assert "new_site_tag" in updated["tags"]
@@ -289,6 +293,144 @@ def test_web_jobs_retry_atomically_and_deduplicate(daemon, monkeypatch):
                     (failing["job_id"],),
                 )
                 assert (await result.fetchone())["n"] == 0
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_imported_url_annotations_migrate_to_each_item(daemon, monkeypatch):
+    post = {
+        "site": "pixiv",
+        "url": "https://www.pixiv.net/artworks/123",
+        "nsfw": False,
+        "tags": [],
+        "metadata": {},
+        "media": [
+            ("https://i.pximg.net/a.png", {"i.pximg.net"}, {}),
+            ("https://i.pximg.net/b.png", {"i.pximg.net"}, {}),
+        ],
+    }
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def read(self, url, hosts, limit, headers=None, media=False):
+            return url.encode(), "image/png"
+
+    monkeypatch.setattr("cylibrarian.store.Client", FakeClient)
+    monkeypatch.setattr("cylibrarian.store.describe", AsyncMock(return_value=post))
+
+    async def run():
+        await daemon.initialize()
+        try:
+            job = await daemon.submit("url", post["url"], "test", False, {"id": 123})
+            item_id = job["item_id"]
+            collection = await daemon.store.portal_collection_create("Links")
+            await daemon.store.portal_collection_change(collection["id"], item_id, True)
+            await daemon.review_add_tag(item_id, "manual")
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO metadata (item_id,namespace,key,value,source)
+                       VALUES (%s,'web','note','"keep"'::jsonb,'user')""",
+                    (item_id,),
+                )
+                await conn.execute(
+                    """INSERT INTO review_queue (item_id,kind,suggestion,source,status)
+                       VALUES (%s,'tag','reviewed','test','accepted')""",
+                    (item_id,),
+                )
+
+            retire = daemon.store._retire_web_item
+            monkeypatch.setattr(daemon.store, "_retire_web_item", AsyncMock())
+            await daemon.store.process_next()
+            monkeypatch.setattr(daemon.store, "_retire_web_item", retire)
+            assert (await daemon.store.portal_item(item_id))["found"]
+
+            class FailAfterSources:
+                def __init__(self, conn):
+                    self.conn = conn
+
+                async def execute(self, query, *args):
+                    if query.lstrip().startswith("INSERT INTO metadata"):
+                        raise RuntimeError("synthetic migration failure")
+                    return await self.conn.execute(query, *args)
+
+            with pytest.raises(RuntimeError, match="synthetic migration failure"):
+                async with await daemon.store.connect() as conn:
+                    await retire(FailAfterSources(conn), job["job_id"])
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT count(*) AS count FROM web_ingest_backups WHERE item_id=%s",
+                    (item_id,),
+                )
+                assert (await cursor.fetchone())["count"] == 0
+                cursor = await conn.execute(
+                    """SELECT count(*) AS count FROM sources s
+                       JOIN web_ingest_entries e ON e.item_id=s.item_id
+                       WHERE e.job_id=%s AND s.reference=%s""",
+                    (job["job_id"], post["url"]),
+                )
+                before_migration = (await cursor.fetchone())["count"]
+            assert (await daemon.store.portal_item(item_id))["found"]
+            await daemon.store.initialize()
+            await daemon.store.initialize()
+            assert not (await daemon.store.portal_item(item_id))["found"]
+            assert (await daemon.job_status(job["job_id"]))["status"] == "complete"
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT item_id FROM web_ingest_entries WHERE job_id=%s ORDER BY ordinal",
+                    (job["job_id"],),
+                )
+                targets = [row["item_id"] for row in await cursor.fetchall()]
+                assert len(targets) == 2
+                cursor = await conn.execute(
+                    """SELECT count(*) AS count FROM sources s
+                       JOIN web_ingest_entries e ON e.item_id=s.item_id
+                       WHERE e.job_id=%s AND s.reference=%s""",
+                    (job["job_id"], post["url"]),
+                )
+                assert (await cursor.fetchone())["count"] == before_migration + 2
+                cursor = await conn.execute(
+                    "SELECT snapshot FROM web_ingest_backups WHERE item_id=%s",
+                    (item_id,),
+                )
+                snapshot = (await cursor.fetchone())["snapshot"]
+                assert snapshot["item"]["id"] == item_id
+                assert snapshot["sources"][0]["metadata"] == {"id": 123}
+                for target in targets:
+                    detail = await daemon.store.portal_item(str(target))
+                    assert "manual" in detail["tags"]
+                    assert detail["source_links"] == [post["url"]]
+                    assert any(
+                        entry["key"] == "note" and entry["value"] == '"keep"'
+                        for entry in detail["metadata"]
+                    )
+                    cursor = await conn.execute(
+                        """SELECT EXISTS (
+                             SELECT 1 FROM review_queue WHERE item_id=%s
+                               AND suggestion='reviewed' AND status='accepted'
+                           ) AS review,
+                           EXISTS (SELECT 1 FROM collection_items
+                                   WHERE item_id=%s AND collection_id=%s) AS member""",
+                        (target, target, collection["id"]),
+                    )
+                    assert await cursor.fetchone() == {"review": True, "member": True}
+
+            conflict = await daemon.submit("url", post["url"], "conflict", False, {})
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO review_queue (item_id,kind,suggestion,source,status)
+                       VALUES (%s,'tag','reviewed','test','rejected')""",
+                    (conflict["item_id"],),
+                )
+            await daemon.store.process_next()
+            assert (await daemon.job_status(conflict["job_id"]))["status"] == "complete"
+            assert (await daemon.store.portal_item(conflict["item_id"]))["found"]
         finally:
             await daemon.shutdown()
 

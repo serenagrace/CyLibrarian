@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -70,6 +71,7 @@ class LibrarianDaemon(ServiceDaemon):
     """Own a dedicated local PostgreSQL cluster and the archive queue."""
 
     CONFIG_SECTION = "canalave"
+    OPTIONAL_PEERS = ("LLMDaemon", "OBSDaemon", "CVDaemon")
 
     async def initialize(self):
         self.root = Path(self.context.config.get("canalave.path")).expanduser()
@@ -203,6 +205,7 @@ class LibrarianDaemon(ServiceDaemon):
             if self.gpu_fallback_pending:
                 gpu = False
             self.runtime = LocalRuntime(self.root / "ollama-models", gpu=gpu)
+            self.runtime.on_gpu_oom = self._notify_gpu_oom
             self.vision = VisualAnalyzer(self.root / "vision-models", threads)
             text_model = self.context.config.get("canalave.text_model", "llama3.2:3b")
             self.tagger = EnsembleTagger(
@@ -232,6 +235,8 @@ class LibrarianDaemon(ServiceDaemon):
             self.ingest_active = 0
             self.analysis_active = False
             self.gpu_check_lock = asyncio.Lock()
+            self.gpu_reserve_until = 0.0
+            self.gpu_oom_last_warning = None
             self.llm_paused = False
             self.llm_resume_pending = False
             self.ingest_recovery_checked = False
@@ -308,6 +313,8 @@ class LibrarianDaemon(ServiceDaemon):
             "ingest_status": self.ingest_status,
             "ingest_retry": self.ingest_retry,
             "ingest_gpu_enable": self.ingest_gpu_enable,
+            "ingest_cpu_enable": self.ingest_cpu_enable,
+            "prepare_gpu_workload": self.prepare_gpu_workload,
             "ingest_recover": self.ingest_recover,
             "face_review_item": self.face_review_item,
             "face_assign": self.face_assign,
@@ -384,11 +391,13 @@ class LibrarianDaemon(ServiceDaemon):
 
     async def ingest_gpu_enable(self):
         async with self.gpu_check_lock:
+            workload = await self._gpu_workload_state()
             try:
                 free = await self._gpu_free_mib()
             except (OSError, ValueError, UnicodeError, TimeoutError):
-                return {"enabled": False, "reason": "GPU memory could not be checked."}
-            if free < 4096:
+                free = None
+                await self._warn_gpu_memory()
+            if free is not None and free < 4096 and workload is True:
                 return {"enabled": False, "reason": "GPU memory is below the reserve."}
             await self.runtime.close()
             await self.context.patch_config({"canalave.analysis_gpu": True})
@@ -399,8 +408,32 @@ class LibrarianDaemon(ServiceDaemon):
                 sync_directory(self.root)
             self.gpu_fallback_pending = False
             self.runtime.gpu = True
+            self.runtime.gpu_reserve_mib = (
+                0
+                if workload is False and time.monotonic() >= self.gpu_reserve_until
+                else 4096
+            )
             self.tagger.first.gpu = True
             self.tagger.second.gpu = True
+            return {"enabled": True}
+
+    async def prepare_gpu_workload(self):
+        async with self.gpu_check_lock:
+            self.gpu_reserve_until = time.monotonic() + 60
+            if self.runtime.gpu:
+                await self.runtime.close()
+            self.runtime.gpu_reserve_mib = 4096
+            return {"prepared": True}
+
+    async def ingest_cpu_enable(self):
+        async with self.gpu_check_lock:
+            await self.context.patch_config({"canalave.analysis_gpu": False})
+            changed = self.runtime.gpu
+            self.runtime.gpu = False
+            self.tagger.first.gpu = False
+            self.tagger.second.gpu = False
+            if changed:
+                await self.runtime.close()
             return {"enabled": True}
 
     async def ingest_recover(self, server_cleared):
@@ -587,17 +620,105 @@ class LibrarianDaemon(ServiceDaemon):
             raise ValueError("GPU memory query failed")
         return int(values[0].strip())
 
+    async def _gpu_workload_state(self):
+        endpoints = getattr(self.context, "_endpoints", {})
+        uns = getattr(self.context, "uns", None)
+        if "CVDaemon" not in endpoints:
+            cv_active = False
+        elif not getattr(uns, "cv_resource_managed", False):
+            cv_active = None
+        else:
+            state = getattr(uns, "cv_resource_state", "unknown")
+            cv_active = (
+                False
+                if state == "paused"
+                else True if state in ("running", "starting", "stopping") else None
+            )
+        if "OBSDaemon" not in endpoints:
+            obs_active = None
+        else:
+            try:
+                status = await self.context.request(
+                    "OBSDaemon", "process_state", timeout=5
+                )
+                obs_active = (
+                    not status["closed"] if type(status.get("closed")) is bool else None
+                )
+            except (
+                IPCError,
+                TimeoutError,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+            ):
+                obs_active = None
+        if cv_active is True or obs_active is True:
+            self.gpu_workload_warning = False
+            return True
+        if cv_active is False and obs_active is False:
+            self.gpu_workload_warning = False
+            return False
+        if not getattr(self, "gpu_workload_warning", False):
+            self.gpu_workload_warning = True
+            try:
+                await self.context.notify(
+                    "Canalave cannot confirm OBS or CV state; the GPU reserve "
+                    "remains enabled.",
+                    alert=True,
+                )
+            except Exception:
+                logger.exception("Could not send Canalave workload warning")
+        return None
+
+    async def _warn_gpu_memory(self):
+        if not getattr(self, "gpu_memory_warning", False):
+            self.gpu_memory_warning = True
+            try:
+                await self.context.notify(
+                    "Canalave cannot check GPU memory; GPU analysis will continue.",
+                    alert=True,
+                )
+            except Exception:
+                logger.exception("Could not send Canalave GPU memory warning")
+
+    async def _notify_gpu_oom(self):
+        now = time.monotonic()
+        previous = getattr(self, "gpu_oom_last_warning", None)
+        if previous is not None and now - previous < 600:
+            return
+        self.gpu_oom_last_warning = now
+        try:
+            await self.context.notify(
+                "Canalave GPU analysis ran out of memory. The item will retry; "
+                "GPU mode remains enabled.",
+                alert=True,
+            )
+        except Exception:
+            logger.exception("Could not send Canalave GPU memory warning")
+
     async def _check_gpu_memory(self):
         async with self.gpu_check_lock:
             if self.gpu_fallback_pending:
                 await self._persist_cpu_fallback()
             if not self.runtime.gpu or not self.analysis_active:
                 return
+            workload = await self._gpu_workload_state()
+            reserve = (
+                0
+                if workload is False and time.monotonic() >= self.gpu_reserve_until
+                else 4096
+            )
+            if self.runtime.gpu_reserve_mib != reserve:
+                await self.runtime.close()
+                self.runtime.gpu_reserve_mib = reserve
             try:
                 available = await self._gpu_free_mib()
             except (OSError, ValueError, UnicodeError, TimeoutError):
-                available = None
-            if available is not None and available >= 4096:
+                await self._warn_gpu_memory()
+                return
+            self.gpu_memory_warning = False
+            if workload is not True or available >= 4096:
                 return
             self.runtime.gpu = False
             self.tagger.first.gpu = False
@@ -616,7 +737,7 @@ class LibrarianDaemon(ServiceDaemon):
             await self._persist_cpu_fallback()
             await self.context.notify(
                 "Canalave switched to CPU: GPU memory is below the 4096 MiB reserve "
-                "or could not be checked. Re-enable GPU manually after resolving it.",
+                "while OBS or CV is active. Re-enable GPU manually after resolving it.",
                 alert=True,
             )
 
@@ -655,8 +776,22 @@ class LibrarianDaemon(ServiceDaemon):
                 await asyncio.sleep(1 if indexed else 60)
 
     async def _ingest_loop(self):
+        reported_conflicts = 0
         while self.ns.run:
             try:
+                conflicts = getattr(self.store, "web_migration_conflicts", 0)
+                if conflicts > reported_conflicts:
+                    try:
+                        await self.context.notify(
+                            "Canalave retained imported link items with conflicting "
+                            "annotations. Review the log before removing them.",
+                            alert=True,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not send Canalave link migration warning"
+                        )
+                    reported_conflicts = conflicts
                 if (
                     self.ingest_permit.is_set()
                     and await self.inbox.state() == "running"

@@ -293,7 +293,7 @@ def create_router(context):
         ),
         "item": ("portal_item", ("item_id", "include_nsfw", "nsfw_only")),
         "collections": ("portal_collections", ("include_nsfw", "nsfw_only", "item_id")),
-        "tags": ("portal_tags", ("offset", "include_nsfw", "nsfw_only")),
+        "tags": ("portal_tags", ("offset", "include_nsfw", "nsfw_only", "sort")),
         "collection-create": ("portal_collection_create", ("name",)),
         "collection-change": (
             "portal_collection_change",

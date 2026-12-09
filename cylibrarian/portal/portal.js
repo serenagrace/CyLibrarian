@@ -168,7 +168,7 @@ $("nsfw").addEventListener("change", () => run(async () => {
   if (tagsOpen) await loadTags();
 }));
 async function loadTags() {
-  const data = await api("tags", {offset: tagOffset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
+  const data = await api("tags", {offset: tagOffset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), sort: $("tag-order").value});
   const list = $("tag-list");
   list.replaceChildren();
   if (!data.tags.length) list.append(node("p", "No tags found."));
@@ -185,6 +185,7 @@ async function loadTags() {
   $("tag-previous").hidden = tagOffset === 0;
   $("tag-next").hidden = !data.more;
 }
+$("tag-order").addEventListener("change", () => run(async () => { tagOffset = 0; await loadTags(); }));
 $("tag-previous").addEventListener("click", () => run(async () => { tagOffset = Math.max(0, tagOffset - 100); await loadTags(); }));
 $("tag-next").addEventListener("click", () => run(async () => { tagOffset += 100; await loadTags(); }));
 $("search-form").addEventListener("submit", (event) => {
@@ -219,10 +220,10 @@ async function browse() {
   let dateGroup;
   let grid;
   for (const item of data.items) {
-    const label = item.date || "Unknown date";
-    if (label !== dateGroup) {
+    const label = item.date_source === "ingest" ? null : (item.date || null);
+    if (label !== dateGroup || !grid) {
       dateGroup = label;
-      target.append(node("h3", label));
+      if (label) target.append(node("h3", label));
       grid = node("div");
       grid.className = "grid";
       target.append(grid);
@@ -264,7 +265,9 @@ async function showItem(id) {
   panel("item-page");
   const item = await api("item", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
   const target = $("detail");
+  const tagsOpen = target.dataset.itemId === id ? target.querySelector(".tag-section")?.open : true;
   target.replaceChildren();
+  target.dataset.itemId = id;
   if (!item.found) { target.append(node("p", "Item not found.")); return; }
   target.append(node("h3", item.name));
   const identity = node("details");
@@ -272,6 +275,10 @@ async function showItem(id) {
   target.append(identity);
   if (item.content) target.append(node("pre", item.content));
   if (item.content_truncated) target.append(node("p", "Text preview truncated."));
+  const tagSection = node("details");
+  tagSection.className = "tag-section";
+  tagSection.open = tagsOpen ?? true;
+  tagSection.append(node("summary", "Tags"));
   const tags = node("div");
   tags.className = "tags";
   if (item.classification === "nsfw") {
@@ -318,7 +325,7 @@ async function showItem(id) {
     bubble.append(remove);
     tags.append(bubble);
   }
-  target.append(tags);
+  tagSection.append(tags);
   const addTag = node("form");
   const input = node("input");
   input.placeholder = "Add tag";
@@ -336,7 +343,20 @@ async function showItem(id) {
       await browse();
     });
   });
-  target.append(addTag);
+  tagSection.append(addTag);
+  if (item.suggested_tags?.length) {
+    tagSection.append(node("p", "Other suggestions (low confidence):"));
+    const suggestions = node("div");
+    suggestions.className = "tags";
+    for (const tag of item.suggested_tags) {
+      suggestions.append(button(`✓ ${tag}`, async () => {
+        await api("tag", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
+        await showItem(id);
+      }));
+    }
+    tagSection.append(suggestions);
+  }
+  target.append(tagSection);
   const collections = await api("collections", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
   if (collections.collections.length) {
     const list = node("div");
@@ -357,18 +377,6 @@ async function showItem(id) {
     target.append(link);
   }
   if (item.location) target.append(node("p", `Location: ${item.location.latitude}, ${item.location.longitude}`));
-  if (item.suggested_tags?.length) {
-    target.append(node("p", "Other suggestions (low confidence):"));
-    const suggestions = node("div");
-    suggestions.className = "tags";
-    for (const tag of item.suggested_tags) {
-      suggestions.append(button(`✓ ${tag}`, async () => {
-        await api("tag", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
-        await showItem(id);
-      }));
-    }
-    target.append(suggestions);
-  }
   for (const entry of item.metadata) {
     const data = node("pre", `${entry.namespace} / ${entry.key}: ${entry.value}${entry.truncated ? " … [truncated]" : ""}`);
     data.className = "metadata";
@@ -463,19 +471,24 @@ async function loadReview(id = null) {
   target.append(node("h3", item.name), node("p", `ID: ${item.item_id} · ${item.classification}`));
   if (item.excerpt) target.append(node("pre", item.excerpt));
   preview(target, item.preview);
-  if (item.tags.length) target.append(node("p", `Tags: ${item.tags.join(", ")}`));
+  const tagSection = node("details");
+  tagSection.className = "tag-section";
+  tagSection.open = true;
+  tagSection.append(node("summary", "Tags"));
+  if (item.tags.length) tagSection.append(node("p", `Tags: ${item.tags.join(", ")}`));
   for (const tag of item.suggestions) {
-    target.append(button(`Accept: ${tag.suggestion}`, async () => {
+    tagSection.append(button(`Accept: ${tag.suggestion}`, async () => {
       await api("accept", {item_id: item.item_id, review_id: tag.id, include_nsfw: includeNsfw()});
       await loadReview(item.item_id);
     }));
   }
-  target.append(button("Add tag", async () => {
+  tagSection.append(button("Add tag", async () => {
     const tag = window.prompt("Tag name:");
     if (!tag) return;
     await api("tag", {item_id: item.item_id, tag_name: tag, include_nsfw: includeNsfw()});
     await loadReview(item.item_id);
   }));
+  target.append(tagSection);
   if (item.safety_pending) {
     for (const [label, nsfw] of [["Mark NSFW", true], ["Mark not NSFW", false]]) {
       target.append(button(label, async () => {

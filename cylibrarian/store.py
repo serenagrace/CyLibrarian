@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import pwd
 import re
@@ -24,6 +25,8 @@ from .tagger import (
     normalize_tag,
 )
 from .web_ingest import Client, IngestError, describe, source_url
+
+logger = logging.getLogger(__name__)
 
 SEARCH_VECTOR = """(
     to_tsvector('simple', coalesce(i.name, '') || ' ' || coalesce(i.content, ''))
@@ -146,6 +149,11 @@ CREATE TABLE IF NOT EXISTS web_ingest_entries (
     item_id uuid NOT NULL REFERENCES items(id),
     PRIMARY KEY (job_id, ordinal)
 );
+CREATE TABLE IF NOT EXISTS web_ingest_backups (
+    item_id uuid PRIMARY KEY,
+    snapshot jsonb NOT NULL,
+    migrated_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS analysis_jobs (
     item_id uuid PRIMARY KEY REFERENCES items(id),
     status text NOT NULL CHECK (status IN ('queued', 'complete', 'skipped')),
@@ -266,6 +274,7 @@ class Store:
         self.root = Path(root)
         self.socket = str(socket)
         self.user = user or pwd.getpwuid(os.getuid()).pw_name
+        self.web_migration_conflicts = 0
 
     async def connect(self):
         return await psycopg.AsyncConnection.connect(
@@ -296,6 +305,13 @@ class Store:
             await self._normalize_existing_tags(conn)
             await self._convert_nsfw_tags(conn)
             await self._cleanup_pending_tag_reviews(conn)
+            cursor = await conn.execute("""SELECT DISTINCT j.id FROM ingest_jobs j
+                   JOIN items i ON i.id=j.item_id
+                   JOIN web_ingest_entries e ON e.job_id=j.id
+                   WHERE j.kind='url' AND j.status='complete' AND i.kind='url'
+                   ORDER BY j.id""")
+            for row in await cursor.fetchall():
+                await self._retire_web_item(conn, row["id"])
             await conn.execute(r"""WITH normalized AS (
                        SELECT id, regexp_replace(
                            replace(replace(value #>> '{}', E'\r\n', E'\n'), E'\r', E'\n'),
@@ -743,9 +759,158 @@ class Store:
                 "UPDATE ingest_jobs SET status='complete', error=NULL, updated_at=now() WHERE id=%s",
                 (job["id"],),
             )
+            await self._retire_web_item(conn, job["id"])
         finally:
             for stage in staged:
                 stage.unlink(missing_ok=True)
+
+    async def _retire_web_item(self, conn, job_id):
+        cursor = await conn.execute(
+            """SELECT j.item_id,
+                      array_agg(DISTINCT e.item_id ORDER BY e.item_id) AS targets
+               FROM ingest_jobs j JOIN items i ON i.id=j.item_id
+               JOIN web_ingest_entries e ON e.job_id=j.id
+               WHERE j.id=%s AND j.kind='url' AND j.status='complete' AND i.kind='url'
+               GROUP BY j.item_id""",
+            (job_id,),
+        )
+        job = await cursor.fetchone()
+        if not job:
+            return False
+        item_id, targets = job["item_id"], job["targets"]
+        cursor = await conn.execute(
+            """SELECT EXISTS (
+                 SELECT 1 FROM ingest_jobs WHERE item_id=%s AND id<>%s
+                 UNION ALL SELECT 1 FROM web_ingest_entries WHERE item_id=%s
+                 UNION ALL SELECT 1 FROM inbox_entries WHERE item_id=%s
+                 UNION ALL SELECT 1 FROM faces WHERE item_id=%s
+                 UNION ALL SELECT 1 FROM image_fingerprints WHERE item_id=%s
+                 UNION ALL SELECT 1 FROM analysis_metrics WHERE item_id=%s
+                 UNION ALL SELECT 1 FROM review_queue original JOIN review_queue target
+                   ON target.item_id=ANY(%s::uuid[]) AND target.kind=original.kind
+                     AND target.suggestion=original.suggestion AND target.source=original.source
+                     AND target.status<>original.status
+                   WHERE original.item_id=%s
+                 UNION ALL SELECT 1 FROM analysis_jobs original JOIN items target
+                   ON target.id=ANY(%s::uuid[])
+                   LEFT JOIN analysis_jobs target_analysis ON target_analysis.item_id=target.id
+                   WHERE original.item_id=%s AND original.reviewed_nsfw=false
+                     AND (target.classification='nsfw' OR target_analysis.reviewed_nsfw=true)
+                 UNION ALL SELECT 1 FROM items original
+                   JOIN analysis_jobs target ON target.item_id=ANY(%s::uuid[])
+                   WHERE original.id=%s AND original.classification='nsfw'
+                     AND target.reviewed_nsfw=false
+                 UNION ALL SELECT 1 FROM review_queue original JOIN tags t
+                   ON t.name=original.suggestion JOIN item_tags target ON target.tag_id=t.id
+                   WHERE original.item_id=%s AND original.kind='tag' AND original.source='user'
+                     AND original.status='rejected' AND target.item_id=ANY(%s::uuid[])
+               ) AS conflict""",
+            (
+                item_id,
+                job_id,
+                item_id,
+                item_id,
+                item_id,
+                item_id,
+                item_id,
+                targets,
+                item_id,
+                targets,
+                item_id,
+                targets,
+                item_id,
+                item_id,
+                targets,
+            ),
+        )
+        if (await cursor.fetchone())["conflict"]:
+            logger.warning(
+                "Retaining imported URL item %s because its annotations conflict.",
+                item_id,
+            )
+            self.web_migration_conflicts += 1
+            return False
+        await conn.execute(
+            """INSERT INTO web_ingest_backups (item_id,snapshot)
+               SELECT i.id,jsonb_build_object(
+                   'item',to_jsonb(i),
+                   'job',to_jsonb(j),
+                   'sources',coalesce((SELECT jsonb_agg(to_jsonb(s)) FROM sources s WHERE s.item_id=i.id),'[]'::jsonb),
+                   'metadata',coalesce((SELECT jsonb_agg(to_jsonb(m)) FROM metadata m WHERE m.item_id=i.id),'[]'::jsonb),
+                   'tags',coalesce((SELECT jsonb_agg(to_jsonb(t)) FROM item_tags t WHERE t.item_id=i.id),'[]'::jsonb),
+                   'reviews',coalesce((SELECT jsonb_agg(to_jsonb(r)) FROM review_queue r WHERE r.item_id=i.id),'[]'::jsonb),
+                   'collections',coalesce((SELECT jsonb_agg(to_jsonb(c)) FROM collection_items c WHERE c.item_id=i.id),'[]'::jsonb),
+                   'analysis', (SELECT to_jsonb(a) FROM analysis_jobs a WHERE a.item_id=i.id))
+               FROM items i JOIN ingest_jobs j ON j.item_id=i.id WHERE j.id=%s
+               ON CONFLICT (item_id) DO NOTHING""",
+            (job_id,),
+        )
+        cursor = await conn.execute(
+            "SELECT id FROM sources WHERE item_id=%s", (item_id,)
+        )
+        source_ids = [row["id"] for row in await cursor.fetchall()]
+        for target in targets:
+            for source_id in source_ids:
+                await conn.execute(
+                    """INSERT INTO sources (id,item_id,kind,reference,metadata,imported_at)
+                       SELECT %s,%s,kind,reference,metadata,imported_at
+                       FROM sources WHERE id=%s""",
+                    (uuid.uuid4(), target, source_id),
+                )
+            await conn.execute(
+                """INSERT INTO metadata (item_id,namespace,key,value,source,confidence)
+                   SELECT %s,namespace,key,value,source,confidence FROM metadata WHERE item_id=%s""",
+                (target, item_id),
+            )
+            await conn.execute(
+                """INSERT INTO item_tags (item_id,tag_id,source,confidence)
+                   SELECT %s,tag_id,source,confidence FROM item_tags WHERE item_id=%s
+                   ON CONFLICT (item_id,tag_id,source) DO UPDATE
+                   SET confidence=greatest(item_tags.confidence,excluded.confidence)""",
+                (target, item_id),
+            )
+            await conn.execute(
+                """INSERT INTO review_queue (item_id,kind,suggestion,source,status,created_at,confidence)
+                   SELECT %s,kind,suggestion,source,status,created_at,confidence
+                   FROM review_queue WHERE item_id=%s
+                   ON CONFLICT (item_id,kind,suggestion,source) DO UPDATE
+                   SET created_at=least(review_queue.created_at,excluded.created_at),
+                       confidence=greatest(review_queue.confidence,excluded.confidence)""",
+                (target, item_id),
+            )
+            await conn.execute(
+                """INSERT INTO collection_items (collection_id,item_id,added_at)
+                   SELECT collection_id,%s,added_at FROM collection_items WHERE item_id=%s
+                   ON CONFLICT (collection_id,item_id) DO UPDATE
+                   SET added_at=least(collection_items.added_at,excluded.added_at)""",
+                (target, item_id),
+            )
+            await conn.execute(
+                """UPDATE items SET classification='nsfw' WHERE id=%s
+                   AND EXISTS (SELECT 1 FROM items WHERE id=%s AND classification='nsfw')""",
+                (target, item_id),
+            )
+            await conn.execute(
+                """UPDATE analysis_jobs SET reviewed_nsfw=original.reviewed_nsfw
+                   FROM analysis_jobs original WHERE analysis_jobs.item_id=%s
+                     AND original.item_id=%s AND original.reviewed_nsfw IS NOT NULL
+                     AND analysis_jobs.reviewed_nsfw IS NULL""",
+                (target, item_id),
+            )
+        await conn.execute(
+            "UPDATE ingest_jobs SET item_id=%s WHERE id=%s", (targets[0], job_id)
+        )
+        for table in (
+            "sources",
+            "metadata",
+            "item_tags",
+            "review_queue",
+            "collection_items",
+            "analysis_jobs",
+        ):
+            await conn.execute(f"DELETE FROM {table} WHERE item_id=%s", (item_id,))
+        await conn.execute("DELETE FROM items WHERE id=%s", (item_id,))
+        return True
 
     def _store_blob(self, job):
         if job["kind"] == "text":
@@ -1596,9 +1761,11 @@ class Store:
             cur = await conn.execute(
                 f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
                           a.status AS analysis_status, (a.error IS NOT NULL) AS retry_pending,
-                          COALESCE(d.taken, d.exif, d.file_date) AS date,
+                          COALESCE(d.taken, d.exif, d.file_date,
+                              to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD')) AS date,
                           CASE WHEN d.taken IS NOT NULL OR d.exif IS NOT NULL THEN 'capture'
-                               WHEN d.file_date IS NOT NULL THEN 'file' END AS date_source,
+                               WHEN d.file_date IS NOT NULL THEN 'file'
+                               ELSE 'ingest' END AS date_source,
                           ARRAY(SELECT DISTINCT t.name FROM item_tags it
                                 JOIN tags t ON t.id=it.tag_id
                                 WHERE it.item_id=i.id ORDER BY t.name LIMIT 10) AS tags,
@@ -1644,8 +1811,8 @@ class Store:
                        SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
                        WHERE it.item_id=i.id AND t.name=%s))
                    AND (%s = '' OR {SEARCH_VECTOR} @@ plainto_tsquery('simple', %s))
-                   ORDER BY COALESCE(d.taken, d.exif, d.file_date) DESC NULLS LAST,
-                            i.id DESC LIMIT 31 OFFSET %s""",
+                   ORDER BY CASE WHEN d.taken IS NULL AND d.exif IS NULL AND d.file_date IS NULL
+                                 THEN 1 ELSE 0 END, date DESC, i.id DESC LIMIT 31 OFFSET %s""",
                 (
                     include_nsfw,
                     nsfw_only,
@@ -1881,23 +2048,29 @@ class Store:
             rows = await cur.fetchall()
         return {"collections": [{**row, "id": str(row["id"])} for row in rows]}
 
-    async def portal_tags(self, offset=0, include_nsfw=False, nsfw_only=False):
+    async def portal_tags(
+        self, offset=0, include_nsfw=False, nsfw_only=False, sort="popularity"
+    ):
         if (
             type(offset) is not int
             or not 0 <= offset <= 1000000
             or type(include_nsfw) is not bool
             or type(nsfw_only) is not bool
             or (nsfw_only and not include_nsfw)
+            or sort not in ("popularity", "alphabetical")
         ):
             raise ValueError("Invalid tag filter")
+        order = (
+            "item_count DESC,t.name" if sort == "popularity" else "lower(t.name),t.name"
+        )
         async with await self.connect() as conn:
             cur = await conn.execute(
-                """SELECT t.name,count(DISTINCT i.id) AS item_count
+                f"""SELECT t.name,count(DISTINCT i.id) AS item_count
                    FROM tags t JOIN item_tags it ON it.tag_id=t.id
                    JOIN items i ON i.id=it.item_id
                    WHERE (i.classification!='nsfw' OR %s)
                      AND (NOT %s OR i.classification='nsfw')
-                   GROUP BY t.id ORDER BY item_count DESC,t.name LIMIT 101 OFFSET %s""",
+                   GROUP BY t.id ORDER BY {order} LIMIT 101 OFFSET %s""",
                 (include_nsfw, nsfw_only, offset),
             )
             rows = await cur.fetchall()

@@ -502,6 +502,40 @@ def test_tagger_uses_only_installed_local_model():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("status", [200, 500])
+def test_gpu_out_of_memory_warns_and_retries_without_cpu_fallback(status):
+    async def run():
+        async def list_models(request):
+            return web.json_response({"models": [{"name": "local:1"}]})
+
+        async def generate(request):
+            return web.json_response({"error": "CUDA out of memory"}, status=status)
+
+        app = web.Application()
+        app.router.add_get("/api/tags", list_models)
+        app.router.add_post("/api/generate", generate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        runtime = SimpleNamespace(
+            gpu=True,
+            start=AsyncMock(return_value=f"http://127.0.0.1:{port}"),
+            on_gpu_oom=AsyncMock(),
+        )
+        try:
+            tagger = Tagger("local:1", "local:1", runtime=runtime, gpu=True)
+            with pytest.raises(AnalysisUnavailable):
+                await tagger.analyze("text", "synthetic", None)
+            runtime.on_gpu_oom.assert_awaited_once()
+            assert runtime.gpu and tagger.gpu
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(run())
+
+
 def test_ensemble_retains_single_model_tags_and_conservative_safety():
     async def run():
         first = SimpleNamespace(
@@ -1002,6 +1036,7 @@ def test_library_group_registered_with_cynthia(cynthia_host):
                 "ingest_resume",
                 "ingest_retry",
                 "ingest_gpu_enable",
+                "ingest_mode",
                 "ingest_recover",
                 "faces",
                 "similar",
