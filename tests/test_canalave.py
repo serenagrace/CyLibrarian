@@ -365,6 +365,22 @@ def test_text_command_uses_real_host_and_ipc(cynthia_host, cynthia_ipc):
     asyncio.run(run())
 
 
+def test_cog_commands_survive_host_command_reload(cynthia_host):
+    async def run():
+        async with cynthia_host() as bot:
+            cog = LibrarianCog()
+            await bot.add_cog(cog)
+            assert bot.tree.get_command("canalave_url") is not None
+            _, errors = await bot.tree.load_commands()
+            assert not errors
+            for command in cog.get_app_commands():
+                assert bot.tree.get_command(command.name) is command
+            assert bot.tree.get_command("canalave_url").binding is cog
+            assert bot.tree.get_command("library") is not None
+
+    asyncio.run(run())
+
+
 def test_unavailable_daemon_is_user_facing():
     event = interaction(AsyncMock(side_effect=DaemonUnavailable("private detail")))
     with pytest.raises(app_commands.CheckFailure, match="Canalave is unavailable"):
