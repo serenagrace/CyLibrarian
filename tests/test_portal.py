@@ -827,12 +827,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             "id": "00000000-0000-0000-0000-000000000001",
             "name": "sample.png",
             "kind": "file",
-            "classification": "unknown",
+            "classification": "nsfw",
             "archived_at": True,
             "analysis_status": "queued",
             "retry_pending": False,
             "tags": ["garden"],
             "tag_counts": {"garden": 2},
+            "tag_scores": {"garden": 0.73, "orchid": 0.35},
             "pending_tags": ["garden"],
             "suggested_tags": ["orchid"],
             "metadata": [
@@ -1128,7 +1129,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 + json.dumps(item["id"])
                                 + ") && "
                                 "document.querySelector('#browse').hidden && "
-                                "document.querySelector('#detail').textContent.includes('2 others') && "
+                                "document.querySelector('#detail').textContent.includes('garden (3)') && "
+                                "!document.querySelector('#detail').textContent.includes('estimate') && "
+                                "!document.querySelector('#detail').textContent.includes('score unavailable') && "
+                                "document.querySelector('[aria-label=\"Remove NSFW classification\"]') !== null && "
+                                "document.querySelector('.tag.nsfw') !== null && "
+                                "getComputedStyle(document.querySelector('.tag.nsfw > span')).backgroundColor === 'rgb(118, 47, 56)' && "
+                                "getComputedStyle(document.querySelector('.tag > span')).paddingLeft === '8px' && "
                                 "document.querySelector('[aria-label=\"Accept garden\"]') !== null && "
                                 "document.querySelector('#detail').textContent.includes('orchid')"
                             )
@@ -1171,7 +1178,8 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             )
                             for _ in range(100):
                                 if await evaluate(
-                                    "document.querySelector('[aria-label=\"Remove custom\"]') !== null"
+                                    "document.querySelector('[aria-label=\"Remove custom\"]') !== null && "
+                                    "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Add face')"
                                 ):
                                     break
                                 await asyncio.sleep(0.1)

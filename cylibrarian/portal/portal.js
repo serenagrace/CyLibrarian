@@ -18,9 +18,6 @@ function message(text) {
   $("message").hidden = !text;
   if (text) messageTimer = setTimeout(() => { $("message").hidden = true; }, 7000);
 }
-function confidence(score) {
-  return typeof score === "number" ? ` (${Math.round(score * 100)}% estimate)` : " (score unavailable)";
-}
 function node(tag, text) {
   const result = document.createElement(tag);
   if (text !== undefined) result.textContent = text;
@@ -279,7 +276,7 @@ async function showItem(id) {
   tags.className = "tags";
   if (item.classification === "nsfw") {
     const bubble = node("span");
-    bubble.className = "tag";
+    bubble.className = "tag nsfw";
     const remove = button("×", async () => {
       await api("classify", {item_id: id, nsfw: false, include_nsfw: true});
       target.replaceChildren();
@@ -294,8 +291,7 @@ async function showItem(id) {
   for (const tag of item.tags) {
     const bubble = node("span");
     bubble.className = "tag";
-    const score = (item.pending_tags || []).includes(tag) ? confidence(item.tag_scores?.[tag]) : "";
-    bubble.append(button(`${tag}${score} (${item.tag_counts?.[tag] || 0} others)`, async () => {
+    bubble.append(button(`${tag} (${(item.tag_counts?.[tag] || 0) + 1})`, async () => {
       activeTag = tag;
       excludedItem = id;
       $("query").value = "";
@@ -366,7 +362,7 @@ async function showItem(id) {
     const suggestions = node("div");
     suggestions.className = "tags";
     for (const tag of item.suggested_tags) {
-      suggestions.append(button(`✓ ${tag}${confidence(item.tag_scores?.[tag])}`, async () => {
+      suggestions.append(button(`✓ ${tag}`, async () => {
         await api("tag", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
         await showItem(id);
       }));
@@ -469,7 +465,7 @@ async function loadReview(id = null) {
   preview(target, item.preview);
   if (item.tags.length) target.append(node("p", `Tags: ${item.tags.join(", ")}`));
   for (const tag of item.suggestions) {
-    target.append(button(`Accept: ${tag.suggestion}${confidence(tag.confidence)}`, async () => {
+    target.append(button(`Accept: ${tag.suggestion}`, async () => {
       await api("accept", {item_id: item.item_id, review_id: tag.id, include_nsfw: includeNsfw()});
       await loadReview(item.item_id);
     }));

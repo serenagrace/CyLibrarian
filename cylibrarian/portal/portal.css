@@ -20,6 +20,10 @@ label { display: inline-block; margin: .4rem; }
 .tags { display: flex; flex-wrap: wrap; gap: .4rem; margin: .6rem 0; }
 .tag { display: inline-flex; align-items: center; border: 1px solid #66809d; border-radius: 2rem; overflow: hidden; }
 .tag button { border: 0; border-radius: 0; }
+.tag > span { padding: .5rem; background: #263c50; }
+.tag.nsfw { border-color: #e87979; }
+.tag.nsfw > span, .tag.nsfw button { background: #762f38; }
+.tag.nsfw button:hover { background: #98404a; }
 .face-image { position: relative; display: inline-block; max-width: 100%; }
 .face-image img { margin: 0; }
 .face-image.selecting { cursor: crosshair; touch-action: none; }

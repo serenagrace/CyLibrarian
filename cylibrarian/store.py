@@ -4,7 +4,6 @@ import asyncio
 import base64
 import hashlib
 import json
-import math
 import os
 import pwd
 import re
@@ -1005,7 +1004,6 @@ class Store:
                         "tag",
                         tag["name"],
                         source,
-                        tag.get("score"),
                     )
             needs_review = (
                 result["safety"] == "uncertain"
@@ -1117,21 +1115,13 @@ class Store:
                 (item_id, tag["id"], source),
             )
 
-    async def _add_review(
-        self, conn, item_id, kind, suggestion, source, confidence=None
-    ):
+    async def _add_review(self, conn, item_id, kind, suggestion, source):
         if kind == "tag":
             suggestion = normalize_tag(suggestion)
             if not suggestion:
                 return False
             if suggestion == "nsfw":
                 kind, suggestion = "safety", ""
-        if (
-            type(confidence) not in (int, float)
-            or not math.isfinite(confidence)
-            or not 0 <= confidence <= 1
-        ):
-            confidence = None
         if kind == "tag" and source != "user":
             cursor = await conn.execute(
                 """SELECT EXISTS(SELECT 1 FROM review_queue WHERE item_id=%s
@@ -1142,12 +1132,12 @@ class Store:
             if (await cursor.fetchone())["rejected"]:
                 return False
         cursor = await conn.execute(
-            """INSERT INTO review_queue (item_id, kind, suggestion, source, confidence)
-               VALUES (%s, %s, %s, %s, %s)
+            """INSERT INTO review_queue (item_id, kind, suggestion, source)
+               VALUES (%s, %s, %s, %s)
                ON CONFLICT (item_id,kind,suggestion,source) DO UPDATE
-               SET confidence=EXCLUDED.confidence WHERE review_queue.status='pending'
+               SET confidence=NULL WHERE review_queue.status='pending'
                RETURNING id""",
-            (item_id, kind, suggestion, source, confidence),
+            (item_id, kind, suggestion, source),
         )
         return await cursor.fetchone() is not None
 
@@ -1156,7 +1146,7 @@ class Store:
             raise ValueError("Invalid review filter")
         async with await self.connect() as conn:
             cursor = await conn.execute(
-                """SELECT r.id, r.item_id, r.kind, r.suggestion, r.confidence, i.name
+                """SELECT r.id, r.item_id, r.kind, r.suggestion, i.name
                    FROM review_queue r JOIN items i ON i.id=r.item_id
                    WHERE r.status='pending' AND (i.classification != 'nsfw' OR %s)
                    ORDER BY r.created_at, r.id LIMIT 10""",
@@ -1192,7 +1182,7 @@ class Store:
             if item is None:
                 return {"found": False}
             cursor = await conn.execute(
-                """SELECT id, suggestion, confidence FROM review_queue
+                """SELECT id, suggestion FROM review_queue
                    WHERE item_id=%s AND kind='tag' AND status='pending'
                    ORDER BY id LIMIT 20""",
                 (item["id"],),
@@ -1712,14 +1702,12 @@ class Store:
             tag_rows = await cur.fetchall()
             tags = [row["name"] for row in tag_rows]
             cur = await conn.execute(
-                """SELECT suggestion,max(confidence) AS confidence FROM review_queue
-                   WHERE item_id=%s AND kind='tag' AND status='pending'
-                   GROUP BY suggestion""",
+                """SELECT DISTINCT suggestion FROM review_queue
+                   WHERE item_id=%s AND kind='tag' AND status='pending'""",
                 (item_id,),
             )
             pending = await cur.fetchall()
             pending_tags = [row["suggestion"] for row in pending]
-            tag_scores = {row["suggestion"]: row["confidence"] for row in pending}
             cur = await conn.execute(
                 """SELECT suggestion FROM review_queue WHERE item_id=%s AND kind='tag'
                    AND source='user' AND status='rejected'""",
@@ -1759,18 +1747,6 @@ class Store:
                             and name not in rejected
                         ):
                             suggested.add(name)
-                            score = entry.get("score")
-                            if (
-                                type(score) in (int, float)
-                                and math.isfinite(score)
-                                and 0 <= score <= 1
-                                and (
-                                    name not in tag_scores
-                                    or tag_scores[name] is None
-                                    or score > tag_scores[name]
-                                )
-                            ):
-                                tag_scores[name] = score
             cur = await conn.execute(
                 """SELECT namespace, key, value FROM metadata WHERE item_id=%s
                    AND namespace IN ('google_photos','image','video','ocr','web')
@@ -1874,7 +1850,6 @@ class Store:
             "tag_counts": {row["name"]: row["other_count"] for row in tag_rows},
             "pending_tags": pending_tags,
             "suggested_tags": sorted(suggested),
-            "tag_scores": tag_scores,
             "metadata": metadata,
             "metadata_more": len(rows) > 32,
             "source_links": list(dict.fromkeys(links)),

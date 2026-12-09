@@ -41,7 +41,7 @@ def test_response_validation_and_confidence():
         '{"name":"unknown","confidence":"medium","score":2}]}'
     )
     assert scored["tags"] == [
-        {"name": "blue_sky", "confidence": "medium", "score": 0.73},
+        {"name": "blue_sky", "confidence": "medium"},
         {"name": "unknown", "confidence": "medium"},
     ]
 
@@ -226,6 +226,60 @@ def test_local_runtime_respects_gpu_opt_in(tmp_path, monkeypatch):
         assert envs[0]["CUDA_VISIBLE_DEVICES"] == "-1"
         assert "CUDA_VISIBLE_DEVICES" not in envs[1]
         assert all(env["OLLAMA_NO_CLOUD"] == "1" for env in envs)
+        assert envs[1]["OLLAMA_GPU_OVERHEAD"] == str(4096 * 1024 * 1024)
+        assert envs[1]["OLLAMA_KEEP_ALIVE"] == "0"
+
+    asyncio.run(run())
+
+
+def test_runtime_close_waits_for_start(tmp_path, monkeypatch):
+    async def run():
+        starting = asyncio.Event()
+        proceed = asyncio.Event()
+        process = SimpleNamespace(returncode=None, terminate=Mock(), wait=AsyncMock())
+        monkeypatch.setattr(
+            "cylibrarian.tagger.shutil.which", lambda name: "/bin/" + name
+        )
+
+        async def create(*args, **kwargs):
+            starting.set()
+            await proceed.wait()
+            return process
+
+        class Response:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+        class Session:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            def get(self, url):
+                return Response()
+
+        monkeypatch.setattr("cylibrarian.tagger.asyncio.create_subprocess_exec", create)
+        monkeypatch.setattr("cylibrarian.tagger.aiohttp.ClientSession", Session)
+        runtime = LocalRuntime(tmp_path, gpu=True)
+        start = asyncio.create_task(runtime.start())
+        await starting.wait()
+        close = asyncio.create_task(runtime.close())
+        await asyncio.sleep(0)
+        assert not close.done()
+        proceed.set()
+        await asyncio.gather(start, close)
+        process.terminate.assert_called_once()
+        assert runtime.process is None
 
     asyncio.run(run())
 
@@ -408,6 +462,12 @@ def test_tagger_uses_only_installed_local_model():
             assert model == "local:1"
             assert result["tags"][0]["name"] == "garden"
             assert requests[0]["stream"] is False
+            assert (
+                "score"
+                not in requests[0]["format"]["properties"]["tags"]["items"][
+                    "properties"
+                ]
+            )
             assert requests[0]["options"]["num_gpu"] == 0
             assert requests[0]["options"]["num_thread"] == 2
             gpu_tagger = Tagger(
@@ -688,10 +748,8 @@ def test_tag_review_search_and_nsfw(daemon):
             reviews = (await daemon.review_queue())["items"]
             assert {review["kind"] for review in reviews} == {"tag", "safety"}
             tag_review = next(review for review in reviews if review["kind"] == "tag")
-            assert tag_review["confidence"] == pytest.approx(0.73)
-            assert (await daemon.store.portal_item(item["item_id"]))["tag_scores"][
-                "orchid"
-            ] == pytest.approx(0.73)
+            assert "confidence" not in tag_review
+            assert "tag_scores" not in await daemon.store.portal_item(item["item_id"])
             assert (await daemon.resolve_tag(tag_review["id"], False))["found"]
             async with await daemon.store.connect() as conn:
                 cur = await conn.execute(
@@ -943,6 +1001,8 @@ def test_library_group_registered_with_cynthia(cynthia_host):
                 "ingest_stop",
                 "ingest_resume",
                 "ingest_retry",
+                "ingest_gpu_enable",
+                "ingest_recover",
                 "faces",
                 "similar",
             }

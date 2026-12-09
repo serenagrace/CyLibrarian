@@ -13,9 +13,10 @@ import uuid
 from pathlib import Path
 
 from cynthia.daemons.service import ServiceDaemon
+from cynthia.utils.ipc import IPCError
 
 from .faces import Faces
-from .inbox import Inbox
+from .inbox import IMAGE_SUFFIXES, VIDEO_SUFFIXES, Inbox
 from .store import Store, sync_directory
 from .tagger import EnsembleTagger, LocalRuntime, Tagger
 from .vision import VisualAnalyzer
@@ -67,6 +68,8 @@ def private_file(path, owner):
 
 class LibrarianDaemon(ServiceDaemon):
     """Own a dedicated local PostgreSQL cluster and the archive queue."""
+
+    CONFIG_SECTION = "canalave"
 
     async def initialize(self):
         self.root = Path(self.context.config.get("canalave.path")).expanduser()
@@ -195,6 +198,10 @@ class LibrarianDaemon(ServiceDaemon):
             gpu = self.context.config.get("canalave.analysis_gpu", False)
             if type(gpu) is not bool:
                 raise ValueError("canalave.analysis_gpu must be a boolean")
+            self.gpu_fallback_marker = self.root / ".gpu-cpu-fallback"
+            self.gpu_fallback_pending = os.path.lexists(self.gpu_fallback_marker)
+            if self.gpu_fallback_pending:
+                gpu = False
             self.runtime = LocalRuntime(self.root / "ollama-models", gpu=gpu)
             self.vision = VisualAnalyzer(self.root / "vision-models", threads)
             text_model = self.context.config.get("canalave.text_model", "llama3.2:3b")
@@ -214,6 +221,22 @@ class LibrarianDaemon(ServiceDaemon):
                     gpu=gpu,
                 ),
             )
+            self.coordinate_llm = self.context.config.get(
+                "canalave.coordinate_llm_ingest", False
+            )
+            if type(self.coordinate_llm) is not bool:
+                raise ValueError("canalave.coordinate_llm_ingest must be a boolean")
+            self.ingest_permit = asyncio.Event()
+            if not self.coordinate_llm:
+                self.ingest_permit.set()
+            self.ingest_active = 0
+            self.analysis_active = False
+            self.gpu_check_lock = asyncio.Lock()
+            self.llm_paused = False
+            self.llm_resume_pending = False
+            self.ingest_recovery_checked = False
+            self.ingest_recovery_required = False
+            self.coordination_warning = False
             await self.store.initialize()
         except BaseException:
             if started:
@@ -284,6 +307,8 @@ class LibrarianDaemon(ServiceDaemon):
             "ingest_state": self.ingest_state,
             "ingest_status": self.ingest_status,
             "ingest_retry": self.ingest_retry,
+            "ingest_gpu_enable": self.ingest_gpu_enable,
+            "ingest_recover": self.ingest_recover,
             "face_review_item": self.face_review_item,
             "face_assign": self.face_assign,
             "face_add": self.face_add,
@@ -357,6 +382,37 @@ class LibrarianDaemon(ServiceDaemon):
         result = await self.store.retry_web(job_id)
         return result if result["found"] else await self.inbox.retry(job_id)
 
+    async def ingest_gpu_enable(self):
+        async with self.gpu_check_lock:
+            try:
+                free = await self._gpu_free_mib()
+            except (OSError, ValueError, UnicodeError, TimeoutError):
+                return {"enabled": False, "reason": "GPU memory could not be checked."}
+            if free < 4096:
+                return {"enabled": False, "reason": "GPU memory is below the reserve."}
+            await self.runtime.close()
+            await self.context.patch_config({"canalave.analysis_gpu": True})
+            if os.path.lexists(self.gpu_fallback_marker):
+                fd = private_file(self.gpu_fallback_marker, None)
+                os.close(fd)
+                self.gpu_fallback_marker.unlink()
+                sync_directory(self.root)
+            self.gpu_fallback_pending = False
+            self.runtime.gpu = True
+            self.tagger.first.gpu = True
+            self.tagger.second.gpu = True
+            return {"enabled": True}
+
+    async def ingest_recover(self, server_cleared):
+        if server_cleared is not True:
+            raise ValueError("Confirm that the previous archive model server stopped.")
+        if not self.ingest_recovery_required:
+            return {"recovered": False}
+        self.ingest_recovery_required = False
+        self.llm_paused = False
+        self.llm_resume_pending = True
+        return {"recovered": True}
+
     async def face_review_item(
         self, excluded=(), include_nsfw=False, include_assigned=False
     ):
@@ -393,11 +449,194 @@ class LibrarianDaemon(ServiceDaemon):
 
     async def run(self):
         await asyncio.gather(
+            self._coordination_loop(),
+            self._gpu_guard_loop(),
             self._ingest_loop(),
             self._analysis_loop(),
             self._inbox_loop(),
             self._date_loop(),
         )
+
+    async def _has_ingest_work(self):
+        async with await self.store.connect() as conn:
+            cur = await conn.execute("""SELECT EXISTS (
+                     SELECT 1 FROM ingest_jobs WHERE status='queued'
+                     UNION ALL SELECT 1 FROM analysis_jobs WHERE status='queued'
+                     UNION ALL SELECT 1 FROM inbox_jobs
+                       WHERE status IN ('queued', 'processing')
+                   ) AS pending""")
+            if (await cur.fetchone())["pending"]:
+                return True
+        return any(
+            p.is_file()
+            and (
+                p.name.lower().endswith((".tgz", ".tar.gz"))
+                or p.suffix.lower() in IMAGE_SUFFIXES | VIDEO_SUFFIXES
+            )
+            for p in self.inbox.inbox.iterdir()
+        )
+
+    async def _has_analysis_work(self):
+        async with await self.store.connect() as conn:
+            cur = await conn.execute("""SELECT EXISTS (
+                     SELECT 1 FROM analysis_jobs a JOIN items i ON i.id=a.item_id
+                     WHERE a.status='queued' AND a.next_attempt_at <= now()
+                       AND i.archived_at IS NOT NULL AND i.kind IN ('text','file')
+                   ) AS pending""")
+            return (await cur.fetchone())["pending"]
+
+    async def _coordinate_ingest(self):
+        if not self.coordinate_llm:
+            return
+        work = await self._has_ingest_work()
+        if not self.ingest_recovery_checked:
+            try:
+                status = await self.context.request(
+                    "LLMDaemon", "ingest_pause_status", timeout=5
+                )
+                if type(status.get("paused")) is not bool:
+                    raise ValueError("Invalid chat model pause status")
+            except (IPCError, TimeoutError, ValueError, AttributeError):
+                if work and not self.coordination_warning:
+                    await self.context.notify(
+                        "Canalave is waiting: the chat model cannot be checked.",
+                        alert=True,
+                    )
+                    self.coordination_warning = True
+                return
+            self.ingest_recovery_checked = True
+            if status["paused"]:
+                self.ingest_recovery_required = True
+                await self.context.notify(
+                    "Canalave found an interrupted ingest. Check that its previous "
+                    "model server has stopped, then use /library ingest_recover.",
+                    alert=True,
+                )
+        if self.ingest_recovery_required:
+            return
+        if work and not self.llm_paused:
+            try:
+                result = await self.context.request(
+                    "LLMDaemon", "pause_for_ingest", timeout=120
+                )
+                if result != {"paused": True}:
+                    raise ValueError("Chat model pause was not confirmed")
+            except (IPCError, TimeoutError, ValueError):
+                self.llm_resume_pending = True
+                if not self.coordination_warning:
+                    await self.context.notify(
+                        "Canalave is waiting: the chat model could not be disabled.",
+                        alert=True,
+                    )
+                    self.coordination_warning = True
+                return
+            self.llm_paused = True
+            self.llm_resume_pending = False
+            self.coordination_warning = False
+            self.ingest_permit.set()
+        elif (
+            not work
+            and (self.llm_paused or self.llm_resume_pending)
+            and not self.ingest_active
+        ):
+            self.ingest_permit.clear()
+            await self.runtime.close()
+            self.llm_paused = False
+            self.llm_resume_pending = True
+            try:
+                result = await self.context.request(
+                    "LLMDaemon", "resume_after_ingest", timeout=10
+                )
+                if result != {"paused": False}:
+                    raise ValueError("Chat model resume was not confirmed")
+            except (IPCError, TimeoutError, ValueError):
+                if not self.coordination_warning:
+                    await self.context.notify(
+                        "Canalave finished, but the chat model could not be resumed.",
+                        alert=True,
+                    )
+                    self.coordination_warning = True
+                return
+            self.llm_resume_pending = False
+            self.coordination_warning = False
+
+    async def _coordination_loop(self):
+        while self.ns.run:
+            try:
+                await self._coordinate_ingest()
+            except Exception:
+                logger.exception("Canalave ingest coordination failed")
+            await asyncio.sleep(1)
+
+    async def _gpu_free_mib(self):
+        process = await asyncio.create_subprocess_exec(
+            "nvidia-smi",
+            "--query-gpu=memory.free",
+            "--format=csv,noheader,nounits",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(), timeout=5)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            raise
+        values = output.decode("ascii").splitlines()
+        if process.returncode or len(values) != 1:
+            raise ValueError("GPU memory query failed")
+        return int(values[0].strip())
+
+    async def _check_gpu_memory(self):
+        async with self.gpu_check_lock:
+            if self.gpu_fallback_pending:
+                await self._persist_cpu_fallback()
+            if not self.runtime.gpu or not self.analysis_active:
+                return
+            try:
+                available = await self._gpu_free_mib()
+            except (OSError, ValueError, UnicodeError, TimeoutError):
+                available = None
+            if available is not None and available >= 4096:
+                return
+            self.runtime.gpu = False
+            self.tagger.first.gpu = False
+            self.tagger.second.gpu = False
+            try:
+                fd = private_file(self.gpu_fallback_marker, None)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                sync_directory(self.root)
+                self.gpu_fallback_pending = True
+            except (OSError, RuntimeError):
+                logger.exception("Could not save Canalave CPU fallback marker")
+            await self.runtime.close()
+            await self._persist_cpu_fallback()
+            await self.context.notify(
+                "Canalave switched to CPU: GPU memory is below the 4096 MiB reserve "
+                "or could not be checked. Re-enable GPU manually after resolving it.",
+                alert=True,
+            )
+
+    async def _persist_cpu_fallback(self):
+        try:
+            await self.context.patch_config({"canalave.analysis_gpu": False})
+            if self.gpu_fallback_pending:
+                fd = private_file(self.gpu_fallback_marker, None)
+                os.close(fd)
+                self.gpu_fallback_pending = False
+        except Exception:
+            logger.exception("Could not persist Canalave CPU fallback")
+
+    async def _gpu_guard_loop(self):
+        while self.ns.run:
+            try:
+                await self._check_gpu_memory()
+            except Exception:
+                logger.exception("Canalave GPU memory guard failed")
+            await asyncio.sleep(1)
 
     async def _date_loop(self):
         offset = 0
@@ -418,8 +657,16 @@ class LibrarianDaemon(ServiceDaemon):
     async def _ingest_loop(self):
         while self.ns.run:
             try:
-                if await self.inbox.state() == "running":
-                    await self.store.process_next()
+                if (
+                    self.ingest_permit.is_set()
+                    and await self.inbox.state() == "running"
+                    and self.ingest_permit.is_set()
+                ):
+                    self.ingest_active += 1
+                    try:
+                        await self.store.process_next()
+                    finally:
+                        self.ingest_active -= 1
             except Exception:
                 logger.exception("Canalave queue worker failed")
                 await asyncio.sleep(5)
@@ -429,12 +676,27 @@ class LibrarianDaemon(ServiceDaemon):
     async def _analysis_loop(self):
         while self.ns.run:
             try:
-                if await self.inbox.state() != "running":
+                if (
+                    not self.ingest_permit.is_set()
+                    or await self.inbox.state() != "running"
+                ):
                     await asyncio.sleep(1)
                     continue
-                notify = await self.store.analyze_next(
-                    self.tagger, self.vision, self.faces
-                )
+                if not await self._has_analysis_work():
+                    await asyncio.sleep(1)
+                    continue
+                if not self.ingest_permit.is_set():
+                    continue
+                self.ingest_active += 1
+                self.analysis_active = True
+                try:
+                    await self._check_gpu_memory()
+                    notify = await self.store.analyze_next(
+                        self.tagger, self.vision, self.faces
+                    )
+                finally:
+                    self.analysis_active = False
+                    self.ingest_active -= 1
                 if notify:
                     await self.context.notify(
                         "Canalave has suggestions awaiting review. Use /library review.",
@@ -452,7 +714,12 @@ class LibrarianDaemon(ServiceDaemon):
             try:
                 if await self.inbox.state() == "running":
                     await self.inbox.scan()
-                    await self.inbox.process_next(lambda: self.ns.run)
+                    if self.ingest_permit.is_set():
+                        self.ingest_active += 1
+                        try:
+                            await self.inbox.process_next(lambda: self.ns.run)
+                        finally:
+                            self.ingest_active -= 1
                     now = asyncio.get_running_loop().time()
                     if now - last_cleanup >= 3600:
                         await self.inbox.expire_sources()

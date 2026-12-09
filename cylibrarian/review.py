@@ -102,10 +102,8 @@ class ReviewView(discord.ui.View):
         self.include_nsfw = include_nsfw
         self.seen = list(seen)
         for index, suggestion in enumerate(item["suggestions"]):
-            score = suggestion.get("confidence")
-            suffix = f" ({score * 100:.0f}% estimate)" if score is not None else ""
             button = discord.ui.Button(
-                label=f"Apply: {suggestion['suggestion'][:50]}{suffix}",
+                label=f"Apply: {suggestion['suggestion'][:50]}",
                 style=discord.ButtonStyle.secondary,
                 row=index // 5,
             )

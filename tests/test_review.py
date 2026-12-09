@@ -10,7 +10,7 @@ from PIL import Image
 from test_canalave import daemon, interaction
 
 from cylibrarian.cog import LibrarianCog
-from cylibrarian.review import AddTagModal, FaceNameModal
+from cylibrarian.review import AddTagModal, FaceNameModal, ReviewView
 
 
 async def add_suggestions(daemon, name, kind="text", nsfw=False):
@@ -54,6 +54,19 @@ def event_for(client):
 
 def button(view, label):
     return next(child for child in view.children if child.label == label)
+
+
+def test_review_does_not_display_legacy_numeric_scores():
+    async def run():
+        item = {
+            "suggestions": [{"id": 1, "suggestion": "garden", "confidence": 0.73}],
+            "safety_pending": False,
+        }
+        view = ReviewView(AsyncMock(), item, False)
+        assert button(view, "Apply: garden")
+        view.stop()
+
+    asyncio.run(run())
 
 
 def test_manual_face_does_not_wait_for_analysis(daemon):

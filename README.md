@@ -26,6 +26,9 @@ Owner-only Discord commands queue text and file submissions:
   `/library ingest_pause` and `/library ingest_stop` retain work;
   `/library ingest_resume` continues it. `/library ingest_retry` retries a
   failed inbox or supported URL job by its ID.
+- `/library ingest_gpu_enable` manually re-enables GPU analysis after a
+  fallback. `/library ingest_recover` acknowledges an interrupted ingest
+  after verifying its previous model server has stopped.
 - `/library faces` reviews detected faces in owner DMs. **Name or correct**
   saves a name; **Skip** leaves the face pending. Set `include_assigned: true`
   to review and correct automatic or confirmed assignments. Face previews are
@@ -65,12 +68,11 @@ untracked in the application working directory. Never provide the session
 through Discord or commit it to Git.
 Obtain any permissions required to reproduce posted artwork.
 
-Models assign high, medium, or low confidence and a numeric self-estimate to
-each tag. The strongest model confidence is used; high and medium tags are
-searchable immediately, and only medium tags are queued for review. Unscored
-OpenCV tags remain searchable but do not enter tag review. Low-confidence
-model suggestions can be accepted in the portal. These estimates are not
-calibrated probabilities, and older suggestions may not have a score.
+Models assign high, medium, or low confidence to each tag. The strongest model
+confidence is used; high and medium tags are searchable immediately, and only
+medium tags are queued for review. OpenCV tags remain searchable but do not
+enter tag review. Low-confidence model suggestions can be accepted in the
+portal. These assessments are not calibrated probabilities.
 Rejected tags are removed from search for that model source;
 other sources are retained. For new text or photos, Canalave uses the initial
 tags to find up to three related items with owner-reviewed tags. It sends their
@@ -301,9 +303,21 @@ The daemon starts its own low-priority Ollama server using the private
 `ollama-models/` directory, with cloud and GPU use disabled by default. It
 requests CPU-only inference, two threads by default, and one loaded model at a
 time. Set `canalave.analysis_gpu: true` and restart to allow Ollama to use
-NVIDIA GPU acceleration. Ollama decides how much of each model fits in VRAM
-and may fall back to CPU. GPU use can interfere with OBS or other workloads;
-disable the option if needed. OpenCV and Tesseract remain CPU-only.
+NVIDIA GPU acceleration. Canalave reserves 4096 MiB for other GPU workloads.
+If free VRAM drops below that reserve, or cannot be checked with `nvidia-smi`,
+analysis switches to CPU and sends a warning. GPU remains disabled until
+`/library ingest_gpu_enable` is used after resolving the pressure. The reserve
+and monitoring reduce contention but cannot guarantee uninterrupted CV or
+streaming when other workloads change suddenly. OpenCV and Tesseract remain
+CPU-only.
+
+Set `canalave.coordinate_llm_ingest: true` only with a compatible CyLLM
+installation. Canalave waits for CyLLM to disable and unload its model before
+ingest and analysis. If coordination fails, Canalave waits and sends a
+warning. CyLLM resumes after queued work finishes and Canalave unloads its
+model. After an interrupted ingest, check that the previous Canalave Ollama
+server has stopped before confirming `/library ingest_recover`; until then,
+ingest and CyLLM remain disabled.
 Provision the models in that same directory before use. For example, with an
 unused loopback port, start a temporary provisioning server:
 

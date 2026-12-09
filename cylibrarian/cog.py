@@ -266,6 +266,41 @@ class LibrarianCog(commands.Cog):
     async def ingest_resume(self, interaction: discord.Interaction):
         await self.change_ingest_state(interaction, "running")
 
+    @library.command(
+        name="ingest_gpu_enable", description="Manually re-enable GPU analysis."
+    )
+    @is_owner()
+    async def ingest_gpu_enable(self, interaction: discord.Interaction):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(interaction, "ingest_gpu_enable")
+        message = (
+            "GPU analysis enabled."
+            if result["enabled"]
+            else result.get("reason", "GPU analysis could not be enabled.")
+        )
+        await respond(interaction, "Canalave ingest", message)
+
+    @library.command(
+        name="ingest_recover",
+        description="Resume after checking an interrupted ingest.",
+    )
+    @is_owner()
+    async def ingest_recover(
+        self, interaction: discord.Interaction, server_cleared: bool
+    ):
+        if not server_cleared:
+            raise app_commands.CheckFailure(
+                "Confirm that the previous Canalave model server has stopped."
+            )
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        result = await request(interaction, "ingest_recover", server_cleared=True)
+        message = (
+            "Ingest recovery acknowledged."
+            if result["recovered"]
+            else "No recovery is pending."
+        )
+        await respond(interaction, "Canalave ingest", message)
+
     @library.command(name="ingest_retry", description="Retry a failed ingest job.")
     @is_owner()
     async def ingest_retry(self, interaction: discord.Interaction, job_id: str):

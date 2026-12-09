@@ -381,6 +381,226 @@ def test_cog_commands_survive_host_command_reload(cynthia_host):
     asyncio.run(run())
 
 
+def test_ingest_waits_for_model_pause_and_resumes_after_queue():
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.coordinate_llm = True
+        daemon.llm_paused = False
+        daemon.llm_resume_pending = False
+        daemon.ingest_recovery_checked = True
+        daemon.ingest_recovery_required = False
+        daemon.coordination_warning = False
+        daemon.ingest_permit = asyncio.Event()
+        daemon.ingest_active = 0
+        daemon.runtime = SimpleNamespace(close=AsyncMock())
+        daemon._has_ingest_work = AsyncMock(return_value=True)
+        daemon.context = SimpleNamespace(
+            request=AsyncMock(side_effect=DaemonUnavailable("offline")),
+            notify=AsyncMock(),
+        )
+        await daemon._coordinate_ingest()
+        await daemon._coordinate_ingest()
+        assert not daemon.ingest_permit.is_set()
+        assert daemon.context.notify.await_count == 1
+        daemon.context.request.side_effect = None
+        daemon.context.request.return_value = {"paused": True}
+        await daemon._coordinate_ingest()
+        assert daemon.ingest_permit.is_set()
+        daemon._has_ingest_work.return_value = False
+        daemon.ingest_active = 1
+        await daemon._coordinate_ingest()
+        assert daemon.ingest_permit.is_set()
+        daemon.ingest_active = 0
+        daemon.context.request.return_value = {"paused": False}
+        await daemon._coordinate_ingest()
+        assert not daemon.ingest_permit.is_set()
+        daemon.runtime.close.assert_awaited_once()
+        assert daemon.context.request.await_args.args[:2] == (
+            "LLMDaemon",
+            "resume_after_ingest",
+        )
+
+    asyncio.run(run())
+
+
+def test_failed_pause_is_resumed_if_queue_becomes_empty():
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.coordinate_llm = True
+        daemon.llm_paused = False
+        daemon.llm_resume_pending = False
+        daemon.ingest_recovery_checked = True
+        daemon.ingest_recovery_required = False
+        daemon.coordination_warning = False
+        daemon.ingest_permit = asyncio.Event()
+        daemon.ingest_active = 0
+        daemon.runtime = SimpleNamespace(close=AsyncMock())
+        daemon._has_ingest_work = AsyncMock(return_value=True)
+        daemon.context = SimpleNamespace(
+            request=AsyncMock(side_effect=DaemonUnavailable("outcome uncertain")),
+            notify=AsyncMock(),
+        )
+        await daemon._coordinate_ingest()
+        assert daemon.llm_resume_pending and not daemon.ingest_permit.is_set()
+        daemon._has_ingest_work.return_value = False
+        daemon.context.request.side_effect = None
+        daemon.context.request.return_value = {"paused": False}
+        await daemon._coordinate_ingest()
+        assert not daemon.llm_resume_pending
+        assert daemon.context.request.await_args.args[:2] == (
+            "LLMDaemon",
+            "resume_after_ingest",
+        )
+
+    asyncio.run(run())
+
+
+def test_low_gpu_memory_switches_to_cpu_and_warns(tmp_path):
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.analysis_active = True
+        daemon.root = tmp_path
+        daemon.gpu_fallback_marker = tmp_path / ".gpu-cpu-fallback"
+        daemon.gpu_fallback_pending = False
+        daemon.gpu_check_lock = asyncio.Lock()
+        daemon.runtime = SimpleNamespace(gpu=True, close=AsyncMock())
+        daemon.tagger = SimpleNamespace(
+            first=SimpleNamespace(gpu=True), second=SimpleNamespace(gpu=True)
+        )
+        daemon.context = SimpleNamespace(patch_config=AsyncMock(), notify=AsyncMock())
+        daemon._gpu_free_mib = AsyncMock(return_value=4095)
+        await asyncio.gather(daemon._check_gpu_memory(), daemon._check_gpu_memory())
+        assert not daemon.runtime.gpu
+        assert not daemon.tagger.first.gpu and not daemon.tagger.second.gpu
+        daemon.runtime.close.assert_awaited_once()
+        daemon.context.patch_config.assert_awaited_once_with(
+            {"canalave.analysis_gpu": False}
+        )
+        daemon.context.notify.assert_awaited_once()
+        assert daemon.gpu_fallback_marker.is_file()
+        daemon._gpu_free_mib.return_value = 4096
+        assert await daemon.ingest_gpu_enable() == {"enabled": True}
+        assert daemon.runtime.gpu and not daemon.gpu_fallback_marker.exists()
+
+    asyncio.run(run())
+
+
+def test_fallback_marker_survives_failed_config_update(tmp_path):
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.root = tmp_path
+        daemon.gpu_fallback_marker = tmp_path / ".gpu-cpu-fallback"
+        daemon.gpu_fallback_pending = False
+        daemon.analysis_active = True
+        daemon.gpu_check_lock = asyncio.Lock()
+        daemon.runtime = SimpleNamespace(gpu=True, close=AsyncMock())
+        daemon.tagger = SimpleNamespace(
+            first=SimpleNamespace(gpu=True), second=SimpleNamespace(gpu=True)
+        )
+        daemon.context = SimpleNamespace(
+            patch_config=AsyncMock(side_effect=RuntimeError("offline")),
+            notify=AsyncMock(),
+        )
+        daemon._gpu_free_mib = AsyncMock(side_effect=OSError("unavailable"))
+        await daemon._check_gpu_memory()
+        assert daemon.gpu_fallback_marker.is_file()
+        assert daemon.gpu_fallback_pending and not daemon.runtime.gpu
+        daemon.context.patch_config.side_effect = None
+        await daemon._check_gpu_memory()
+        assert daemon.gpu_fallback_marker.is_file()
+        assert not daemon.gpu_fallback_pending
+
+    asyncio.run(run())
+
+
+def test_fallback_config_patch_is_authorized_by_host():
+    from cynthia.daemons.dman import DMan
+
+    async def run():
+        manager = DMan.__new__(DMan)
+        manager._DMan__loaded_daemons = {"LibrarianDaemon": LibrarianDaemon}
+        manager.context = SimpleNamespace(
+            config=Config({"canalave": {"analysis_gpu": True}})
+        )
+        await manager._config_event("LibrarianDaemon", {"canalave.analysis_gpu": False})
+        assert manager.context.config.get("canalave.analysis_gpu") is False
+
+    asyncio.run(run())
+
+
+def test_ingest_worker_rechecks_permit_after_inbox_state():
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.ns = SimpleNamespace(run=True)
+        daemon.ingest_permit = asyncio.Event()
+        daemon.ingest_permit.set()
+        daemon.ingest_active = 0
+
+        async def state():
+            daemon.ingest_permit.clear()
+            daemon.ns.run = False
+            return "running"
+
+        daemon.inbox = SimpleNamespace(state=state)
+        daemon.store = SimpleNamespace(process_next=AsyncMock())
+        await daemon._ingest_loop()
+        daemon.store.process_next.assert_not_awaited()
+        assert daemon.ingest_active == 0
+
+    asyncio.run(run())
+
+
+def test_interrupted_ingest_requires_explicit_recovery():
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.coordinate_llm = True
+        daemon.ingest_recovery_checked = False
+        daemon.ingest_recovery_required = False
+        daemon.coordination_warning = False
+        daemon.llm_paused = False
+        daemon.llm_resume_pending = False
+        daemon.ingest_active = 0
+        daemon.ingest_permit = asyncio.Event()
+        daemon.runtime = SimpleNamespace(close=AsyncMock())
+        daemon._has_ingest_work = AsyncMock(return_value=False)
+        daemon.context = SimpleNamespace(
+            request=AsyncMock(return_value={"paused": True}), notify=AsyncMock()
+        )
+        await daemon._coordinate_ingest()
+        assert daemon.ingest_recovery_required
+        assert not daemon.ingest_permit.is_set()
+        with pytest.raises(ValueError):
+            await daemon.ingest_recover(False)
+        assert await daemon.ingest_recover(True) == {"recovered": True}
+        daemon.context.request.return_value = {"paused": False}
+        await daemon._coordinate_ingest()
+        assert daemon.context.request.await_args.args[:2] == (
+            "LLMDaemon",
+            "resume_after_ingest",
+        )
+
+    asyncio.run(run())
+
+
+def test_ingest_work_detects_inbox_and_database_queue(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            assert not await daemon._has_ingest_work()
+            source = daemon.inbox.inbox / "sample.png"
+            source.write_bytes(b"synthetic")
+            assert await daemon._has_ingest_work()
+            source.unlink()
+            await daemon.submit("text", "synthetic", "example", False, {})
+            assert await daemon._has_ingest_work()
+            await daemon.store.process_next()
+            assert await daemon._has_ingest_work()
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_unavailable_daemon_is_user_facing():
     event = interaction(AsyncMock(side_effect=DaemonUnavailable("private detail")))
     with pytest.raises(app_commands.CheckFailure, match="Canalave is unavailable"):
