@@ -163,8 +163,17 @@ def test_remote_worker_leases_and_completes_without_local_duplication(daemon):
                 "faces": [],
                 "similarity_hash": None,
             }
+            daemon.remote_worker.jobs[uuid.UUID(lease)]["started"] -= 10
             result = await daemon.remote_worker.complete(client, lease, visual)
             assert result == {"complete": True}
+            status = (await daemon.ingest_status())["remote_worker_statistics"]
+            workers = {worker["id"]: worker for worker in status["workers"]}
+            assert status["files_processed"] == 1
+            assert status["average_seconds"] >= 10
+            assert workers[client]["files_processed"] == 1
+            assert workers[client]["average_seconds"] == status["average_seconds"]
+            assert workers[other_client]["files_processed"] == 0
+            assert workers[other_client]["average_seconds"] is None
             detail = await daemon.store.portal_item(first["item_id"])
             assert set(detail["tags"]) >= {"garden", "flower"}
             assert any(
@@ -174,6 +183,36 @@ def test_remote_worker_leases_and_completes_without_local_duplication(daemon):
             assert len(await daemon.store.analysis_batch_items()) == 1
             with pytest.raises(ValueError):
                 await daemon.remote_worker.complete(client, lease, visual)
+            assert daemon.remote_worker.status()["files_processed"] == 1
+            daemon.remote_worker.clients[uuid.UUID(client)] -= 46
+            assert client not in {
+                worker["id"] for worker in daemon.remote_worker.status()["workers"]
+            }
+            await daemon.remote_worker.heartbeat(client)
+            workers = {
+                worker["id"]: worker
+                for worker in daemon.remote_worker.status()["workers"]
+            }
+            assert workers[client]["files_processed"] == 1
+            other_job = (await daemon.remote_worker.claim(other_client))["job"]
+            await daemon.remote_worker.guidance(
+                other_client, other_job["lease"], baseline, baseline
+            )
+            await daemon.remote_worker.complete(
+                other_client, other_job["lease"], visual
+            )
+            status = daemon.remote_worker.status()
+            workers = {worker["id"]: worker for worker in status["workers"]}
+            assert status["files_processed"] == 2
+            assert workers[client]["files_processed"] == 1
+            assert workers[other_client]["files_processed"] == 1
+            assert status["average_seconds"] == pytest.approx(
+                (
+                    workers[client]["average_seconds"]
+                    + workers[other_client]["average_seconds"]
+                )
+                / 2
+            )
             assert data
             assert second
         finally:

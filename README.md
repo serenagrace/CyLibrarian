@@ -439,6 +439,13 @@ minutes and renewed while processing; a disconnected worker's unfinished job
 becomes available again after its lease expires. Original images larger than
 128 MiB remain on Canalave for local processing. Active ingest time includes
 remote work, including a disconnected worker's lease until expiry.
+Discord and portal status show the remote total and each connected worker's
+completed file count and average elapsed time, from lease assignment through
+completion. Failed or released jobs are excluded. The worker prints its session
+ID at startup; status uses its first eight characters. These statistics reset
+when Cynthia restarts or the worker starts a new session. Recently disconnected
+sessions retain their counts for reconnection, up to 128 sessions; remote totals
+cover the whole Cynthia uptime.
 Pausing ingest stops new remote jobs and cancels existing leases at the next
 worker heartbeat. The database lease columns are additive; rolling back to an
 older plugin leaves them unused. After restarting the new plugin, unfinished

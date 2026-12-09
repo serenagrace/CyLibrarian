@@ -185,6 +185,7 @@ class DesktopWorker:
             await self.runtime.close()
 
     async def _run(self):
+        print(f"Worker session: {self.client[:8]}", flush=True)
         timeout = aiohttp.ClientTimeout(total=180)
         connector = aiohttp.TCPConnector(ssl=self.ssl_context)
         async with aiohttp.ClientSession(

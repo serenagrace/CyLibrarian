@@ -243,6 +243,17 @@ class LibrarianCog(commands.Cog):
             f"Analysis queue ETA: {duration(result['analysis_eta_seconds'])} "
             "(current queue only; excludes future imports)",
         ]
+        remote = result.get("remote_worker_statistics")
+        if remote is not None:
+            lines.append(
+                f"Remote analyses this uptime: {remote['files_processed']}; "
+                f"average time: {duration(remote['average_seconds'])}"
+            )
+            for worker in remote["workers"]:
+                lines.append(
+                    f"Worker {worker['id'][:8]}: {worker['files_processed']} files; "
+                    f"average time: {duration(worker['average_seconds'])}"
+                )
         if result["recent_jobs"]:
             lines.append("Recent inbox jobs:")
             for job in result["recent_jobs"]:

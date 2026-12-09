@@ -773,6 +773,11 @@ async function status() {
   const submissions = Object.entries(data.submission_jobs || {}).map(([key, count]) => `${key}: ${count}`).join(", ") || "none";
   const recent = (data.recent_jobs || []).map((job) => `${job.id} ${job.name}: ${job.status} (${job.processed} entries)${job.error ? `: ${job.error}` : ""}`);
   const recentSubmissions = (data.recent_submissions || []).map((job) => `${job.id} ${job.name}: ${job.status}${job.error ? `: ${job.error}` : ""}`);
+  const remote = data.remote_worker_statistics;
+  const remoteStats = remote ? [
+    `Remote analyses this uptime: ${remote.files_processed}; average time: ${duration(remote.average_seconds)}`,
+    ...remote.workers.map((worker) => `Worker ${worker.id.slice(0, 8)}: ${worker.files_processed} files; average time: ${duration(worker.average_seconds)}`)
+  ] : [];
   $("status").textContent = [
     `State: ${data.state}`,
     `Connected desktop workers: ${data.connected_workers ?? 0}`,
@@ -783,6 +788,7 @@ async function status() {
     `Active ingest time since startup: ${duration(data.active_seconds)}`,
     `Average analysis time: ${duration(data.average_analysis_seconds)}`,
     `Active ingest time per completed analysis this uptime: ${duration(data.average_ingest_uptime_seconds)}`,
+    ...remoteStats,
     ...(recent.length ? ["Recent inbox jobs:", ...recent] : []),
     ...(recentSubmissions.length ? ["Recent submission jobs:", ...recentSubmissions] : [])
   ].join("\n");

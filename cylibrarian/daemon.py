@@ -97,6 +97,7 @@ class LibrarianDaemon(ServiceDaemon):
 
     CONFIG_SECTION = "canalave"
     OPTIONAL_PEERS = ("LLMDaemon", "OBSDaemon", "CVDaemon")
+    WORKER_STOP_SECONDS = 150
 
     async def initialize(self):
         self.root = Path(self.context.config.get("canalave.path")).expanduser()
@@ -509,6 +510,7 @@ class LibrarianDaemon(ServiceDaemon):
     async def ingest_status(self):
         result = await self.inbox.status()
         result["connected_workers"] = self.remote_worker.connected()
+        result["remote_worker_statistics"] = self.remote_worker.status()
         async with await self.store.connect() as conn:
             cursor = await conn.execute(
                 "SELECT count(*) AS count FROM analysis_metrics WHERE completed_at >= %s",
@@ -1110,7 +1112,7 @@ class LibrarianDaemon(ServiceDaemon):
             await self.remote_worker.close()
             await self.runtime.close()
             await self._command(
-                "pg_ctl", "-D", str(self.data), "-m", "fast", "-w", "stop"
+                "pg_ctl", "-D", str(self.data), "-m", "fast", "-t", "120", "-w", "stop"
             )
         finally:
             self._lock.close()

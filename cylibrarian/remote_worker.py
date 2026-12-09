@@ -12,6 +12,7 @@ from .tagger import analysis_protocol, normalize_tag, parse_response
 
 LEASE_SECONDS = 300
 MAX_IMAGE_BYTES = 128 * 1024 * 1024
+MAX_WORKER_STATS = 128
 logger = logging.getLogger(__name__)
 
 
@@ -93,6 +94,9 @@ class RemoteWorker:
         self.enabled = enabled
         self.lock = asyncio.Lock()
         self.clients = {}
+        self.statistics = {}
+        self.completed = 0
+        self.completed_seconds = 0.0
         self.jobs = {}
         self.local_only = set()
 
@@ -102,6 +106,27 @@ class RemoteWorker:
             key: seen for key, seen in self.clients.items() if now - seen < 45
         }
         return len(self.clients)
+
+    def status(self):
+        self.connected()
+        workers = []
+        for client in sorted(self.clients, key=str):
+            stats = self.statistics[client]
+            count = stats["completed"]
+            workers.append(
+                {
+                    "id": str(client),
+                    "files_processed": count,
+                    "average_seconds": stats["seconds"] / count if count else None,
+                }
+            )
+        return {
+            "files_processed": self.completed,
+            "average_seconds": (
+                self.completed_seconds / self.completed if self.completed else None
+            ),
+            "workers": workers,
+        }
 
     def expire(self):
         if self.lock.locked():
@@ -125,7 +150,17 @@ class RemoteWorker:
         self.connected()
         if client not in self.clients and len(self.clients) >= 32:
             raise ValueError("Too many workers")
-        self.clients[client] = time.monotonic()
+        now = time.monotonic()
+        if client not in self.statistics:
+            if len(self.statistics) >= MAX_WORKER_STATS:
+                oldest = min(
+                    (key for key in self.statistics if key not in self.clients),
+                    key=lambda key: self.statistics[key]["seen"],
+                )
+                del self.statistics[oldest]
+            self.statistics[client] = {"completed": 0, "seconds": 0.0, "seen": now}
+        self.statistics[client]["seen"] = now
+        self.clients[client] = now
         return client
 
     def _job(self, client, lease):
@@ -332,6 +367,7 @@ class RemoteWorker:
     ):
         async with self.lock:
             lease, job = self._job(client, lease)
+            stats = self.statistics[job["client"]]
             if (
                 not self.daemon.ingest_permit.is_set()
                 or await self.daemon.inbox.state() != "running"
@@ -379,6 +415,11 @@ class RemoteWorker:
             job["work"].__exit__(None, None, None)
             if not result or result["status"] != "complete":
                 raise ValueError("Worker lease expired")
+            elapsed = time.monotonic() - job["started"]
+            stats["completed"] += 1
+            stats["seconds"] += elapsed
+            self.completed += 1
+            self.completed_seconds += elapsed
             if notify:
                 try:
                     await self.daemon.context.notify(

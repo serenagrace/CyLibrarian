@@ -146,6 +146,42 @@ def test_worker_and_real_ipc_process_queued_text(daemon, tmp_path):
     asyncio.run(run())
 
 
+def test_host_waits_for_slow_postgres_shutdown():
+    from cynthia.daemons.dman import DMan
+
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.ns = SimpleNamespace(run=True, done=False)
+        daemon.process = Mock()
+        daemon.process.is_alive.side_effect = lambda: not daemon.ns.done
+        manager = DMan.__new__(DMan)
+        manager._DMan__running_daemons = {"LibrarianDaemon": daemon}
+        manager._policies = {}
+        manager._forget = Mock()
+        completion = None
+
+        async def shutdown(*args, **kwargs):
+            nonlocal completion
+
+            async def finish():
+                await asyncio.sleep(10.2)
+                daemon.ns.done = True
+
+            completion = asyncio.create_task(finish())
+
+        manager.request = shutdown
+        try:
+            await manager.stop_daemons(daemons=["LibrarianDaemon"])
+            assert daemon.ns.done
+            daemon.process.terminate.assert_not_called()
+        finally:
+            if completion is not None:
+                completion.cancel()
+                await asyncio.gather(completion, return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_unsafe_internal_directory_rejected(daemon, tmp_path):
     socket = tmp_path / "socket"
     socket.mkdir(mode=0o755)
@@ -499,6 +535,18 @@ def test_status_command_displays_summary():
         "disk_usage_bytes": 2048,
         "active_seconds": 65,
         "connected_workers": 2,
+        "remote_worker_statistics": {
+            "files_processed": 3,
+            "average_seconds": 15,
+            "workers": [
+                {"id": "12345678-example", "files_processed": 3, "average_seconds": 15},
+                {
+                    "id": "87654321-example",
+                    "files_processed": 0,
+                    "average_seconds": None,
+                },
+            ],
+        },
         "average_analysis_seconds": 10,
         "average_ingest_uptime_seconds": 13,
         "analysis_eta_seconds": 30,
@@ -511,6 +559,9 @@ def test_status_command_displays_summary():
     for expected in (
         "job-1",
         "Connected desktop workers: 2",
+        "Remote analyses this uptime: 3; average time: 15s",
+        "Worker 12345678: 3 files; average time: 15s",
+        "Worker 87654321: 0 files; average time: Unavailable",
         "job-2",
         "Archived files (including Trash): 5",
         "Files queued for analysis: 3",

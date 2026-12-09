@@ -42,6 +42,28 @@ def test_exif_geolocation(tmp_path):
     assert image_location(path) == {"latitude": 12.5, "longitude": -23.5}
 
 
+def test_capture_date_backfill_skips_unreadable_images(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            for name, data in (("bad.jpg", b"not an image"), ("good.png", None)):
+                stage = await daemon.prepare_upload()
+                if data is None:
+                    image = io.BytesIO()
+                    Image.new("RGB", (10, 10), "white").save(image, format="PNG")
+                    data = image.getvalue()
+                Path(stage["path"]).write_bytes(data)
+                await daemon.submit("file", stage["token"], name, False, {})
+                await daemon.store.process_next()
+            assert await daemon.store.backfill_capture_date()
+            assert await daemon.store.backfill_capture_date()
+            assert not await daemon.store.backfill_capture_date()
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_browse_page_totals(daemon):
     async def run():
         await daemon.initialize()

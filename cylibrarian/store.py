@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import psycopg
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 from psycopg.rows import dict_row
 
 from .tagger import (
@@ -2502,7 +2502,10 @@ class Store:
                 with os.fdopen(fd, "rb") as file, Image.open(file) as image:
                     return image_capture_date(image)
 
-            date = await asyncio.to_thread(read_date)
+            try:
+                date = await asyncio.to_thread(read_date)
+            except UnidentifiedImageError:
+                date = None
             await conn.execute(
                 """INSERT INTO metadata (item_id,namespace,key,value,source)
                    SELECT %s,'image','capture_date',%s::jsonb,'pillow'
