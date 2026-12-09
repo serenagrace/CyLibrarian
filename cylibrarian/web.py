@@ -250,7 +250,10 @@ def create_router(context):
     async def call(operation, **arguments):
         try:
             return await context.request(
-                "LibrarianDaemon", operation, timeout=15, **arguments
+                "LibrarianDaemon",
+                operation,
+                timeout=120 if operation == "trash_empty" else 15,
+                **arguments,
             )
         except (IPCError, TimeoutError):
             raise HTTPException(503, "Canalave is unavailable") from None
@@ -399,7 +402,10 @@ def create_router(context):
         "item-trash": ("review_trash", ("item_id", "include_nsfw")),
         "trash": ("trash_list", ("include_nsfw",)),
         "trash-restore": ("trash_restore", ("item_id", "include_nsfw")),
-        "trash-empty": ("trash_empty", ("confirmed", "include_nsfw")),
+        "trash-empty": (
+            "trash_empty",
+            ("confirmed", "include_nsfw", "max_items", "before"),
+        ),
         "tag": ("review_add_tag", ("item_id", "tag_name", "include_nsfw")),
         "tag-remove": ("review_remove_tag", ("item_id", "tag_name", "include_nsfw")),
         "tag-accept": ("review_accept_tag", ("item_id", "tag_name", "include_nsfw")),

@@ -11,6 +11,8 @@ import re
 import tempfile
 import time
 import uuid
+from datetime import datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -19,7 +21,10 @@ from PIL import Image
 from psycopg.rows import dict_row
 
 from .tagger import (
+    FORMAT,
+    PROMPT,
     AnalysisUnavailable,
+    EnsembleTagger,
     image_capture_date,
     image_preview,
     normalize_tag,
@@ -188,6 +193,7 @@ CREATE TABLE IF NOT EXISTS analysis_jobs (
     reviewed_nsfw boolean,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS batch_checkpoint jsonb;
 CREATE INDEX IF NOT EXISTS analysis_jobs_ready_idx
     ON analysis_jobs (status, next_attempt_at);
 CREATE TABLE IF NOT EXISTS review_queue (
@@ -417,7 +423,9 @@ class Store:
                     "DELETE FROM pending_blob_deletions WHERE sha256=%s", (digest,)
                 )
 
-    async def review_delete(self, item_id, confirmed=False, include_nsfw=False):
+    async def review_delete(
+        self, item_id, confirmed=False, include_nsfw=False, before=None
+    ):
         item_id = uuid.UUID(item_id)
         if confirmed is not True or type(include_nsfw) is not bool:
             raise ValueError("Confirm permanent item deletion")
@@ -428,8 +436,10 @@ class Store:
             )
             cursor = await conn.execute(
                 """SELECT sha256 FROM items WHERE id=%s AND trashed_at IS NOT NULL
-                   AND (classification!='nsfw' OR %s) FOR UPDATE""",
-                (item_id, include_nsfw),
+                   AND (classification!='nsfw' OR %s)
+                   AND (%s::timestamptz IS NULL OR trashed_at <= %s::timestamptz)
+                   FOR UPDATE""",
+                (item_id, include_nsfw, before, before),
             )
             item = await cursor.fetchone()
             if not item:
@@ -501,22 +511,50 @@ class Store:
                 ]
             }
 
-    async def trash_empty(self, confirmed=False, include_nsfw=False):
+    async def trash_empty(
+        self, confirmed=False, include_nsfw=False, max_items=None, before=None
+    ):
         if confirmed is not True or type(include_nsfw) is not bool:
             raise ValueError("Confirm permanent trash deletion")
+        if max_items is not None and (type(max_items) is not int or max_items != 1):
+            raise ValueError("Invalid trash batch size")
+        if before is not None:
+            if max_items is None or not isinstance(before, str):
+                raise ValueError("Invalid trash cutoff")
+            try:
+                before = datetime.fromisoformat(before)
+                if before.utcoffset() is None:
+                    raise ValueError
+            except ValueError as error:
+                raise ValueError("Invalid trash cutoff") from error
         async with await self.connect() as conn:
+            if max_items is not None and before is None:
+                cursor = await conn.execute("SELECT now() AS cutoff")
+                before = (await cursor.fetchone())["cutoff"]
             cursor = await conn.execute(
                 """SELECT id FROM items WHERE trashed_at IS NOT NULL
-                   AND (classification!='nsfw' OR %s) ORDER BY id""",
-                (include_nsfw,),
+                   AND (classification!='nsfw' OR %s)
+                   AND (%s::timestamptz IS NULL OR trashed_at <= %s::timestamptz)
+                   ORDER BY id LIMIT %s""",
+                (include_nsfw, before, before, max_items),
             )
             ids = [str(row["id"]) for row in await cursor.fetchall()]
         deleted = 0
         for item_id in ids:
-            result = await self.review_delete(item_id, True, include_nsfw)
+            result = await self.review_delete(item_id, True, include_nsfw, before)
             deleted += bool(result["found"])
         await self._delete_pending_blobs()
-        return {"deleted": deleted}
+        result = {"deleted": deleted}
+        if max_items is not None:
+            async with await self.connect() as conn:
+                cursor = await conn.execute(
+                    """SELECT EXISTS(SELECT 1 FROM items WHERE trashed_at IS NOT NULL
+                       AND (classification!='nsfw' OR %s) AND trashed_at <= %s) AS remaining""",
+                    (include_nsfw, before),
+                )
+                result["remaining"] = (await cursor.fetchone())["remaining"]
+            result["before"] = before.isoformat()
+        return result
 
     async def review_confirm_all(self, item_id, include_nsfw=False):
         item_id = uuid.UUID(item_id)
@@ -933,7 +971,7 @@ class Store:
             ),
         }
 
-    async def process_next(self):
+    async def process_next(self, on_start=None):
         async with await self.connect() as conn:
             cursor = await conn.execute(
                 """SELECT j.id, j.item_id, j.kind, j.staging_name, i.content, i.classification
@@ -944,6 +982,8 @@ class Store:
             job = await cursor.fetchone()
             if job is None:
                 return
+            if on_start is not None:
+                on_start()
             if job["kind"] == "url":
                 try:
                     async with conn.transaction():
@@ -1369,18 +1409,204 @@ class Store:
         sync_directory(target.parent)
         return digest, size
 
-    async def analyze_next(self, tagger, vision=None, faces=None):
+    async def _analysis_media(self, conn, item, vision):
+        path = self.root / "blobs" / item["sha256"][:2] / item["sha256"]
+        try:
+            image = await asyncio.to_thread(image_preview, path)
+        except (
+            OSError,
+            ValueError,
+            Image.DecompressionBombError,
+            Image.DecompressionBombWarning,
+        ):
+            await self._analysis_retry(
+                conn, item["item_id"], "Image could not be analyzed."
+            )
+            return None
+        kind = "image"
+        if image is None:
+            from .video import video_preview
+
+            try:
+                image = await asyncio.to_thread(
+                    video_preview, path, item["name"], getattr(vision, "threads", 2)
+                )
+            except AnalysisUnavailable:
+                await self._analysis_retry(
+                    conn,
+                    item["item_id"],
+                    "Local video sampling unavailable; will retry.",
+                )
+                return None
+            kind = "video"
+        if image is None:
+            await self._add_tags(conn, item["item_id"], ["file"], "system")
+            await conn.execute(
+                "UPDATE analysis_jobs SET status='skipped', updated_at=now() WHERE item_id=%s",
+                (item["item_id"],),
+            )
+            return None
+        details, preview = image
+        return kind, details, preview
+
+    @staticmethod
+    def _checkpoint_key(item, tagger):
+        payload = [
+            item["name"],
+            item["content"],
+            item["sha256"],
+            item["updated_at"].isoformat(),
+            tagger.first.image_model,
+            tagger.second.image_model,
+            PROMPT,
+            FORMAT,
+        ]
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    async def analysis_batch_items(self, limit=4):
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT a.item_id FROM analysis_jobs a JOIN items i ON i.id=a.item_id
+                   WHERE a.status='queued' AND a.next_attempt_at <= now()
+                     AND i.trashed_at IS NULL AND i.archived_at IS NOT NULL
+                     AND i.kind IN ('text','file')
+                   ORDER BY a.next_attempt_at, i.created_at LIMIT %s""",
+                (limit,),
+            )
+            return [row["item_id"] for row in await cursor.fetchall()]
+
+    async def prepare_analysis_pass(self, item_id, tagger, vision, stage):
         started = time.monotonic()
         async with await self.connect() as conn:
             cursor = await conn.execute(
-                """SELECT a.item_id, i.kind, i.name, i.content, i.sha256, i.classification,
+                """SELECT a.item_id, a.updated_at, a.batch_checkpoint,
+                          i.kind, i.name, i.content, i.sha256
+                   FROM analysis_jobs a JOIN items i ON i.id=a.item_id
+                   WHERE a.item_id=%s AND a.status='queued' AND a.next_attempt_at <= now()
+                     AND i.trashed_at IS NULL AND i.archived_at IS NOT NULL
+                     AND i.kind='file' FOR UPDATE OF a SKIP LOCKED""",
+                (item_id,),
+            )
+            item = await cursor.fetchone()
+            if item is None:
+                return
+            key = self._checkpoint_key(item, tagger)
+            checkpoint = item["batch_checkpoint"]
+            if not isinstance(checkpoint, dict) or checkpoint.get("key") != key:
+                checkpoint = None
+            options = {}
+            if stage == "first":
+                if checkpoint is not None:
+                    return
+                media = await self._analysis_media(conn, item, vision)
+                if media is None:
+                    return
+                kind, details, preview = media
+                checkpoint = {
+                    "key": key,
+                    "kind": kind,
+                    "details": details,
+                    "preview": preview,
+                    "elapsed_seconds": 0,
+                }
+                worker = tagger.first
+            elif stage == "second":
+                if checkpoint is None or "second" in checkpoint:
+                    return
+                worker = tagger.second
+            elif stage == "refine_first":
+                if (
+                    checkpoint is None
+                    or "second" not in checkpoint
+                    or "refinement" in checkpoint
+                ):
+                    return
+                first, second = checkpoint["first"], checkpoint["second"]
+                _, baseline = tagger.combine(
+                    first["model"], first["result"], second["model"], second["result"]
+                )
+                candidates = [
+                    normalize_tag(tag["name"])
+                    for tag in baseline["tags"]
+                    if tag["confidence"] != "low"
+                ]
+                feedback = await self._related_feedback(conn, item, candidates)
+                existing_tags = await self._similar_existing_tags(
+                    conn, item["item_id"], candidates
+                )
+                if feedback:
+                    options["feedback"] = feedback
+                if existing_tags:
+                    options["existing_tags"] = existing_tags
+                checkpoint["refinement"] = {"options": options}
+                if not options:
+                    await conn.execute(
+                        "UPDATE analysis_jobs SET batch_checkpoint=%s::jsonb WHERE item_id=%s",
+                        (json.dumps(checkpoint), item_id),
+                    )
+                    return
+                worker = tagger.first
+            elif stage == "refine_second":
+                if checkpoint is None:
+                    return
+                refinement = checkpoint.get("refinement", {})
+                if (
+                    refinement.get("failed")
+                    or "first" not in refinement
+                    or "second" in refinement
+                ):
+                    return
+                options = refinement["options"]
+                worker = tagger.second
+            else:
+                raise ValueError("Invalid analysis batch stage")
+            try:
+                model, result = await worker.analyze(
+                    checkpoint["kind"],
+                    item["content"],
+                    checkpoint["preview"],
+                    **options,
+                )
+            except AnalysisUnavailable:
+                if stage in ("first", "second"):
+                    await self._analysis_retry(
+                        conn, item["item_id"], "Local analysis unavailable; will retry."
+                    )
+                    return
+                checkpoint["refinement"]["failed"] = True
+            else:
+                target = (
+                    checkpoint["refinement"]
+                    if stage in ("refine_first", "refine_second")
+                    else checkpoint
+                )
+                target[
+                    "second" if stage in ("second", "refine_second") else "first"
+                ] = {
+                    "model": model,
+                    "result": result,
+                }
+            checkpoint["elapsed_seconds"] += time.monotonic() - started
+            await conn.execute(
+                "UPDATE analysis_jobs SET batch_checkpoint=%s::jsonb WHERE item_id=%s",
+                (json.dumps(checkpoint), item_id),
+            )
+
+    async def analyze_next(self, tagger, vision=None, faces=None, item_id=None):
+        started = time.monotonic()
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT a.item_id, a.updated_at, a.batch_checkpoint,
+                          i.kind, i.name, i.content, i.sha256, i.classification,
                           a.reviewed_nsfw
                    FROM analysis_jobs a JOIN items i ON i.id = a.item_id
                    WHERE a.status = 'queued' AND a.next_attempt_at <= now()
                      AND i.trashed_at IS NULL
                      AND i.archived_at IS NOT NULL AND i.kind IN ('text', 'file')
+                     AND (%s::uuid IS NULL OR a.item_id=%s)
                    ORDER BY a.next_attempt_at, i.created_at
-                   FOR UPDATE OF a SKIP LOCKED LIMIT 1"""
+                   FOR UPDATE OF a SKIP LOCKED LIMIT 1""",
+                (item_id, item_id),
             )
             item = await cursor.fetchone()
             if item is None:
@@ -1388,49 +1614,28 @@ class Store:
             preview = None
             visual = None
             kind = item["kind"]
+            checkpoint = item["batch_checkpoint"]
+            if (
+                not isinstance(tagger, EnsembleTagger)
+                or not isinstance(checkpoint, dict)
+                or checkpoint.get("key") != self._checkpoint_key(item, tagger)
+                or "first" not in checkpoint
+                or "second" not in checkpoint
+            ):
+                checkpoint = None
             if kind == "file":
                 path = self.root / "blobs" / item["sha256"][:2] / item["sha256"]
-                try:
-                    image = await asyncio.to_thread(image_preview, path)
-                except (
-                    OSError,
-                    ValueError,
-                    Image.DecompressionBombError,
-                    Image.DecompressionBombWarning,
-                ):
-                    await self._analysis_retry(
-                        conn, item["item_id"], "Image could not be analyzed."
+                if checkpoint is not None:
+                    kind, details, preview = (
+                        checkpoint["kind"],
+                        checkpoint["details"],
+                        checkpoint["preview"],
                     )
-                    return False
-                if image is None:
-                    from .video import video_preview
-
-                    try:
-                        image = await asyncio.to_thread(
-                            video_preview,
-                            path,
-                            item["name"],
-                            getattr(vision, "threads", 2),
-                        )
-                    except AnalysisUnavailable:
-                        await self._analysis_retry(
-                            conn,
-                            item["item_id"],
-                            "Local video sampling unavailable; will retry.",
-                        )
+                else:
+                    media = await self._analysis_media(conn, item, vision)
+                    if media is None:
                         return False
-                    if image is not None:
-                        kind = "video"
-                if image is None:
-                    await self._add_tags(conn, item["item_id"], ["file"], "system")
-                    await conn.execute(
-                        "UPDATE analysis_jobs SET status='skipped', updated_at=now() WHERE item_id=%s",
-                        (item["item_id"],),
-                    )
-                    return False
-                details, preview = image
-                if kind != "video":
-                    kind = "image"
+                    kind, details, preview = media
                 if vision is not None:
                     try:
                         visual = await asyncio.to_thread(
@@ -1460,35 +1665,61 @@ class Store:
                         ),
                     )
             await self._add_tags(conn, item["item_id"], [kind], "system")
-            try:
-                model, result = await tagger.analyze(kind, item["content"], preview)
-            except AnalysisUnavailable:
-                await self._analysis_retry(
-                    conn, item["item_id"], "Local analysis unavailable; will retry."
+            if checkpoint is not None:
+                first, second = checkpoint["first"], checkpoint["second"]
+                model, result = tagger.combine(
+                    first["model"], first["result"], second["model"], second["result"]
                 )
-                return False
-            candidates = [
-                normalize_tag(tag["name"])
-                for tag in result["tags"]
-                if tag["confidence"] != "low"
-            ]
-            feedback = await self._related_feedback(conn, item, candidates)
-            if feedback:
+            else:
                 try:
-                    refined_model, refined = await tagger.analyze(
-                        kind, item["content"], preview, feedback=feedback
-                    )
+                    model, result = await tagger.analyze(kind, item["content"], preview)
                 except AnalysisUnavailable:
-                    pass
-                else:
-                    if refined_model == model:
-                        safety_rank = {"safe": 0, "uncertain": 1, "nsfw": 2}
-                        if (
-                            safety_rank[refined["safety"]]
-                            < safety_rank[result["safety"]]
-                        ):
-                            refined["safety"] = result["safety"]
-                        result = refined
+                    await self._analysis_retry(
+                        conn, item["item_id"], "Local analysis unavailable; will retry."
+                    )
+                    return False
+            refined_model, refined = None, None
+            if checkpoint is not None and "refinement" in checkpoint:
+                refinement = checkpoint["refinement"]
+                if (
+                    not refinement.get("failed")
+                    and "first" in refinement
+                    and "second" in refinement
+                ):
+                    first, second = refinement["first"], refinement["second"]
+                    refined_model, refined = tagger.combine(
+                        first["model"],
+                        first["result"],
+                        second["model"],
+                        second["result"],
+                    )
+            else:
+                candidates = [
+                    normalize_tag(tag["name"])
+                    for tag in result["tags"]
+                    if tag["confidence"] != "low"
+                ]
+                feedback = await self._related_feedback(conn, item, candidates)
+                existing_tags = await self._similar_existing_tags(
+                    conn, item["item_id"], candidates
+                )
+                if feedback or existing_tags:
+                    options = {}
+                    if feedback:
+                        options["feedback"] = feedback
+                    if existing_tags:
+                        options["existing_tags"] = existing_tags
+                    try:
+                        refined_model, refined = await tagger.analyze(
+                            kind, item["content"], preview, **options
+                        )
+                    except AnalysisUnavailable:
+                        pass
+            if refined_model == model:
+                safety_rank = {"safe": 0, "uncertain": 1, "nsfw": 2}
+                if safety_rank[refined["safety"]] < safety_rank[result["safety"]]:
+                    refined["safety"] = result["safety"]
+                result = refined
             if kind == "video" and result["safety"] == "safe":
                 result["safety"] = "uncertain"
             cursor = await conn.execute(
@@ -1597,7 +1828,7 @@ class Store:
                 )
             await conn.execute(
                 """UPDATE analysis_jobs SET status='complete', model=%s, safety=%s,
-                   error=NULL, updated_at=now() WHERE item_id=%s""",
+                   error=NULL, batch_checkpoint=NULL, updated_at=now() WHERE item_id=%s""",
                 (model, result["safety"], item["item_id"]),
             )
             await conn.execute(
@@ -1605,7 +1836,13 @@ class Store:
                    VALUES (%s,%s,%s) ON CONFLICT (item_id) DO UPDATE
                    SET kind=EXCLUDED.kind, duration_seconds=EXCLUDED.duration_seconds,
                        completed_at=now()""",
-                (item["item_id"], kind, time.monotonic() - started),
+                (
+                    item["item_id"],
+                    kind,
+                    time.monotonic()
+                    - started
+                    + (checkpoint["elapsed_seconds"] if checkpoint else 0),
+                ),
             )
             if result["safety"] == "nsfw" and item["reviewed_nsfw"] is None:
                 await conn.execute(
@@ -1613,6 +1850,34 @@ class Store:
                     (item["item_id"],),
                 )
             return added_review and not already_pending
+
+    async def _similar_existing_tags(self, conn, item_id, candidates):
+        candidates = sorted({tag for tag in candidates if len(tag) >= 4})
+        if not candidates:
+            return []
+        prefixes = [
+            tag[:3].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            for tag in candidates
+        ]
+        cursor = await conn.execute(
+            """SELECT DISTINCT t.name FROM tags t
+               JOIN item_tags it ON it.tag_id=t.id JOIN items i ON i.id=it.item_id
+               WHERE t.name LIKE ANY(%s) AND i.id != %s AND i.trashed_at IS NULL
+               ORDER BY t.name LIMIT 500""",
+            (prefixes, item_id),
+        )
+        matches = []
+        for row in await cursor.fetchall():
+            name = row["name"]
+            if name in candidates:
+                continue
+            score = max(SequenceMatcher(None, name, tag).ratio() for tag in candidates)
+            if score >= 0.8:
+                matches.append((score, name))
+        return [
+            name
+            for _, name in sorted(matches, key=lambda match: (-match[0], match[1]))[:10]
+        ]
 
     async def _related_feedback(self, conn, item, candidates):
         if not candidates:

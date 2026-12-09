@@ -44,6 +44,37 @@ async def respond(interaction, title, description):
     )
 
 
+def duration(seconds):
+    if seconds is None:
+        return "Unavailable"
+    seconds = max(0, round(seconds))
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return (
+        " ".join(
+            f"{value}{unit}"
+            for value, unit in (
+                (days, "d"),
+                (hours, "h"),
+                (minutes, "m"),
+                (seconds, "s"),
+            )
+            if value
+        )
+        or "0s"
+    )
+
+
+def disk_size(size):
+    if size is None:
+        return "Calculating or unavailable"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if size < 1024 or unit == "PiB":
+            return f"{size:.1f} {unit}"
+        size /= 1024
+
+
 class LibrarianCog(commands.Cog):
     library = app_commands.Group(
         name="library", description="Review and manage Canalave."
@@ -178,15 +209,54 @@ class LibrarianCog(commands.Cog):
             )
         await respond(interaction, "Canalave search", "\n".join(lines) or "No results.")
 
-    @app_commands.command(name="canalave_status", description="Check an ingest job.")
+    @app_commands.command(name="canalave_status", description="Show Canalave status.")
     @is_owner()
-    async def status(self, interaction: discord.Interaction, job_id: str):
+    async def status(self, interaction: discord.Interaction):
         await interaction.response.defer(thinking=True, ephemeral=True)
-        result = await request(interaction, "job_status", job_id=job_id)
-        message = result["status"]
-        if result.get("error"):
-            message += f": {result['error']}"
-        await respond(interaction, "Canalave job", message)
+        result = await request(interaction, "ingest_status")
+        jobs = (
+            ", ".join(
+                f"{key}: {value}" for key, value in sorted(result["jobs"].items())
+            )
+            or "none"
+        )
+        submissions = (
+            ", ".join(
+                f"{key}: {value}"
+                for key, value in sorted(result["submission_jobs"].items())
+            )
+            or "none"
+        )
+        lines = [
+            f"State: {result['state']}",
+            f"Inbox jobs: {jobs}",
+            f"Submission jobs: {submissions}",
+            f"Archived files (including Trash): {result['archived_files']}",
+            f"Files queued for analysis: {result['queued_files']}",
+            f"Files analyzed or skipped: {result['processed_files']}",
+            f"Canalave disk usage: {disk_size(result['disk_usage_bytes'])}",
+            f"Active ingest time since startup: {duration(result['active_seconds'])}",
+            f"Average analysis time: {duration(result['average_analysis_seconds'])}",
+            f"Analysis queue ETA: {duration(result['analysis_eta_seconds'])} "
+            "(current queue only; excludes future imports)",
+        ]
+        if result["recent_jobs"]:
+            lines.append("Recent inbox jobs:")
+            for job in result["recent_jobs"]:
+                name = discord.utils.escape_markdown(
+                    job["name"].replace("\n", " ")[:100]
+                )
+                lines.append(
+                    f"`{job['id']}` {name}: {job['status']} ({job['processed']} entries)"
+                )
+        if result["recent_submissions"]:
+            lines.append("Recent submission jobs:")
+            for job in result["recent_submissions"]:
+                name = discord.utils.escape_markdown(
+                    job["name"].replace("\n", " ")[:100]
+                )
+                lines.append(f"`{job['id']}` {name}: {job['status']}")
+        await respond(interaction, "Canalave status", "\n".join(lines))
 
     @library.command(
         name="ingest_status", description="Show ingest and analysis progress."

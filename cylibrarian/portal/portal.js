@@ -48,6 +48,8 @@ function showLogin() {
   $("review").replaceChildren();
   $("face").replaceChildren();
   $("status").textContent = "";
+  $("archive-stats").textContent = "";
+  $("analysis-eta").textContent = "";
 }
 async function api(path, body = {}) {
   const options = {
@@ -614,8 +616,25 @@ async function loadTrash() {
 $("empty-trash").addEventListener("click", () => run(async () => {
   const scope = includeNsfw() ? "all items" : "all non-NSFW items";
   if (!window.confirm(`Permanently delete ${scope} in Trash and their stored files, including any not listed? This cannot be undone. Original Takeout archives remain untouched.`)) return;
-  await api("trash-empty", {confirmed: true, include_nsfw: includeNsfw()});
-  await loadTrash();
+  const includeNsfwAtStart = includeNsfw();
+  let before = null, deleted = 0, remaining;
+  $("empty-trash").disabled = true;
+  try {
+    do {
+      const result = await api("trash-empty", {confirmed: true, include_nsfw: includeNsfwAtStart, max_items: 1, before});
+      before = result.before;
+      deleted += result.deleted;
+      remaining = result.remaining;
+      if (remaining) message(`Deleted ${deleted} item${deleted === 1 ? "" : "s"}; continuing…`);
+    } while (remaining);
+    await loadTrash();
+    message(`Permanently deleted ${deleted} item${deleted === 1 ? "" : "s"}.`);
+  } catch (error) {
+    try { await loadTrash(); } catch (_) {}
+    throw new Error(`Trash emptying stopped after ${deleted} confirmed deletions. The last deletion may have completed; refresh and retry. ${error.message}`);
+  } finally {
+    $("empty-trash").disabled = false;
+  }
 }));
 
 $("load-face").addEventListener("click", () => run(loadFace));
@@ -640,9 +659,44 @@ async function loadFace() {
   target.append(button("Skip", async () => { faceSeen.push(face.face_id); await loadFace(); }));
 }
 
+function duration(seconds) {
+  if (seconds == null) return "Unavailable";
+  seconds = Math.max(0, Math.round(seconds));
+  const parts = [];
+  for (const [unit, scale] of [["d", 86400], ["h", 3600], ["m", 60], ["s", 1]]) {
+    const value = Math.floor(seconds / scale);
+    if (value) parts.push(`${value}${unit}`);
+    seconds %= scale;
+  }
+  return parts.join(" ") || "0s";
+}
+function diskSize(bytes) {
+  if (bytes == null) return "Calculating or unavailable";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) { bytes /= 1024; unit++; }
+  return `${bytes.toFixed(1)} ${units[unit]}`;
+}
+
 async function status() {
   const data = await api("status");
-  $("status").textContent = JSON.stringify(data, null, 2);
+  $("archive-stats").textContent = `Archived files (including Trash): ${data.archived_files ?? "Unavailable"}; Canalave disk usage: ${diskSize(data.disk_usage_bytes)}.`;
+  $("analysis-eta").textContent = `Analysis queue ETA: ${duration(data.analysis_eta_seconds)} (current queue only; excludes future imports).`;
+  const jobs = Object.entries(data.jobs || {}).map(([key, count]) => `${key}: ${count}`).join(", ") || "none";
+  const submissions = Object.entries(data.submission_jobs || {}).map(([key, count]) => `${key}: ${count}`).join(", ") || "none";
+  const recent = (data.recent_jobs || []).map((job) => `${job.id} ${job.name}: ${job.status} (${job.processed} entries)${job.error ? `: ${job.error}` : ""}`);
+  const recentSubmissions = (data.recent_submissions || []).map((job) => `${job.id} ${job.name}: ${job.status}${job.error ? `: ${job.error}` : ""}`);
+  $("status").textContent = [
+    `State: ${data.state}`,
+    `Inbox jobs: ${jobs}`,
+    `Submission jobs: ${submissions}`,
+    `Files queued for analysis: ${data.queued_files ?? "Unavailable"}`,
+    `Files analyzed or skipped: ${data.processed_files ?? "Unavailable"}`,
+    `Active ingest time since startup: ${duration(data.active_seconds)}`,
+    `Average analysis time: ${duration(data.average_analysis_seconds)}`,
+    ...(recent.length ? ["Recent inbox jobs:", ...recent] : []),
+    ...(recentSubmissions.length ? ["Recent submission jobs:", ...recentSubmissions] : [])
+  ].join("\n");
   const analysis = data.analysis || {};
   const done = (analysis.complete || 0) + (analysis.skipped || 0);
   const total = done + (analysis.queued || 0);

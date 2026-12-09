@@ -17,7 +17,7 @@ from discord import app_commands
 from host_support import cynthia_host, cynthia_ipc
 
 from cylibrarian.cog import LibrarianCog
-from cylibrarian.daemon import LibrarianDaemon
+from cylibrarian.daemon import LibrarianDaemon, disk_usage
 
 
 @pytest.fixture
@@ -450,6 +450,76 @@ def test_file_command_stages_attachment(monkeypatch, tmp_path):
     assert stage.read_bytes() == b"photo bytes"
     assert request.await_args.kwargs["value"] == "token"
     assert request.await_args.kwargs["nsfw"] is True
+
+
+def test_disk_usage_counts_allocated_blocks_once_and_does_not_follow_links(tmp_path):
+    root = tmp_path / "archive"
+    root.mkdir()
+    file = root / "file"
+    file.write_bytes(b"x" * 8192)
+    os.link(file, root / "hardlink")
+    (root / "link").symlink_to(tmp_path, target_is_directory=True)
+    assert disk_usage(root) == sum(
+        path.lstat().st_blocks * 512 for path in (root, file, root / "link")
+    )
+
+
+def test_active_ingest_time_counts_overlapping_work_once(monkeypatch):
+    daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+    daemon.work_active = 0
+    daemon.work_started = None
+    daemon.work_seconds = 0
+    clock = iter([10.0, 25.0])
+    monkeypatch.setattr("cylibrarian.daemon.time.monotonic", lambda: next(clock))
+    with daemon._track_work():
+        with daemon._track_work():
+            assert daemon.work_active == 2
+        assert daemon.work_active == 1
+    assert daemon.work_seconds == 15
+    assert daemon.work_started is None
+
+
+def test_status_command_displays_summary():
+    result = {
+        "state": "running",
+        "jobs": {"processing": 1},
+        "submission_jobs": {"complete": 2},
+        "recent_jobs": [
+            {
+                "id": "job-1",
+                "name": "archive.tgz",
+                "status": "processing",
+                "processed": 3,
+            }
+        ],
+        "recent_submissions": [{"id": "job-2", "name": "note", "status": "complete"}],
+        "archived_files": 5,
+        "queued_files": 3,
+        "processed_files": 2,
+        "disk_usage_bytes": 2048,
+        "active_seconds": 65,
+        "average_analysis_seconds": 10,
+        "analysis_eta_seconds": 30,
+    }
+    request = AsyncMock(return_value=result)
+    event = interaction(request)
+    asyncio.run(LibrarianCog.status.callback(LibrarianCog(), event))
+    request.assert_awaited_once_with("LibrarianDaemon", "ingest_status", timeout=15)
+    embed = event.followup.send.await_args.kwargs["embed"]
+    for expected in (
+        "job-1",
+        "job-2",
+        "Archived files (including Trash): 5",
+        "Files queued for analysis: 3",
+        "Files analyzed or skipped: 2",
+        "2.0 KiB",
+        "1m 5s",
+        "10s",
+        "30s",
+        "excludes future imports",
+    ):
+        assert expected in embed.description
+    assert not LibrarianCog.status.parameters
 
 
 def test_text_command_uses_real_host_and_ipc(cynthia_host, cynthia_ipc):

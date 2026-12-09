@@ -11,7 +11,7 @@ Owner-only Discord commands queue text and file submissions:
 - `/canalave_url` imports media from supported post links. Other URLs are
   recorded for later capture and are not archived.
   Original page HTML is not stored.
-- `/canalave_status` checks a job ID.
+- `/canalave_status` shows archive, disk, job, and ingest statistics.
 - `/canalave_search` searches names, submitted text, recorded URLs, and tags.
 - `/library review` shows one pending item with a text excerpt or image preview.
   Use the suggested-tag buttons to keep tags, or **Add tag** to enter a new one.
@@ -48,6 +48,22 @@ photos, not videos. Search results identify items but do not yet provide a
 retrieval command. The portal supports shared collections and separate SFW and
 NSFW browse views. Unclassified items appear in SFW browsing and may still
 contain explicit content. The Tags page ranks tags by visible item count.
+
+The portal and `/canalave_status` show archived file counts, including Trash,
+and allocated disk space for the whole Canalave directory, including PostgreSQL,
+retained sources, caches, and models. Hard links are counted once; symlinks are
+not followed. Disk usage is refreshed approximately once per minute and can be
+temporarily unavailable while it is calculated.
+
+Queued and processed file counts refer to analysis; processed includes skipped
+files and excludes Trash. Active ingest time counts time spent processing inbox,
+submission, or analysis work since the daemon started, excluding idle time.
+Concurrent work is counted once. Average analysis time uses completed analysis
+samples. The analysis queue ETA is an estimate based on that average and the
+current file and text analysis queue. It excludes future imports and becomes
+unavailable when paused, awaiting coordination, retrying delayed work, or
+without a completed sample. Streaming archives do not expose their remaining
+file counts.
 
 URL imports store each supported attachment separately with source metadata and
 site tags. Some sources are marked NSFW automatically; others honor available
@@ -88,6 +104,11 @@ are not feedback. Relatedness is based on exact tag matches, so examples may
 not be available or relevant. The extra analysis can increase processing time.
 If it fails, Canalave keeps the first result. It never lowers the initial
 safety classification based on the feedback pass.
+
+When initial model tags resemble tags already used on other visible items,
+the feedback pass offers those existing tags as optional alternatives. The
+model can keep its original tags or suggest new ones. Similarity is lexical,
+not proof that tags have the same meaning; existing tags are not renamed.
 
 Tags are case-insensitive, leading `#` characters are removed, and spaces
 become underscores, including for manual tags. Existing tags and review
@@ -337,7 +358,11 @@ env/bin/python bin/setup_vision_models.py /raidarchive/canalave/vision-models
 The daemon starts its own low-priority Ollama server using the private
 `ollama-models/` directory, with cloud and GPU use disabled by default. It
 requests CPU-only inference, two threads by default, and one loaded model at a
-time. Set `canalave.analysis_gpu: true` and restart to allow Ollama to use
+time. Image and video analysis uses batches of up to four items: each model
+processes the batch before the next model loads. Partial model results are
+checkpointed so interrupted batches can resume; models unload after each batch.
+Feedback passes are grouped similarly. Actual throughput depends on the models
+and hardware. Set `canalave.analysis_gpu: true` and restart to allow Ollama to use
 NVIDIA GPU acceleration. Canalave reserves 4096 MiB unless managed OBS is
 closed and CV is paused. If free VRAM falls below that reserve while OBS or CV
 is active, analysis switches to CPU and warns. Owners can switch modes with

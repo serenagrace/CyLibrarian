@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import psycopg
@@ -66,6 +67,27 @@ def private_file(path, owner):
             f"Canalave file must be private and owned by its user: {path}"
         )
     return fd
+
+
+def disk_usage(root):
+    seen = set()
+    total = 0
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+            identity = (info.st_dev, info.st_ino)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            total += info.st_blocks * 512
+            if stat.S_ISDIR(info.st_mode):
+                with os.scandir(path) as entries:
+                    pending.extend(Path(entry.path) for entry in entries)
+        except FileNotFoundError:
+            continue
+    return total
 
 
 class LibrarianDaemon(ServiceDaemon):
@@ -196,6 +218,12 @@ class LibrarianDaemon(ServiceDaemon):
                 self.ingest_permit.set()
             self.ingest_active = 0
             self.analysis_active = False
+            self.work_active = 0
+            self.work_started = None
+            self.work_seconds = 0.0
+            self.disk_usage_bytes = None
+            self.disk_usage_checked = 0.0
+            self.disk_usage_task = None
             self.gpu_check_lock = asyncio.Lock()
             self.gpu_reserve_until = 0.0
             self.gpu_oom_last_warning = None
@@ -213,6 +241,9 @@ class LibrarianDaemon(ServiceDaemon):
                 logger.warning("PostgreSQL unavailable during startup; waiting for it")
                 started = await self._recover_postgres() or started
                 await self.store.initialize()
+            self.disk_usage_task = asyncio.create_task(
+                asyncio.to_thread(disk_usage, self.root)
+            )
         except BaseException:
             if started:
                 await self._command(
@@ -434,7 +465,55 @@ class LibrarianDaemon(ServiceDaemon):
         return await self.inbox.set_state(state)
 
     async def ingest_status(self):
-        return await self.inbox.status()
+        result = await self.inbox.status()
+        now = time.monotonic()
+        task = self.disk_usage_task
+        if task is not None and task.done():
+            try:
+                self.disk_usage_bytes = task.result()
+            except OSError:
+                logger.exception("Could not calculate Canalave disk usage")
+                self.disk_usage_bytes = None
+            self.disk_usage_checked = now
+            self.disk_usage_task = None
+        if self.disk_usage_task is None and (
+            not self.disk_usage_checked or now - self.disk_usage_checked >= 60
+        ):
+            self.disk_usage_task = asyncio.create_task(
+                asyncio.to_thread(disk_usage, self.root)
+            )
+        result["disk_usage_bytes"] = self.disk_usage_bytes
+        result["active_seconds"] = self.work_seconds + (
+            now - self.work_started if self.work_started is not None else 0
+        )
+        average = result["average_analysis_seconds"]
+        queued = result["queued_analysis"]
+        result["analysis_eta_seconds"] = (
+            0
+            if queued == 0
+            else (
+                average * queued
+                if average is not None
+                and result["state"] == "running"
+                and self.ingest_permit.is_set()
+                and not result["delayed_analysis"]
+                else None
+            )
+        )
+        return result
+
+    @contextmanager
+    def _track_work(self):
+        if not self.work_active:
+            self.work_started = time.monotonic()
+        self.work_active += 1
+        try:
+            yield
+        finally:
+            self.work_active -= 1
+            if not self.work_active:
+                self.work_seconds += time.monotonic() - self.work_started
+                self.work_started = None
 
     async def ingest_retry(self, job_id):
         result = await self.store.retry_web(job_id)
@@ -853,7 +932,10 @@ class LibrarianDaemon(ServiceDaemon):
                 ):
                     self.ingest_active += 1
                     try:
-                        await self.store.process_next()
+                        with ExitStack() as work:
+                            await self.store.process_next(
+                                on_start=lambda: work.enter_context(self._track_work())
+                            )
                     finally:
                         self.ingest_active -= 1
             except Exception:
@@ -879,10 +961,17 @@ class LibrarianDaemon(ServiceDaemon):
                 self.ingest_active += 1
                 self.analysis_active = True
                 try:
-                    await self._check_gpu_memory()
-                    notify = await self.store.analyze_next(
-                        self.tagger, self.vision, self.faces
-                    )
+                    with self._track_work():
+                        await self._check_gpu_memory()
+                        if isinstance(self.tagger, EnsembleTagger):
+                            try:
+                                notify = await self._analyze_batch()
+                            finally:
+                                await self.runtime.close()
+                        else:
+                            notify = await self.store.analyze_next(
+                                self.tagger, self.vision, self.faces
+                            )
                 finally:
                     self.analysis_active = False
                     self.ingest_active -= 1
@@ -897,6 +986,28 @@ class LibrarianDaemon(ServiceDaemon):
             else:
                 await asyncio.sleep(1)
 
+    async def _analyze_batch(self):
+        items = await self.store.analysis_batch_items()
+        notify = False
+        for stage in ("first", "second", "refine_first", "refine_second", "finish"):
+            for item_id in items:
+                if (
+                    not self.ns.run
+                    or not self.ingest_permit.is_set()
+                    or await self.inbox.state() != "running"
+                    or not self.ingest_permit.is_set()
+                ):
+                    return notify
+                if stage == "finish":
+                    notify |= await self.store.analyze_next(
+                        self.tagger, self.vision, self.faces, item_id=item_id
+                    )
+                else:
+                    await self.store.prepare_analysis_pass(
+                        item_id, self.tagger, self.vision, stage
+                    )
+        return notify
+
     async def _inbox_loop(self):
         last_cleanup = 0.0
         while self.ns.run:
@@ -906,7 +1017,13 @@ class LibrarianDaemon(ServiceDaemon):
                     if self.ingest_permit.is_set():
                         self.ingest_active += 1
                         try:
-                            await self.inbox.process_next(lambda: self.ns.run)
+                            with ExitStack() as work:
+                                await self.inbox.process_next(
+                                    lambda: self.ns.run,
+                                    on_start=lambda: work.enter_context(
+                                        self._track_work()
+                                    ),
+                                )
                         finally:
                             self.ingest_active -= 1
                     now = asyncio.get_running_loop().time()

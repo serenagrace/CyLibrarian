@@ -154,6 +154,18 @@ class Inbox:
             recent_jobs = await cur.fetchall()
             for job in recent_jobs:
                 job["id"] = str(job["id"])
+            cur = await conn.execute(
+                "SELECT status, count(*) AS count FROM ingest_jobs GROUP BY status"
+            )
+            submission_jobs = {
+                row["status"]: row["count"] for row in await cur.fetchall()
+            }
+            cur = await conn.execute("""SELECT j.id, i.name, j.status, j.error
+                   FROM ingest_jobs j JOIN items i ON i.id=j.item_id
+                   ORDER BY j.created_at DESC LIMIT 5""")
+            recent_submissions = await cur.fetchall()
+            for job in recent_submissions:
+                job["id"] = str(job["id"])
             cur = await conn.execute("""SELECT (SELECT count(*) FROM inbox_entries)
                           + (SELECT count(*) FROM inbox_metadata)
                           + (SELECT count(*) FROM inbox_removed_entries) AS count""")
@@ -171,6 +183,29 @@ class Inbox:
                 "SELECT avg(duration_seconds) AS seconds FROM analysis_metrics WHERE kind='image'"
             )
             average = (await cur.fetchone())["seconds"]
+            cur = await conn.execute(
+                """SELECT
+                       count(*) FILTER (WHERE a.status='queued') AS queued,
+                       count(*) FILTER (WHERE a.status IN ('complete', 'skipped')) AS processed
+                   FROM analysis_jobs a JOIN items i ON i.id=a.item_id
+                   WHERE i.kind='file' AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL"""
+            )
+            files = await cur.fetchone()
+            cur = await conn.execute("""SELECT count(*) AS count FROM items
+                   WHERE kind='file' AND archived_at IS NOT NULL""")
+            archived_files = (await cur.fetchone())["count"]
+            cur = await conn.execute(
+                """SELECT
+                       count(*) FILTER (WHERE a.status='queued') AS queued,
+                       count(*) FILTER (WHERE a.status='queued' AND a.next_attempt_at > now()) AS delayed
+                   FROM analysis_jobs a JOIN items i ON i.id=a.item_id
+                   WHERE i.kind IN ('text', 'file') AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL"""
+            )
+            analysis_queue = await cur.fetchone()
+            cur = await conn.execute("""SELECT avg(m.duration_seconds) AS seconds
+                   FROM analysis_metrics m JOIN items i ON i.id=m.item_id
+                   WHERE i.trashed_at IS NULL""")
+            average_analysis = (await cur.fetchone())["seconds"]
             cur = await conn.execute("""SELECT name FROM (
                        SELECT DISTINCT ON (t.name) t.name, a.completed_at
                        FROM analysis_metrics a JOIN items i ON i.id=a.item_id
@@ -184,10 +219,18 @@ class Inbox:
             "state": state,
             "jobs": jobs,
             "recent_jobs": recent_jobs,
+            "submission_jobs": submission_jobs,
+            "recent_submissions": recent_submissions,
             "files_processed": processed,
             "analysis": analysis,
             "faces": face_counts,
             "average_seconds": average,
+            "archived_files": archived_files,
+            "queued_files": files["queued"],
+            "processed_files": files["processed"],
+            "queued_analysis": analysis_queue["queued"],
+            "delayed_analysis": analysis_queue["delayed"],
+            "average_analysis_seconds": average_analysis,
             "tags": tags,
         }
 
@@ -204,7 +247,7 @@ class Inbox:
             )
             return {"found": bool(await cur.fetchone())}
 
-    async def process_next(self, running=lambda: True):
+    async def process_next(self, running=lambda: True, on_start=None):
         if await self.state() != "running":
             return
         async with await self.store.connect() as conn:
@@ -215,6 +258,8 @@ class Inbox:
             job = await cur.fetchone()
             if not job:
                 return
+            if on_start is not None:
+                on_start()
             await conn.execute(
                 "UPDATE inbox_jobs SET status='processing', error=NULL WHERE id=%s",
                 (job["id"],),

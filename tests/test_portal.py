@@ -194,6 +194,41 @@ def test_trash_shared_blob_and_interrupted_empty(daemon, monkeypatch):
     asyncio.run(run())
 
 
+def test_empty_trash_batches_preserve_items_trashed_after_confirmation(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            items = [
+                await daemon.submit("text", name, name, False, {})
+                for name in ("first", "second", "later")
+            ]
+            for _ in items:
+                await daemon.store.process_next()
+            for item in items[:2]:
+                await daemon.store.review_trash(item["item_id"])
+            first = await daemon.store.trash_empty(True, max_items=1)
+            assert first["deleted"] == 1 and first["remaining"]
+            await daemon.store.review_trash(items[2]["item_id"])
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE items SET trashed_at=%s::timestamptz + interval '1 second' WHERE id=%s",
+                    (first["before"], items[2]["item_id"]),
+                )
+            second = await daemon.store.trash_empty(
+                True, max_items=1, before=first["before"]
+            )
+            assert second["deleted"] == 1 and not second["remaining"]
+            assert [
+                item["id"] for item in (await daemon.store.trash_list())["items"]
+            ] == [items[2]["item_id"]]
+            with pytest.raises(ValueError, match="cutoff"):
+                await daemon.store.trash_empty(True, max_items=1, before="invalid")
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_comma_delimited_manual_tags(daemon):
     async def run():
         await daemon.initialize()
@@ -1098,6 +1133,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             "jobs": {},
             "files_processed": 1,
             "analysis": {"queued": 1},
+            "archived_files": 12,
+            "queued_files": 1,
+            "processed_files": 11,
+            "disk_usage_bytes": 2048,
+            "active_seconds": 65,
+            "average_analysis_seconds": 10,
+            "analysis_eta_seconds": 10,
         }
         pagination = {"enabled": False, "total": 60}
         review_suggestions = [{"id": 101, "suggestion": "garden"}]
@@ -1167,8 +1209,18 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 trash_items.clear()
                 return {"found": True}
             if operation == "trash_empty":
-                trash_items.clear()
-                return {"deleted": 1}
+                if trash_items:
+                    trash_items.pop(0)
+                    return {
+                        "deleted": 1,
+                        "remaining": bool(trash_items),
+                        "before": "2026-01-01T00:00:00+00:00",
+                    }
+                return {
+                    "deleted": 0,
+                    "remaining": False,
+                    "before": "2026-01-01T00:00:00+00:00",
+                }
             if operation == "portal_blob":
                 return {
                     "found": True,
@@ -1341,6 +1393,9 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "document.querySelector('#results h3') === null && "
                                     "document.querySelector('#previous').hidden && "
                                     "document.querySelector('#next').hidden && "
+                                    "document.querySelector('#archive-stats').textContent.includes('12') && "
+                                    "document.querySelector('#archive-stats').textContent.includes('2.0 KiB') && "
+                                    "document.querySelector('#analysis-eta').textContent.includes('10s') && "
                                     "document.querySelector('#progress-label').textContent.includes('0/1')"
                                 ):
                                     break
@@ -1767,17 +1822,29 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "window.confirm = () => false; document.querySelector('#empty-trash').click()"
                             )
                             assert not any(op == "trash_empty" for op, _ in calls)
+                            trash_items.append({"id": "second", "name": "another.png"})
                             await evaluate(
                                 "window.confirm = () => true; document.querySelector('#empty-trash').click()"
                             )
                             for _ in range(100):
-                                if any(op == "trash_empty" for op, _ in calls):
+                                if (
+                                    len([op for op, _ in calls if op == "trash_empty"])
+                                    == 2
+                                ):
                                     break
                                 await asyncio.sleep(0.1)
                             else:
                                 raise AssertionError(
                                     "Confirmed empty trash was not requested"
                                 )
+                            empty_calls = [
+                                args for op, args in calls if op == "trash_empty"
+                            ]
+                            assert empty_calls[0]["before"] is None
+                            assert (
+                                empty_calls[1]["before"] == "2026-01-01T00:00:00+00:00"
+                            )
+                            assert all(args["max_items"] == 1 for args in empty_calls)
                             progress["jobs"] = {"processing": 1}
                             progress["recent_jobs"] = [
                                 {"status": "processing", "processed": 3}

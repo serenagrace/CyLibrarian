@@ -133,6 +133,59 @@ def test_split_takeout_metadata_and_restart(daemon, monkeypatch):
     asyncio.run(run())
 
 
+def test_status_counts_files_and_estimates_current_analysis_queue(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = []
+            for content in (b"one", b"two", b"three"):
+                stage = await daemon.prepare_upload()
+                Path(stage["path"]).write_bytes(content)
+                result = await daemon.submit(
+                    "file", stage["token"], "photo.jpg", False, {}
+                )
+                ids.append(result["item_id"])
+                await daemon.store.process_next()
+            await daemon.submit("text", "note", "note", False, {})
+            await daemon.store.process_next()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE analysis_jobs SET status='complete' WHERE item_id=%s",
+                    (uuid.UUID(ids[0]),),
+                )
+                await conn.execute(
+                    """INSERT INTO analysis_metrics (item_id,kind,duration_seconds)
+                       VALUES (%s,'image',10)""",
+                    (uuid.UUID(ids[0]),),
+                )
+            await daemon.store.review_trash(ids[2])
+            await daemon.disk_usage_task
+            status = await daemon.ingest_status()
+            assert status["archived_files"] == 3
+            assert status["queued_files"] == 1
+            assert status["processed_files"] == 1
+            assert status["queued_analysis"] == 2
+            assert status["average_analysis_seconds"] == 10
+            assert status["analysis_eta_seconds"] == 20
+            assert status["disk_usage_bytes"] > 0
+            assert status["submission_jobs"] == {"complete": 4}
+            assert len(status["recent_submissions"]) == 4
+            await daemon.inbox.set_state("paused")
+            assert (await daemon.ingest_status())["analysis_eta_seconds"] is None
+            await daemon.inbox.set_state("running")
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """UPDATE analysis_jobs SET next_attempt_at=now()+interval '5 minutes'
+                       WHERE item_id=%s""",
+                    (uuid.UUID(ids[1]),),
+                )
+            assert (await daemon.ingest_status())["analysis_eta_seconds"] is None
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_inbox_json_stays_internal_while_sidecars_wait_for_media(daemon, monkeypatch):
     monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
 

@@ -91,7 +91,7 @@ class LocalRuntime:
                 ROCR_VISIBLE_DEVICES="-1",
                 HIP_VISIBLE_DEVICES="-1",
                 OLLAMA_GPU_OVERHEAD=str(self.gpu_reserve_mib * 1024 * 1024),
-                OLLAMA_KEEP_ALIVE="0",
+                OLLAMA_KEEP_ALIVE="5m",
             )
             if not self.gpu:
                 env["CUDA_VISIBLE_DEVICES"] = "-1"
@@ -241,7 +241,9 @@ class Tagger:
         self.threads = threads
         self.gpu = gpu
 
-    async def analyze(self, kind, content, preview, *, feedback=None):
+    async def analyze(
+        self, kind, content, preview, *, feedback=None, existing_tags=None
+    ):
         model = self.text_model if kind == "text" else self.image_model
         if (
             not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", model or "")
@@ -260,13 +262,20 @@ class Tagger:
                 "Do not infer its safety from the examples.\n"
                 + json.dumps(feedback, ensure_ascii=True)
             )
+        if existing_tags:
+            prompt += (
+                "\n\nThese existing archive tags are possible alternatives, not facts "
+                "about this item. Prefer an existing tag only when its meaning fits. "
+                "Use new tags when needed; do not infer safety from this list.\n"
+                + json.dumps(existing_tags, ensure_ascii=True)
+            )
         payload = {
             "model": model,
             "prompt": prompt
             + (f"\n\nContent:\n{content[:4000]}" if kind == "text" else ""),
             "format": FORMAT,
             "stream": False,
-            "keep_alive": 0,
+            "keep_alive": "5m" if self.runtime else 0,
             "options": {
                 "temperature": 0,
                 "num_predict": 768,
@@ -322,15 +331,24 @@ class EnsembleTagger:
         self.first = first
         self.second = second
 
-    async def analyze(self, kind, content, preview, *, feedback=None):
-        first_model, first = await self.first.analyze(
-            kind, content, preview, feedback=feedback
-        )
+    async def analyze(
+        self, kind, content, preview, *, feedback=None, existing_tags=None
+    ):
+        options = {}
+        if feedback:
+            options["feedback"] = feedback
+        if existing_tags:
+            options["existing_tags"] = existing_tags
+        first_model, first = await self.first.analyze(kind, content, preview, **options)
         if kind not in {"image", "video"}:
             return first_model, first
         second_model, second = await self.second.analyze(
-            kind, content, preview, feedback=feedback
+            kind, content, preview, **options
         )
+        return self.combine(first_model, first, second_model, second)
+
+    @staticmethod
+    def combine(first_model, first, second_model, second):
         confidence = {}
         rank = {"medium": 0, "high": 1}
         for result in (first, second):

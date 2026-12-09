@@ -227,7 +227,7 @@ def test_local_runtime_respects_gpu_opt_in(tmp_path, monkeypatch):
         assert "CUDA_VISIBLE_DEVICES" not in envs[1]
         assert all(env["OLLAMA_NO_CLOUD"] == "1" for env in envs)
         assert envs[1]["OLLAMA_GPU_OVERHEAD"] == str(4096 * 1024 * 1024)
-        assert envs[1]["OLLAMA_KEEP_ALIVE"] == "0"
+        assert envs[1]["OLLAMA_KEEP_ALIVE"] == "5m"
 
     asyncio.run(run())
 
@@ -498,10 +498,15 @@ def test_tagger_uses_only_installed_local_model():
                 "Judge this item's content and safety independently"
                 in requests[-1]["prompt"]
             )
+            await tagger.analyze(
+                "image", None, "image", existing_tags=["gardens", "flowers"]
+            )
+            assert json.dumps(["gardens", "flowers"]) in requests[-1]["prompt"]
+            assert "Use new tags when needed" in requests[-1]["prompt"]
             tagger.text_model = "remote-cloud"
             with pytest.raises(AnalysisUnavailable):
                 await tagger.analyze("text", "private", None)
-            assert len(requests) == 3
+            assert len(requests) == 4
         finally:
             await runner.cleanup()
 
@@ -588,6 +593,274 @@ def test_ensemble_retains_single_model_tags_and_conservative_safety():
         second.analyze.side_effect = AnalysisUnavailable()
         with pytest.raises(AnalysisUnavailable):
             await EnsembleTagger(first, second).analyze("image", None, "image")
+
+    asyncio.run(run())
+
+
+def test_model_batch_resumes_checkpoints_and_groups_model_calls(daemon):
+    async def run():
+        await daemon.initialize()
+        calls = []
+        daemon.ns = SimpleNamespace(run=True)
+
+        async def first(kind, content, preview):
+            calls.append("first")
+            if len(calls) == 2:
+                daemon.ns.run = False
+            return "one", {
+                "safety": "safe",
+                "tags": [{"name": "cat", "confidence": "high"}],
+            }
+
+        async def second(kind, content, preview):
+            calls.append("second")
+            return "two", {
+                "safety": "uncertain",
+                "tags": [{"name": "pet", "confidence": "high"}],
+            }
+
+        first_model = SimpleNamespace(
+            image_model="one", analyze=AsyncMock(side_effect=first)
+        )
+        second_model = SimpleNamespace(
+            image_model="two", analyze=AsyncMock(side_effect=second)
+        )
+        daemon.tagger = EnsembleTagger(first_model, second_model)
+        daemon.vision = None
+        daemon.faces = None
+        try:
+            ids = []
+            for color in ("blue", "red"):
+                image = io.BytesIO()
+                Image.new("RGB", (10, 10), color).save(image, format="PNG")
+                stage = await daemon.prepare_upload()
+                with open(stage["path"], "wb") as file:
+                    file.write(image.getvalue())
+                item = await daemon.submit(
+                    "file", stage["token"], "photo.png", False, {}
+                )
+                ids.append(item["item_id"])
+                await daemon.store.process_next()
+            await daemon._analyze_batch()
+            assert calls == ["first", "first"]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT count(*) AS n FROM analysis_jobs WHERE batch_checkpoint IS NOT NULL AND status='queued'"
+                )
+                assert (await cursor.fetchone())["n"] == 2
+        finally:
+            await daemon.shutdown()
+        await daemon.initialize()
+        daemon.ns.run = True
+        daemon.tagger = EnsembleTagger(first_model, second_model)
+        daemon.vision = None
+        daemon.faces = None
+        try:
+            await daemon._analyze_batch()
+            assert calls == ["first", "first", "second", "second"]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT status, safety, batch_checkpoint FROM analysis_jobs ORDER BY item_id"
+                )
+                rows = await cursor.fetchall()
+            assert all(
+                row["status"] == "complete"
+                and row["safety"] == "uncertain"
+                and row["batch_checkpoint"] is None
+                for row in rows
+            )
+            for item_id in ids:
+                assert set((await daemon.store.portal_item(item_id))["tags"]) >= {
+                    "cat",
+                    "pet",
+                }
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_model_batch_checkpoint_respects_trash_and_model_changes(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            image = io.BytesIO()
+            Image.new("RGB", (10, 10), "blue").save(image, format="PNG")
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as file:
+                file.write(image.getvalue())
+            item = await daemon.submit("file", stage["token"], "photo.png", False, {})
+            await daemon.store.process_next()
+            result = {"safety": "safe", "tags": []}
+            first = SimpleNamespace(
+                image_model="first:1",
+                analyze=AsyncMock(return_value=("first:1", result)),
+            )
+            second = SimpleNamespace(
+                image_model="second:1",
+                analyze=AsyncMock(return_value=("second:1", result)),
+            )
+            tagger = EnsembleTagger(first, second)
+            item_id = item["item_id"]
+            await daemon.store.prepare_analysis_pass(item_id, tagger, None, "first")
+            await daemon.store.review_trash(item_id)
+            await daemon.store.prepare_analysis_pass(item_id, tagger, None, "second")
+            second.analyze.assert_not_awaited()
+            await daemon.store.trash_restore(item_id)
+            first.image_model = "first:2"
+            first.analyze.return_value = ("first:2", result)
+            await daemon.store.prepare_analysis_pass(item_id, tagger, None, "first")
+            assert first.analyze.await_count == 2
+            await daemon.store.prepare_analysis_pass(item_id, tagger, None, "second")
+            second.analyze.assert_awaited_once()
+            await daemon.store.prepare_analysis_pass(
+                item_id, tagger, None, "refine_first"
+            )
+            await daemon.store.analyze_next(tagger, item_id=item_id)
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT model, batch_checkpoint FROM analysis_jobs WHERE item_id=%s",
+                    (item_id,),
+                )
+                row = await cursor.fetchone()
+            assert row == {"model": "first:2+second:1", "batch_checkpoint": None}
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_similar_existing_tags_guide_refinement_without_forcing_replacement(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            previous = await daemon.submit("text", "older", "old", False, {})
+            await daemon.store.process_next()
+            await daemon.review_add_tag(previous["item_id"], "gardens")
+            item = await daemon.submit("text", "new", "new", False, {})
+            await daemon.store.process_next()
+            baseline = {
+                "safety": "uncertain",
+                "tags": [
+                    {"name": "garden", "confidence": "high"},
+                    {"name": "quasar", "confidence": "high"},
+                ],
+            }
+            refined = {
+                "safety": "safe",
+                "tags": [
+                    {"name": "gardens", "confidence": "high"},
+                    {"name": "quasar", "confidence": "high"},
+                ],
+            }
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(side_effect=[("test", baseline), ("test", refined)])
+            )
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE analysis_jobs SET status='skipped' WHERE item_id=%s",
+                    (previous["item_id"],),
+                )
+            await daemon.store.analyze_next(tagger)
+            assert tagger.analyze.await_args.kwargs["existing_tags"] == ["gardens"]
+            detail = await daemon.store.portal_item(item["item_id"])
+            assert "gardens" in detail["tags"] and "quasar" in detail["tags"]
+            assert (await daemon.review_item(item_id=item["item_id"]))["safety_pending"]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT safety FROM analysis_jobs WHERE item_id=%s",
+                    (item["item_id"],),
+                )
+                assert (await cursor.fetchone())["safety"] == "uncertain"
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fail_refinement", [None, "one", "two"])
+def test_model_batch_groups_refinement_and_preserves_baseline(daemon, fail_refinement):
+    async def run():
+        await daemon.initialize()
+        daemon.ns = SimpleNamespace(run=True)
+        daemon.vision = None
+        daemon.faces = None
+        calls = []
+
+        async def analyze(model, kind, content, preview, **kwargs):
+            refining = bool(kwargs)
+            calls.append((model, refining))
+            if refining:
+                assert kwargs["existing_tags"] == ["gardens"]
+                if fail_refinement == model:
+                    raise AnalysisUnavailable()
+            return model, {
+                "safety": "safe" if refining else "uncertain",
+                "tags": [
+                    {
+                        "name": "gardens" if refining else "garden",
+                        "confidence": "high",
+                    }
+                ],
+            }
+
+        async def first_call(*args, **kwargs):
+            return await analyze("one", *args, **kwargs)
+
+        async def second_call(*args, **kwargs):
+            return await analyze("two", *args, **kwargs)
+
+        first = SimpleNamespace(
+            image_model="one", analyze=AsyncMock(side_effect=first_call)
+        )
+        second = SimpleNamespace(
+            image_model="two", analyze=AsyncMock(side_effect=second_call)
+        )
+        daemon.tagger = EnsembleTagger(first, second)
+        try:
+            previous = await daemon.submit("text", "older", "old", False, {})
+            await daemon.store.process_next()
+            await daemon.review_add_tag(previous["item_id"], "gardens")
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE analysis_jobs SET status='skipped' WHERE item_id=%s",
+                    (previous["item_id"],),
+                )
+            ids = []
+            for color in ("blue", "red"):
+                image = io.BytesIO()
+                Image.new("RGB", (10, 10), color).save(image, format="PNG")
+                stage = await daemon.prepare_upload()
+                with open(stage["path"], "wb") as file:
+                    file.write(image.getvalue())
+                item = await daemon.submit(
+                    "file", stage["token"], "photo.png", False, {}
+                )
+                ids.append(item["item_id"])
+                await daemon.store.process_next()
+            await daemon._analyze_batch()
+            assert calls[:4] == [
+                ("one", False),
+                ("one", False),
+                ("two", False),
+                ("two", False),
+            ]
+            assert calls[4:] == (
+                [("one", True), ("one", True)]
+                if fail_refinement == "one"
+                else [
+                    ("one", True),
+                    ("one", True),
+                    ("two", True),
+                    ("two", True),
+                ]
+            )
+            for item_id in ids:
+                detail = await daemon.store.portal_item(item_id)
+                assert ("garden" if fail_refinement else "gardens") in detail["tags"]
+                assert (await daemon.review_item(item_id=item_id))["safety_pending"]
+        finally:
+            await daemon.shutdown()
 
     asyncio.run(run())
 
