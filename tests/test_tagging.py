@@ -32,10 +32,140 @@ def test_response_validation_and_confidence():
     )
     assert result == {
         "safety": "uncertain",
-        "tags": [{"name": "blue sky", "confidence": "high"}],
+        "tags": [{"name": "blue_sky", "confidence": "high"}],
     }
     with pytest.raises(AnalysisUnavailable):
         parse_response('{"safety":"safe","tags":[{"name":"x","confidence":"99%"}]}')
+    scored = parse_response(
+        '{"safety":"safe","tags":[{"name":"#Blue Sky","confidence":"medium","score":0.73},'
+        '{"name":"unknown","confidence":"medium","score":2}]}'
+    )
+    assert scored["tags"] == [
+        {"name": "blue_sky", "confidence": "medium", "score": 0.73},
+        {"name": "unknown", "confidence": "medium"},
+    ]
+
+
+def test_normalized_existing_and_manual_tags(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "Example", "Example", False, {})
+            await daemon.store.process_next()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "INSERT INTO tags (name) VALUES ('#Blue Sky'), ('blue_sky')"
+                )
+                await conn.execute(
+                    """INSERT INTO item_tags (item_id,tag_id,source)
+                       SELECT %s,id,'user' FROM tags WHERE name='#Blue Sky'""",
+                    (item["item_id"],),
+                )
+                for name, status in (
+                    ("#Blue Sky", "accepted"),
+                    ("blue_sky", "rejected"),
+                ):
+                    await conn.execute(
+                        """INSERT INTO review_queue (item_id,kind,suggestion,source,status)
+                           VALUES (%s,'tag',%s,'user',%s)""",
+                        (item["item_id"], name, status),
+                    )
+            await daemon.store.initialize()
+            await daemon.store.initialize()
+            detail = await daemon.store.portal_item(item["item_id"])
+            assert detail["tags"] == ["blue_sky"]
+            async with await daemon.store.connect() as conn:
+                result = await conn.execute(
+                    "SELECT suggestion,status FROM review_queue WHERE item_id=%s AND kind='tag'",
+                    (item["item_id"],),
+                )
+                assert await result.fetchall() == [
+                    {"suggestion": "blue_sky", "status": "accepted"}
+                ]
+            assert (await daemon.review_add_tag(item["item_id"], " ##New Tag "))[
+                "found"
+            ]
+            assert (
+                "new_tag" in (await daemon.store.portal_item(item["item_id"]))["tags"]
+            )
+            assert (await daemon.store.portal_list(tag="#NeW TaG"))["items"][0][
+                "id"
+            ] == item["item_id"]
+            assert (await daemon.search("BLUE SKY"))["items"][0]["id"] == item[
+                "item_id"
+            ]
+            with pytest.raises(ValueError):
+                await daemon.review_add_tag(item["item_id"], "###")
+            async with await daemon.store.connect() as conn:
+                await conn.execute("INSERT INTO tags (name) VALUES ('#NSFW')")
+                await conn.execute(
+                    """INSERT INTO item_tags (item_id,tag_id,source)
+                       SELECT %s,id,'user' FROM tags WHERE name='#NSFW'""",
+                    (item["item_id"],),
+                )
+            await daemon.store.initialize()
+            detail = await daemon.store.portal_item(item["item_id"], True)
+            assert detail["classification"] == "nsfw"
+            assert "nsfw" not in detail["tags"]
+            async with await daemon.store.connect() as conn:
+                result = await conn.execute(
+                    "SELECT count(*) AS n FROM tags WHERE name='nsfw'"
+                )
+                assert (await result.fetchone())["n"] == 0
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_existing_unscored_and_high_confidence_reviews_are_cleared(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "example", "example", False, {})
+            async with await daemon.store.connect() as conn:
+                for tag, source, status in (
+                    ("high_tag", "ollama:combined", "pending"),
+                    ("medium_tag", "ollama:combined", "pending"),
+                    ("visual_tag", "opencv:mobilenetv2", "pending"),
+                    ("old_choice", "opencv:mobilenetv2", "accepted"),
+                ):
+                    await conn.execute(
+                        """INSERT INTO review_queue (item_id,kind,suggestion,source,status)
+                           VALUES (%s,'tag',%s,%s,%s)""",
+                        (item["item_id"], tag, source, status),
+                    )
+                await conn.execute(
+                    """INSERT INTO metadata (item_id,namespace,key,value,source)
+                       VALUES (%s,'analysis','model_results',%s::jsonb,'ollama:combined')""",
+                    (
+                        item["item_id"],
+                        json.dumps(
+                            {
+                                "model": {
+                                    "tags": [
+                                        {"name": "High Tag", "confidence": "high"},
+                                        {"name": "medium_tag", "confidence": "medium"},
+                                    ]
+                                }
+                            }
+                        ),
+                    ),
+                )
+            await daemon.store.initialize()
+            async with await daemon.store.connect() as conn:
+                cur = await conn.execute(
+                    "SELECT suggestion,status FROM review_queue WHERE item_id=%s ORDER BY suggestion",
+                    (item["item_id"],),
+                )
+                assert await cur.fetchall() == [
+                    {"suggestion": "medium_tag", "status": "pending"},
+                    {"suggestion": "old_choice", "status": "accepted"},
+                ]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
 
 
 def test_ocr_upscales_small_images_and_preserves_output(monkeypatch):
@@ -337,6 +467,7 @@ def test_ensemble_retains_single_model_tags_and_conservative_safety():
                         "tags": [
                             {"name": "garden", "confidence": "medium"},
                             {"name": "orchid", "confidence": "high"},
+                            {"name": "tulip", "confidence": "medium"},
                         ],
                     },
                 )
@@ -349,8 +480,9 @@ def test_ensemble_retains_single_model_tags_and_conservative_safety():
         assert result["safety"] == "nsfw"
         assert result["tags"] == [
             {"name": "garden", "confidence": "high"},
-            {"name": "rose", "confidence": "medium"},
-            {"name": "orchid", "confidence": "medium"},
+            {"name": "rose", "confidence": "high"},
+            {"name": "orchid", "confidence": "high"},
+            {"name": "tulip", "confidence": "medium"},
         ]
         assert set(result["model_results"]) == {"one", "two"}
         second.analyze.side_effect = AnalysisUnavailable()
@@ -433,7 +565,7 @@ def test_review_feedback_guides_related_new_items(daemon, kind):
             assert tagger.analyze.await_count == 2
             assert tagger.analyze.await_args.kwargs["feedback"] == [
                 {
-                    "accepted_tags": ["flower bed", "garden"],
+                    "accepted_tags": ["flower_bed", "garden"],
                     "rejected_tags": ["rose"],
                     "reviewed_nsfw": True,
                 }
@@ -539,7 +671,11 @@ def test_tag_review_search_and_nsfw(daemon):
                             "safety": "uncertain",
                             "tags": [
                                 {"name": "sunflower", "confidence": "high"},
-                                {"name": "orchid", "confidence": "medium"},
+                                {
+                                    "name": "orchid",
+                                    "confidence": "medium",
+                                    "score": 0.73,
+                                },
                                 {"name": "cactus", "confidence": "low"},
                             ],
                         },
@@ -552,7 +688,17 @@ def test_tag_review_search_and_nsfw(daemon):
             reviews = (await daemon.review_queue())["items"]
             assert {review["kind"] for review in reviews} == {"tag", "safety"}
             tag_review = next(review for review in reviews if review["kind"] == "tag")
+            assert tag_review["confidence"] == pytest.approx(0.73)
+            assert (await daemon.store.portal_item(item["item_id"]))["tag_scores"][
+                "orchid"
+            ] == pytest.approx(0.73)
             assert (await daemon.resolve_tag(tag_review["id"], False))["found"]
+            async with await daemon.store.connect() as conn:
+                cur = await conn.execute(
+                    "SELECT confidence FROM review_queue WHERE id=%s",
+                    (tag_review["id"],),
+                )
+                assert (await cur.fetchone())["confidence"] is None
             assert (await daemon.search("orchid"))["items"] == []
             assert (await daemon.classify(item["item_id"], True))["found"]
             assert (await daemon.search("sunflower"))["items"] == []
@@ -665,6 +811,7 @@ def test_ocr_text_and_corroborated_speaker_names_are_searchable(daemon):
             assert (await daemon.search("monitor"))["items"][0]["id"] == photo[
                 "item_id"
             ]
+            assert (await daemon.review_queue())["items"] == []
             async with await daemon.store.connect() as conn:
                 cur = await conn.execute(
                     "SELECT value FROM metadata WHERE item_id=%s AND namespace='ocr' AND key='text'",

@@ -10,7 +10,7 @@
 <body>
   <header><h1>Canalave</h1><button id="logout" hidden>Log out</button></header>
   <main>
-    <p id="message" role="status"></p>
+    <p id="message" role="status" hidden></p>
     <section id="login">
       <h2>Sign in</h2>
       <form id="login-form">
@@ -25,9 +25,10 @@
         <progress id="progress" max="1" value="0"></progress>
         <p id="progress-label">Loading progress…</p>
       </section>
-      <label><input id="nsfw" type="checkbox"> Include items marked NSFW</label>
+      <label><input id="nsfw" type="checkbox"> Browse NSFW only</label>
       <nav aria-label="Portal sections">
         <button data-panel="browse">Browse</button>
+        <button data-panel="tag-page">Tags</button>
         <button data-panel="reviews">Tag review</button>
         <button data-panel="faces">Face review</button>
         <button data-panel="ingest">Ingest</button>
@@ -38,10 +39,20 @@
           <label>Search <input id="query" maxlength="200" placeholder="Names, tags, OCR, metadata"></label>
           <button type="submit">Search</button>
         </form>
+        <form id="collection-create"><label>New collection <input id="collection-name" maxlength="100" required></label><button>Create</button></form>
+        <label>Collection <select id="collection-filter"><option value="">All collections</option></select></label>
         <div id="tag-filter"></div>
         <div id="results"></div>
         <div class="row"><button id="previous" hidden>Previous</button><button id="next" hidden>Next</button></div>
+      </section>
+      <section id="item-page" hidden>
+        <button id="back-to-browse">Back to browse</button>
         <article id="detail"></article>
+      </section>
+      <section id="tag-page" hidden>
+        <h2>Tags by item count</h2>
+        <div id="tag-list"></div>
+        <div class="row"><button id="tag-previous" hidden>Previous</button><button id="tag-next" hidden>Next</button></div>
       </section>
       <section id="reviews" hidden>
         <h2>Tag and safety review</h2>

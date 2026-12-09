@@ -9,8 +9,18 @@ let lastProgress = null;
 let passwordBypass = false;
 let activeTag = "";
 let excludedItem = null;
+let tagOffset = 0;
+let messageTimer = null;
 
-function message(text) { $("message").textContent = text; }
+function message(text) {
+  clearTimeout(messageTimer);
+  $("message").textContent = text;
+  $("message").hidden = !text;
+  if (text) messageTimer = setTimeout(() => { $("message").hidden = true; }, 7000);
+}
+function confidence(score) {
+  return typeof score === "number" ? ` (${Math.round(score * 100)}% estimate)` : " (score unavailable)";
+}
 function node(tag, text) {
   const result = document.createElement(tag);
   if (text !== undefined) result.textContent = text;
@@ -56,7 +66,8 @@ async function api(path, body = {}) {
     if (login.ok) response = await fetch(`/canalave/api/${path}`, options);
   }
   if (!response.ok) {
-    const error = new Error(response.status === 401 ? "Please sign in." : `Request failed (${response.status}).`);
+    const error = new Error(response.status === 401 ? "Please sign in." :
+      response.status === 503 ? "Canalave is unavailable or the request timed out." : `Request failed (${response.status}).`);
     error.status = response.status;
     throw error;
   }
@@ -77,12 +88,14 @@ function imageType(name) {
   return ["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif"].includes(name.toLowerCase().split(".").pop());
 }
 function panel(name) {
-  for (const id of ["browse", "reviews", "faces", "ingest"]) $(id).hidden = id !== name;
+  for (const id of ["browse", "item-page", "tag-page", "reviews", "faces", "ingest"]) $(id).hidden = id !== name;
 }
 document.querySelectorAll("[data-panel]").forEach((entry) => {
   entry.addEventListener("click", () => {
+    if (location.pathname.startsWith("/canalave/item/")) history.pushState({}, "", browsePath());
     panel(entry.dataset.panel);
     if (entry.dataset.panel === "ingest") run(status);
+    if (entry.dataset.panel === "tag-page") run(loadTags);
   });
 });
 $("login-form").addEventListener("submit", (event) => {
@@ -98,7 +111,9 @@ async function startApp(showLogout) {
   $("login").hidden = true;
   $("logout").hidden = !showLogout;
   $("app").hidden = false;
+  if (new URLSearchParams(location.search).get("nsfw") === "1") $("nsfw").checked = true;
   await browse();
+  await openCurrentPath();
   await status();
   clearInterval(progressTimer);
   progressTimer = setInterval(() => status().catch((error) => {
@@ -118,15 +133,63 @@ $("logout").addEventListener("click", () => run(async () => {
   await api("logout");
   showLogin();
 }));
+function itemPath(id) {
+  return `/canalave/item/${encodeURIComponent(id)}${includeNsfw() ? "?nsfw=1" : ""}`;
+}
+function browsePath() { return `/canalave/${includeNsfw() ? "?nsfw=1" : ""}`; }
+async function openItem(id) {
+  history.pushState({}, "", itemPath(id));
+  await showItem(id);
+}
+async function openCurrentPath() {
+  const match = location.pathname.match(/^\/canalave\/item\/([0-9a-f-]{36})$/i);
+  if (match) await showItem(match[1]);
+  else panel("browse");
+}
+window.addEventListener("popstate", () => run(async () => {
+  $("nsfw").checked = new URLSearchParams(location.search).get("nsfw") === "1";
+  await browse();
+  await openCurrentPath();
+}));
+$("back-to-browse").addEventListener("click", () => run(async () => {
+  history.pushState({}, "", browsePath());
+  panel("browse");
+  await browse();
+}));
 $("nsfw").addEventListener("change", () => run(async () => {
+  const tagsOpen = !$("tag-page").hidden;
   offset = 0;
+  tagOffset = 0;
   reviewSeen = [];
   faceSeen = [];
   $("detail").replaceChildren();
   $("review").replaceChildren();
   $("face").replaceChildren();
   await browse();
+  history.pushState({}, "", browsePath());
+  panel(tagsOpen ? "tag-page" : "browse");
+  if (tagsOpen) await loadTags();
 }));
+async function loadTags() {
+  const data = await api("tags", {offset: tagOffset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
+  const list = $("tag-list");
+  list.replaceChildren();
+  if (!data.tags.length) list.append(node("p", "No tags found."));
+  for (const tag of data.tags) {
+    list.append(button(`${tag.name} (${tag.item_count})`, async () => {
+      activeTag = tag.name;
+      excludedItem = null;
+      $("query").value = "";
+      offset = 0;
+      panel("browse");
+      await browse();
+    }));
+  }
+  $("tag-previous").hidden = tagOffset === 0;
+  $("tag-next").hidden = !data.more;
+}
+$("tag-previous").addEventListener("click", () => run(async () => { tagOffset = Math.max(0, tagOffset - 100); await loadTags(); }));
+$("tag-next").addEventListener("click", () => run(async () => { tagOffset += 100; await loadTags(); }));
 $("search-form").addEventListener("submit", (event) => {
   event.preventDefault();
   activeTag = "";
@@ -135,7 +198,14 @@ $("search-form").addEventListener("submit", (event) => {
   run(browse);
 });
 async function browse() {
-  const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw(), tag: activeTag, exclude_item: excludedItem});
+  const collections = await api("collections", {include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
+  const selection = $("collection-filter").value;
+  $("collection-filter").replaceChildren(new Option("All collections", ""));
+  for (const collection of collections.collections) {
+    $("collection-filter").append(new Option(`${collection.name} (${collection.item_count})`, collection.id));
+  }
+  $("collection-filter").value = selection;
+  const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), collection_id: selection || null, tag: activeTag, exclude_item: excludedItem});
   const filter = $("tag-filter");
   filter.replaceChildren();
   if (activeTag) {
@@ -162,7 +232,7 @@ async function browse() {
     }
     const card = node("article");
     card.className = "item";
-    const open = button("", () => showItem(item.id));
+    const open = button("", () => openItem(item.id));
     open.setAttribute("aria-label", `${item.name}${item.analysis_status === "queued" ? " — classification pending" : ""}`);
     if (item.kind === "file" && item.archived_at && imageType(item.name)) {
       const image = node("img");
@@ -177,37 +247,62 @@ async function browse() {
       badge.className = "pending";
       card.append(badge);
     }
-    if (item.date_source === "file") {
-      const badge = node("span", "File date");
-      badge.className = "file-date";
-      card.append(badge);
-    }
     grid.append(card);
   }
+  $("collection-filter").addEventListener("change", () => run(async () => { offset = 0; await browse(); }));
+  $("collection-create").addEventListener("submit", (event) => {
+    event.preventDefault();
+    run(async () => {
+      await api("collection-create", {name: $("collection-name").value});
+      $("collection-name").value = "";
+      await browse();
+    });
+  });
   $("previous").hidden = offset === 0;
   $("next").hidden = !data.more;
 }
 $("previous").addEventListener("click", () => run(async () => { offset = Math.max(0, offset - 30); await browse(); }));
 $("next").addEventListener("click", () => run(async () => { offset += 30; await browse(); }));
 async function showItem(id) {
-  const item = await api("item", {item_id: id, include_nsfw: includeNsfw()});
+  panel("item-page");
+  const item = await api("item", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
   const target = $("detail");
   target.replaceChildren();
   if (!item.found) { target.append(node("p", "Item not found.")); return; }
-  target.append(node("h3", item.name), node("p", `ID: ${item.id} · ${item.classification}`));
+  target.append(node("h3", item.name));
+  const identity = node("details");
+  identity.append(node("summary", "Item ID"), node("code", item.id));
+  target.append(identity);
   if (item.content) target.append(node("pre", item.content));
   if (item.content_truncated) target.append(node("p", "Text preview truncated."));
   const tags = node("div");
   tags.className = "tags";
+  if (item.classification === "nsfw") {
+    const bubble = node("span");
+    bubble.className = "tag";
+    const remove = button("×", async () => {
+      await api("classify", {item_id: id, nsfw: false, include_nsfw: true});
+      target.replaceChildren();
+      history.pushState({}, "", browsePath());
+      panel("browse");
+      await browse();
+    });
+    remove.setAttribute("aria-label", "Remove NSFW classification");
+    bubble.append(node("span", "nsfw"), remove);
+    tags.append(bubble);
+  }
   for (const tag of item.tags) {
     const bubble = node("span");
     bubble.className = "tag";
-    bubble.append(button(`${tag} (${item.tag_counts?.[tag] || 0} others)`, async () => {
+    const score = (item.pending_tags || []).includes(tag) ? confidence(item.tag_scores?.[tag]) : "";
+    bubble.append(button(`${tag}${score} (${item.tag_counts?.[tag] || 0} others)`, async () => {
       activeTag = tag;
       excludedItem = id;
       $("query").value = "";
       offset = 0;
       target.replaceChildren();
+      history.pushState({}, "", browsePath());
+      panel("browse");
       await browse();
       $("results").scrollIntoView({behavior: "smooth", block: "start"});
     }));
@@ -231,7 +326,7 @@ async function showItem(id) {
   const addTag = node("form");
   const input = node("input");
   input.placeholder = "Add tag";
-  input.maxLength = 64;
+  input.maxLength = 1024;
   input.required = true;
   input.setAttribute("aria-label", "New tag");
   const submit = node("button", "Add tag");
@@ -242,15 +337,36 @@ async function showItem(id) {
     run(async () => {
       await api("tag", {item_id: id, tag_name: input.value, include_nsfw: includeNsfw()});
       await showItem(id);
+      await browse();
     });
   });
   target.append(addTag);
+  const collections = await api("collections", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
+  if (collections.collections.length) {
+    const list = node("div");
+    list.append(node("p", "Collections"));
+    for (const collection of collections.collections) {
+      list.append(button(`${collection.contains_item ? "Remove from" : "Add to"} ${collection.name}`, async () => {
+        await api("collection-change", {collection_id: collection.id, item_id: id, add: !collection.contains_item, include_nsfw: includeNsfw()});
+        await showItem(id);
+      }));
+    }
+    target.append(list);
+  }
+  for (const source of item.source_links || []) {
+    const link = node("a", "Source page");
+    link.href = source;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    target.append(link);
+  }
+  if (item.location) target.append(node("p", `Location: ${item.location.latitude}, ${item.location.longitude}`));
   if (item.suggested_tags?.length) {
     target.append(node("p", "Other suggestions (low confidence):"));
     const suggestions = node("div");
     suggestions.className = "tags";
     for (const tag of item.suggested_tags) {
-      suggestions.append(button(`✓ ${tag}`, async () => {
+      suggestions.append(button(`✓ ${tag}${confidence(item.tag_scores?.[tag])}`, async () => {
         await api("tag", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
         await showItem(id);
       }));
@@ -334,7 +450,7 @@ async function showItem(id) {
       const similar = await api("similar", {item_id: item.id, include_nsfw: includeNsfw()});
       const results = node("div");
       results.append(node("p", "Possible matches; these are not confirmed groups."));
-      for (const match of similar.items) results.append(button(match.name, () => showItem(match.id)));
+      for (const match of similar.items) results.append(button(match.name, () => openItem(match.id)));
       if (!similar.items.length) results.append(node("p", "No matches found."));
       target.append(results);
     }));
@@ -353,7 +469,7 @@ async function loadReview(id = null) {
   preview(target, item.preview);
   if (item.tags.length) target.append(node("p", `Tags: ${item.tags.join(", ")}`));
   for (const tag of item.suggestions) {
-    target.append(button(`Accept: ${tag.suggestion}`, async () => {
+    target.append(button(`Accept: ${tag.suggestion}${confidence(tag.confidence)}`, async () => {
       await api("accept", {item_id: item.item_id, review_id: tag.id, include_nsfw: includeNsfw()});
       await loadReview(item.item_id);
     }));

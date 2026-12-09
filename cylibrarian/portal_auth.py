@@ -21,7 +21,7 @@ def password_hash(password, salt):
     )
 
 
-def check_git_exclusions(directory):
+def check_git_exclusions(directory, names=(AUTH_FILE, PROXY_FILE)):
     try:
         result = subprocess.run(
             ["git", "-C", str(directory), "rev-parse", "--is-inside-work-tree"],
@@ -35,7 +35,7 @@ def check_git_exclusions(directory):
         if b"not a git repository" in result.stderr.lower():
             return
         raise RuntimeError("Cannot verify Git exclusions")
-    for name in (AUTH_FILE, PROXY_FILE):
+    for name in names:
         ignored = subprocess.run(
             [
                 "git",
@@ -58,9 +58,7 @@ def check_git_exclusions(directory):
             check=False,
         )
         if ignored.returncode != 0 or tracked.returncode != 1:
-            raise RuntimeError(
-                "Portal credential filenames must be ignored and untracked"
-            )
+            raise RuntimeError("Credential filenames must be ignored and untracked")
 
 
 def create_credentials(directory, password):

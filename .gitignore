@@ -11,3 +11,4 @@ dist/
 canalave/
 canalave-portal-auth.json
 canalave-portal-proxy.conf
+canalave-web-credentials.json

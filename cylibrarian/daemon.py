@@ -291,6 +291,10 @@ class LibrarianDaemon(ServiceDaemon):
             "portal_list": self.portal_list,
             "portal_item": self.portal_item,
             "portal_blob": self.portal_blob,
+            "portal_collections": self.store.portal_collections,
+            "portal_tags": self.store.portal_tags,
+            "portal_collection_create": self.store.portal_collection_create,
+            "portal_collection_change": self.store.portal_collection_change,
         }
 
     async def prepare_upload(self):
@@ -350,7 +354,8 @@ class LibrarianDaemon(ServiceDaemon):
         return await self.inbox.status()
 
     async def ingest_retry(self, job_id):
-        return await self.inbox.retry(job_id)
+        result = await self.store.retry_web(job_id)
+        return result if result["found"] else await self.inbox.retry(job_id)
 
     async def face_review_item(
         self, excluded=(), include_nsfw=False, include_assigned=False
@@ -367,14 +372,21 @@ class LibrarianDaemon(ServiceDaemon):
         return await self.store.similar(item_id, include_nsfw)
 
     async def portal_list(
-        self, query="", offset=0, include_nsfw=False, tag="", exclude_item=None
+        self,
+        query="",
+        offset=0,
+        include_nsfw=False,
+        tag="",
+        exclude_item=None,
+        nsfw_only=False,
+        collection_id=None,
     ):
         return await self.store.portal_list(
-            query, offset, include_nsfw, tag, exclude_item
+            query, offset, include_nsfw, tag, exclude_item, nsfw_only, collection_id
         )
 
-    async def portal_item(self, item_id, include_nsfw=False):
-        return await self.store.portal_item(item_id, include_nsfw)
+    async def portal_item(self, item_id, include_nsfw=False, nsfw_only=False):
+        return await self.store.portal_item(item_id, include_nsfw, nsfw_only)
 
     async def portal_blob(self, item_id, include_nsfw=False):
         return await self.store.portal_blob(item_id, include_nsfw)

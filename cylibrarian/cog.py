@@ -60,10 +60,13 @@ class LibrarianCog(commands.Cog):
             provenance=provenance(interaction),
         )
         message = f"Job `{result['job_id']}` queued."
-        if kind == "url":
+        if (
+            kind == "url"
+            and result.get("status", "waiting_capture") == "waiting_capture"
+        ):
             message = (
                 f"Job `{result['job_id']}` recorded. "
-                "Website capture is not implemented; the page is not archived."
+                "This URL is not supported; the page is not archived."
             )
         await respond(interaction, "Canalave", message)
 
@@ -79,7 +82,7 @@ class LibrarianCog(commands.Cog):
         await self.submit(interaction, "text", text, "Text submission", nsfw)
 
     @app_commands.command(
-        name="canalave_url", description="Record a URL for later capture."
+        name="canalave_url", description="Queue a supported URL or record it for later."
     )
     @is_owner()
     async def url(
@@ -180,7 +183,10 @@ class LibrarianCog(commands.Cog):
     async def status(self, interaction: discord.Interaction, job_id: str):
         await interaction.response.defer(thinking=True, ephemeral=True)
         result = await request(interaction, "job_status", job_id=job_id)
-        await respond(interaction, "Canalave job", result["status"])
+        message = result["status"]
+        if result.get("error"):
+            message += f": {result['error']}"
+        await respond(interaction, "Canalave job", message)
 
     @library.command(
         name="ingest_status", description="Show ingest and analysis progress."
@@ -260,7 +266,7 @@ class LibrarianCog(commands.Cog):
     async def ingest_resume(self, interaction: discord.Interaction):
         await self.change_ingest_state(interaction, "running")
 
-    @library.command(name="ingest_retry", description="Retry a failed inbox job.")
+    @library.command(name="ingest_retry", description="Retry a failed ingest job.")
     @is_owner()
     async def ingest_retry(self, interaction: discord.Interaction, job_id: str):
         await interaction.response.defer(thinking=True, ephemeral=True)

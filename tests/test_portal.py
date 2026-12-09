@@ -16,13 +16,126 @@ from cyapi.web import WebHost
 from cynthia.utils.config import Config
 from cynthia.utils.ipc import Client, Server
 from PIL import Image
+from PIL.TiffImagePlugin import IFDRational
 from test_canalave import daemon
 
 from cylibrarian.portal_auth import create_credentials, load_credentials
+from cylibrarian.store import image_location
 from cylibrarian.web import create_router
 
 ORIGIN = "https://canalave.test"
 PASSWORD = "synthetic-password-for-test"
+
+
+def test_exif_geolocation(tmp_path):
+    image = Image.new("RGB", (10, 10), "white")
+    exif = Image.Exif()
+    exif[0x8825] = {
+        1: "N",
+        2: (IFDRational(12), IFDRational(30), IFDRational(0)),
+        3: "W",
+        4: (IFDRational(23), IFDRational(30), IFDRational(0)),
+    }
+    path = tmp_path / "synthetic.jpg"
+    image.save(path, exif=exif)
+    assert image_location(path) == {"latitude": 12.5, "longitude": -23.5}
+
+
+def test_separate_browse_collections_and_nsfw_tag(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            safe = await daemon.submit("text", "safe", "safe", False, {})
+            adult = await daemon.submit("text", "adult", "adult", True, {})
+            await daemon.store.process_next()
+            await daemon.store.process_next()
+            collection = (await daemon.store.portal_collection_create("Favorites"))[
+                "id"
+            ]
+            for item in (safe, adult):
+                assert (
+                    await daemon.store.portal_collection_change(
+                        collection, item["item_id"], True, True
+                    )
+                )["found"]
+            sfw = await daemon.store.portal_list(collection_id=collection)
+            nsfw = await daemon.store.portal_list(
+                include_nsfw=True, nsfw_only=True, collection_id=collection
+            )
+            assert [x["id"] for x in sfw["items"]] == [safe["item_id"]]
+            assert [x["id"] for x in nsfw["items"]] == [adult["item_id"]]
+            assert (await daemon.store.portal_collections(item_id=safe["item_id"]))[
+                "collections"
+            ][0]["item_count"] == 1
+            await daemon.review_add_tag(safe["item_id"], "#Common Tag")
+            await daemon.review_add_tag(adult["item_id"], "common tag", True)
+            await daemon.review_add_tag(safe["item_id"], "safe only")
+            await daemon.review_add_tag(adult["item_id"], "adult only", True)
+            assert {
+                row["name"] for row in (await daemon.store.portal_tags())["tags"]
+            } == {"common_tag", "safe_only"}
+            assert {
+                row["name"]
+                for row in (
+                    await daemon.store.portal_tags(include_nsfw=True, nsfw_only=True)
+                )["tags"]
+            } == {"common_tag", "adult_only"}
+            assert (await daemon.store.portal_tags(include_nsfw=True))["tags"][0] == {
+                "name": "common_tag",
+                "item_count": 2,
+            }
+            assert not (await daemon.store.portal_item(safe["item_id"], True, True))[
+                "found"
+            ]
+            assert (await daemon.review_add_tag(safe["item_id"], "#NSFW"))["found"]
+            detail = await daemon.store.portal_item(safe["item_id"], True, True)
+            assert detail["classification"] == "nsfw"
+            assert "nsfw" not in detail["tags"]
+            assert (await daemon.review_remove_tag(safe["item_id"], "NSFW", True))[
+                "found"
+            ]
+            assert (await daemon.store.portal_item(safe["item_id"]))[
+                "classification"
+            ] == "unknown"
+            assert (
+                await daemon.store.portal_collection_change(
+                    collection, safe["item_id"], False
+                )
+            )["found"]
+            assert not (await daemon.store.portal_list(collection_id=collection))[
+                "items"
+            ]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_portal_source_link_and_google_location(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "test", "test", False, {})
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "INSERT INTO sources (id,item_id,kind,reference) VALUES (%s,%s,'web',%s)",
+                    (uuid.uuid4(), item["item_id"], "https://example.org/post"),
+                )
+                await conn.execute(
+                    """INSERT INTO metadata (item_id,namespace,key,value,source)
+                       VALUES (%s,'google_photos','sidecar',%s::jsonb,'test')""",
+                    (
+                        item["item_id"],
+                        json.dumps({"geoData": {"latitude": 12.5, "longitude": 23.5}}),
+                    ),
+                )
+            detail = await daemon.store.portal_item(item["item_id"])
+            assert detail["source_links"] == ["https://example.org/post"]
+            assert detail["location"] == {"latitude": 12.5, "longitude": 23.5}
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
 
 
 def portal_config(root, networks=None):
@@ -747,6 +860,10 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                     "items": [item],
                     "more": pagination["enabled"] and kwargs.get("offset", 0) == 0,
                 }
+            if operation == "portal_collections":
+                return {"collections": []}
+            if operation == "portal_tags":
+                return {"tags": [{"name": "garden", "item_count": 1}], "more": False}
             if operation == "portal_item":
                 return {
                     "found": True,
@@ -828,6 +945,10 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                     except httpx.ConnectError:
                         await asyncio.sleep(0.1)
                 assert page.status_code == 200
+                assert (
+                    await client.get(f"/canalave/item/{item['id']}")
+                ).status_code == 200
+                assert (await client.get("/canalave/item/not-an-id")).status_code == 404
                 assert (
                     await client.post(
                         "/canalave/api/login",
@@ -943,6 +1064,28 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 raise AssertionError(
                                     f"Browser did not render archive: {state}"
                                 )
+                            await evaluate(
+                                "run(async () => { throw new Error('Synthetic error'); })"
+                            )
+                            assert await evaluate(
+                                "!document.querySelector('#message').hidden && "
+                                "document.querySelector('#message').textContent === 'Synthetic error' && "
+                                "getComputedStyle(document.querySelector('#message')).position === 'fixed'"
+                            )
+                            await evaluate(
+                                "document.querySelector('[data-panel=\"tag-page\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#tag-list').textContent.includes('garden (1)')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Ranked tag page did not load")
+                            await evaluate(
+                                "document.querySelector('[data-panel=\"browse\"]').click()"
+                            )
                             pagination["enabled"] = True
                             await evaluate(
                                 "document.querySelector('#search-form').requestSubmit()"
@@ -981,7 +1124,11 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "Original image was not displayed automatically"
                                 )
                             assert await evaluate(
-                                "document.querySelector('#detail').textContent.includes('garden (2 others)') && "
+                                "location.pathname.endsWith('/item/' + "
+                                + json.dumps(item["id"])
+                                + ") && "
+                                "document.querySelector('#browse').hidden && "
+                                "document.querySelector('#detail').textContent.includes('2 others') && "
                                 "document.querySelector('[aria-label=\"Accept garden\"]') !== null && "
                                 "document.querySelector('#detail').textContent.includes('orchid')"
                             )
@@ -997,7 +1144,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             else:
                                 raise AssertionError("Pending tag was not accepted")
                             await evaluate(
-                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === '✓ orchid').click()"
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent.startsWith('✓ orchid')).click()"
                             )
                             for _ in range(100):
                                 if await evaluate(

@@ -8,8 +8,9 @@ Owner-only Discord commands queue text and file submissions:
 
 - `/canalave_text` stores the submitted text.
 - `/canalave_file` downloads the Discord attachment into local staging and queues it.
-- `/canalave_url` records a URL for a future capture pipeline. **It does not
-  download or preserve the page.**
+- `/canalave_url` imports media from supported post links. Other URLs are
+  recorded for later capture and are not archived.
+  Original page HTML is not stored.
 - `/canalave_status` checks a job ID.
 - `/canalave_search` searches names, submitted text, recorded URLs, and tags.
 - `/library review` shows one pending item with a text excerpt or image preview.
@@ -24,7 +25,7 @@ Owner-only Discord commands queue text and file submissions:
 - `/library ingest_status` shows queue counts, recent jobs, timings, and tags.
   `/library ingest_pause` and `/library ingest_stop` retain work;
   `/library ingest_resume` continues it. `/library ingest_retry` retries a
-  failed inbox job by its ID.
+  failed inbox or supported URL job by its ID.
 - `/library faces` reviews detected faces in owner DMs. **Name or correct**
   saves a name; **Skip** leaves the face pending. Set `include_assigned: true`
   to review and correct automatic or confirmed assignments. Face previews are
@@ -41,13 +42,36 @@ conversation speakers are unverified model suggestions corroborated by OCR,
 not verified identities. Video analysis samples up to three frames, so it can
 miss content, text, faces, and explicit material. Face review currently covers
 photos, not videos. Search results identify items but do not yet provide a
-retrieval command. Collection tables exist, but collection management is not
-implemented. The worker does not capture websites.
+retrieval command. The portal supports shared collections and separate SFW and
+NSFW browse views. Unclassified items appear in SFW browsing and may still
+contain explicit content. The Tags page ranks tags by visible item count.
 
-The model assigns high, medium, or low confidence to each tag. High and medium
-tags are searchable immediately; medium tags are also queued for review. Low
-tags are discarded. These are model self-assessments, not calibrated
-probabilities. Rejected tags are removed from search for that model source;
+URL imports store each supported attachment separately with source metadata and
+site tags. Some sources are marked NSFW automatically; others honor available
+content labels and the submission's `nsfw` override. The uploader
+is not assumed to be the artist. Original media is retained; source HTML is
+not. Repeated imports of an unchanged attachment reuse the archived item.
+Source access errors appear in `/canalave_status`; failed URL jobs can be
+retried. Imports are limited to 50 attachments, 100 MiB per attachment, and
+500 MiB per post. Redirects and private network destinations are refused.
+Animated artworks and posts hosted on unapproved media servers are not supported.
+
+Restricted artwork may require an authenticated session. Optionally
+place `canalave-web-credentials.json` in Cynthia's application working
+directory, owned by the Cynthia user and readable only by that user (`0600`).
+The JSON object accepts the field named by decoding `cGl4aXZfc2Vzc2lvbg==`
+from Base64, containing the `PHPSESSID` value. Ensure this file is ignored and
+untracked in the application working directory. Never provide the session
+through Discord or commit it to Git.
+Obtain any permissions required to reproduce posted artwork.
+
+Models assign high, medium, or low confidence and a numeric self-estimate to
+each tag. The strongest model confidence is used; high and medium tags are
+searchable immediately, and only medium tags are queued for review. Unscored
+OpenCV tags remain searchable but do not enter tag review. Low-confidence
+model suggestions can be accepted in the portal. These estimates are not
+calibrated probabilities, and older suggestions may not have a score.
+Rejected tags are removed from search for that model source;
 other sources are retained. For new text or photos, Canalave uses the initial
 tags to find up to three related items with owner-reviewed tags. It sends their
 accepted, rejected, and manually added tags and reviewed NSFW decisions to the
@@ -58,6 +82,12 @@ not be available or relevant. The extra analysis can increase processing time.
 If it fails, Canalave keeps the first result. It never lowers the initial
 safety classification based on the feedback pass.
 
+Tags are case-insensitive, leading `#` characters are removed, and spaces
+become underscores, including for manual tags. Existing tags and review
+records are normalized at startup; accepted decisions win if names merge.
+The `nsfw` tag is represented by the item's classification instead of a
+normal tag. Existing applied `nsfw` tags are converted to classification.
+
 Each submission accepts an `nsfw` flag. Default searches exclude items marked
 NSFW by you or the model; `include_nsfw: true` includes them. Borderline
 classifications enter the review queue. Until reviewed, borderline and other
@@ -67,8 +97,8 @@ decisions override subsequent AI classifications. Review notifications are
 best-effort; pending decisions remain in `/library review`.
 
 Image classification combines two independently generated model results and
-OpenCV MobileNet predictions. Tags supported by one model remain searchable and
-are queued for review; agreement is not proof of correctness. OCR and image
+OpenCV MobileNet predictions. Tags supported by one model remain searchable;
+model confidence and agreement are not proof of correctness. OCR and image
 classifiers can miss screenshots, speakers, or other content. Face detection
 and SFace embeddings are local. Automatic face assignments compare against
 owner-confirmed examples; the thresholds are heuristic, not calibrated.

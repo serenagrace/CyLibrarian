@@ -56,6 +56,50 @@ def button(view, label):
     return next(child for child in view.children if child.label == label)
 
 
+def test_manual_face_does_not_wait_for_analysis(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            image = io.BytesIO()
+            Image.new("RGB", (20, 20), "blue").save(image, format="PNG")
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as file:
+                file.write(image.getvalue())
+            item = await daemon.submit("file", stage["token"], "test.png", False, {})
+            await daemon.store.process_next()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
+                    (item["item_id"],),
+                )
+                await conn.execute(
+                    "INSERT INTO tags (name) VALUES ('analysis_lock') ON CONFLICT DO NOTHING"
+                )
+                await conn.execute(
+                    """INSERT INTO item_tags (item_id,tag_id,source)
+                       SELECT %s,id,'test' FROM tags WHERE name='analysis_lock'""",
+                    (item["item_id"],),
+                )
+                added = await asyncio.wait_for(
+                    daemon.face_add(item["item_id"], [0.1, 0.1, 0.5, 0.5]), timeout=1
+                )
+                assert added["found"]
+                assigned = await asyncio.wait_for(
+                    daemon.face_assign(added["face_id"], "Person"), timeout=1
+                )
+                assert assigned["found"]
+                concurrent = await asyncio.gather(
+                    daemon.face_add(item["item_id"], [0.1, 0.1, 0.5, 0.5]),
+                    daemon.face_add(item["item_id"], [0.2, 0.2, 0.5, 0.5]),
+                )
+                assert all(face["found"] for face in concurrent)
+                assert len({face["face_id"] for face in concurrent}) == 2
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_review_rejects_guild_before_fetching_private_content():
     request = AsyncMock()
     event = interaction(request)

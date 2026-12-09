@@ -173,6 +173,12 @@ def create_router(context):
             headers=SECURITY_HEADERS,
         )
 
+    @router.get("/canalave/item/{item_id}", dependencies=[Depends(proxy_check)])
+    async def item_page(item_id: str):
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", item_id):
+            raise HTTPException(404)
+        return await index()
+
     @router.get("/canalave/portal.js", dependencies=[Depends(proxy_check)])
     async def javascript():
         return Response(
@@ -275,9 +281,24 @@ def create_router(context):
     operations = {
         "browse": (
             "portal_list",
-            ("query", "offset", "include_nsfw", "tag", "exclude_item"),
+            (
+                "query",
+                "offset",
+                "include_nsfw",
+                "tag",
+                "exclude_item",
+                "nsfw_only",
+                "collection_id",
+            ),
         ),
-        "item": ("portal_item", ("item_id", "include_nsfw")),
+        "item": ("portal_item", ("item_id", "include_nsfw", "nsfw_only")),
+        "collections": ("portal_collections", ("include_nsfw", "nsfw_only", "item_id")),
+        "tags": ("portal_tags", ("offset", "include_nsfw", "nsfw_only")),
+        "collection-create": ("portal_collection_create", ("name",)),
+        "collection-change": (
+            "portal_collection_change",
+            ("collection_id", "item_id", "add", "include_nsfw"),
+        ),
         "status": ("ingest_status", ()),
         "ingest": ("ingest_state", ("state",)),
         "retry": ("ingest_retry", ("job_id",)),

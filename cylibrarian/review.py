@@ -6,6 +6,8 @@ from functools import partial
 import discord
 from cynthia.utils.embeds import make_embed
 
+from .tagger import normalize_tag
+
 
 def safe_text(value, limit):
     return discord.utils.escape_markdown(value[:limit])
@@ -53,7 +55,7 @@ async def owner_check(interaction):
 
 
 class AddTagModal(discord.ui.Modal, title="Add a tag"):
-    tag = discord.ui.TextInput(label="Tag", min_length=1, max_length=64)
+    tag = discord.ui.TextInput(label="Tag", min_length=1, max_length=1024)
 
     def __init__(self, view):
         super().__init__(timeout=600)
@@ -63,8 +65,8 @@ class AddTagModal(discord.ui.Modal, title="Add a tag"):
         return await owner_check(interaction)
 
     async def on_submit(self, interaction):
-        name = " ".join(str(self.tag.value).casefold().split())
-        if not 1 <= len(name) <= 64 or not name.isprintable():
+        name = normalize_tag(str(self.tag.value))
+        if not 1 <= len(name) <= 1024 or not name.isprintable():
             await interaction.response.send_message(
                 "Enter a valid tag.", ephemeral=True
             )
@@ -100,8 +102,10 @@ class ReviewView(discord.ui.View):
         self.include_nsfw = include_nsfw
         self.seen = list(seen)
         for index, suggestion in enumerate(item["suggestions"]):
+            score = suggestion.get("confidence")
+            suffix = f" ({score * 100:.0f}% estimate)" if score is not None else ""
             button = discord.ui.Button(
-                label=f"Apply: {suggestion['suggestion'][:70]}",
+                label=f"Apply: {suggestion['suggestion'][:50]}{suffix}",
                 style=discord.ButtonStyle.secondary,
                 row=index // 5,
             )

@@ -37,14 +37,10 @@ class Faces:
         ):
             raise ValueError("Invalid face box")
         async with await self.store.connect() as conn:
-            await conn.execute(
-                "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
-                (item_id,),
-            )
             cur = await conn.execute(
                 """SELECT sha256 FROM items WHERE id=%s AND kind='file'
                    AND archived_at IS NOT NULL AND (classification != 'nsfw' OR %s)
-                   FOR SHARE""",
+                   FOR NO KEY UPDATE""",
                 (item_id, include_nsfw),
             )
             item = await cur.fetchone()
@@ -197,10 +193,6 @@ class Faces:
             face = await cur.fetchone()
             if not face:
                 return {"found": False}
-            await conn.execute(
-                "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
-                (face["item_id"],),
-            )
             cur = await conn.execute(
                 "SELECT id FROM items WHERE id=%s AND (classification != 'nsfw' OR %s) FOR SHARE",
                 (face["item_id"], include_nsfw),
