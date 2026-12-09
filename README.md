@@ -371,12 +371,32 @@ reload it and restart Cynthia only during an authorized maintenance window.
 
 ### Install on Windows
 
-1. Install [Python 3.11](https://www.python.org/downloads/),
+1. Install the [Python install manager](https://www.python.org/downloads/),
    [Git for Windows](https://git-scm.com/download/win),
-   [Ollama](https://ollama.com/download/windows), an NVIDIA GPU driver, and
+   [Ollama](https://ollama.com/download/windows), and
    [Tesseract for Windows](https://github.com/UB-Mannheim/tesseract/wiki).
-   Put Tesseract on `PATH` and reopen PowerShell. For a VRAM target, also
-   ensure `nvidia-smi` is on `PATH`.
+   Install an NVIDIA GPU driver for GPU analysis. Open PowerShell and install
+   and verify Python 3.11:
+
+   ```powershell
+   py install 3.11
+   py -3.11 --version
+   ```
+
+   If `py install` invokes the older Python launcher instead, use
+   `pymanager install 3.11` and `pymanager exec -V:3.11` in place of
+   `py -3.11` below. For a VRAM target, ensure `nvidia-smi` is on `PATH`.
+   Tesseract must also be on `PATH` in the same PowerShell session that starts
+   the worker. For the default installation directory:
+
+   ```powershell
+   $env:Path = "C:\Program Files\Tesseract-OCR;$env:Path"
+   tesseract --version
+   ```
+
+   If installed elsewhere, substitute its directory. This changes only the
+   current session; add the directory to the Windows user `PATH` for future
+   sessions, or repeat the assignment in each new session.
 2. Clone this repository onto a local NTFS drive. Check out the exact
    CyLibrarian commit or release installed on Cynthia before continuing:
 
@@ -404,21 +424,76 @@ reload it and restart Cynthia only during an authorized maintenance window.
    .\env\Scripts\python bin\setup_vision_models.py .\vision-models
    ```
 
-5. Transfer the worker credential securely into this directory. Restrict its
-   NTFS permissions to the worker's Windows account, and do not use a shared
-   directory. Use the actual private portal origin, then start the worker:
+5. Copy the credential and, for a private CA or self-signed certificate, the
+   public CA certificate or self-signed server certificate from Cynthia. Never
+   copy the TLS private key. Use authenticated SSH on the private network and
+   replace `USER`, `CYNTHIA_HOST`, and both remote paths below with the actual
+   SSH account, host, and paths. `CYNTHIA_HOST` is the SSH host and need not be
+   the portal hostname. The examples assume the credential file does not yet
+   exist; do not overwrite an existing credential unintentionally.
+
+   First create the local file and restrict its NTFS permissions to the current
+   Windows account. Inspect the reported ACL before transferring the token:
 
    ```powershell
-   .\env\Scripts\python -m cylibrarian.remote_client --url https://canalave.home.arpa --token-file .\canalave-worker-token --vision-models .\vision-models --threads 4 --gpu-memory-gib 8
+   if (Test-Path .\canalave-worker-token) { throw "Token file already exists." }
+   New-Item -ItemType File -Path .\canalave-worker-token -ErrorAction Stop | Out-Null
+   icacls .\canalave-worker-token /inheritance:r /grant:r "$($env:USERDOMAIN)\$($env:USERNAME):(F)"
+   if ($LASTEXITCODE -ne 0) { throw "Could not restrict token file permissions." }
+   icacls .\canalave-worker-token
+   ```
+
+   On Cynthia the token may be root-owned and unreadable by the SSH account.
+   The following streams its bytes over SSH using pre-authorized passwordless
+   `sudo`; it does not print the token. If that access is unavailable, arrange
+   another authorized private transfer rather than weakening file permissions.
+   `cmd.exe` performs the redirection so Windows PowerShell does not rewrite
+   the token as UTF-16:
+
+   ```powershell
+   cmd.exe /c "ssh USER@CYNTHIA_HOST sudo -n cat /path/to/cynthia-working-directory/canalave-worker-token > canalave-worker-token"
+   if ($LASTEXITCODE -ne 0) { throw "Token transfer failed; do not use the incomplete file." }
+   $token = [IO.File]::ReadAllText((Resolve-Path .\canalave-worker-token).Path, [Text.Encoding]::ASCII).Trim()
+   if ($token -cnotmatch '^[0-9a-f]{64}$') { Remove-Variable token; throw "Invalid token file." }
+   Remove-Variable token
+   ```
+
+   Copy the **public** certificate without replacing an existing file:
+
+   ```powershell
+   if (Test-Path .\canalave-tls-cert.pem) { throw "Certificate file already exists." }
+   scp USER@CYNTHIA_HOST:/path/to/public-certificate.pem .\canalave-tls-cert.pem
+   if ($LASTEXITCODE -ne 0) { throw "Certificate transfer failed." }
+   Get-FileHash .\canalave-tls-cert.pem -Algorithm SHA256
+   ```
+
+   Compare the hash with `sha256sum /path/to/public-certificate.pem` on
+   Cynthia using an independently trusted connection. Keep both files out of
+   shared storage; the token file is gitignored. Do not share token contents.
+6. Use the actual private portal HTTPS origin. Its hostname **or IP address**
+   must match a subject alternative name in the certificate; the SSH hostname
+   and example hostnames are not necessarily valid portal addresses. On Cynthia,
+   `openssl x509 -in /path/to/server-certificate.pem -noout -ext subjectAltName`
+   displays the server certificate names. This may differ from the CA certificate
+   passed to `--ca-file`. Replace `PORTAL_HOST_OR_IP` below with a matching address:
+
+   ```powershell
+   .\env\Scripts\python -m cylibrarian.remote_client --url https://PORTAL_HOST_OR_IP --ca-file .\canalave-tls-cert.pem --token-file .\canalave-worker-token --vision-models .\vision-models --threads 4 --gpu-memory-gib 8
    ```
 
    Leave PowerShell open while the worker is running. Stop it with Ctrl+C.
-   The portal's ingest status shows connected workers.
+   The portal's ingest status shows connected workers. If Tesseract was added
+   to `PATH` after starting the worker, stop and restart it in that session.
+   OpenCV's `Targets are not supported by the new graph engine for now` is a
+   backend warning about target selection, not an analysis failure by itself.
+   The OpenCV classifiers and OCR are CPU-only; the warning does not describe
+   Ollama's GPU use.
 
 The HTTPS certificate must validate for the configured portal hostname. For a
 private CA, provide its certificate with `--ca-file PATH`; verification cannot be
-disabled. The worker connects only to a local Ollama server, uses the model
-names configured on Canalave, and requests GPU inference. Install the
+disabled. Omit `--ca-file` only when the certificate is already trusted by the
+Windows Python runtime. The worker connects only to a local Ollama server, uses
+the model names configured on Canalave, and requests GPU inference. Install the
 same model versions on both machines. `--threads` sets the CPU thread count for
 Ollama, OpenCV, and Tesseract (1-256; default 4). This is not a CPU affinity or
 hard core limit.
