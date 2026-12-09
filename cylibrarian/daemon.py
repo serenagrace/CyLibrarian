@@ -17,7 +17,7 @@ from pathlib import Path
 
 import psycopg
 from cynthia.daemons.service import ServiceDaemon
-from cynthia.utils.ipc import IPCError
+from cynthia.utils.ipc import DaemonOperationError, DaemonUnavailable, IPCError
 
 from .faces import Faces
 from .inbox import IMAGE_SUFFIXES, VIDEO_SUFFIXES, Inbox
@@ -922,6 +922,7 @@ class LibrarianDaemon(ServiceDaemon):
             self.runtime.gpu = False
             self.tagger.first.gpu = False
             self.tagger.second.gpu = False
+            self.gpu_fallback_pending = True
             try:
                 fd = private_file(self.gpu_fallback_marker, None)
                 try:
@@ -929,9 +930,8 @@ class LibrarianDaemon(ServiceDaemon):
                 finally:
                     os.close(fd)
                 sync_directory(self.root)
-                self.gpu_fallback_pending = True
             except (OSError, RuntimeError):
-                logger.exception("Could not save Canalave CPU fallback marker")
+                logger.warning("Could not save Canalave CPU fallback marker; retrying.")
             await self.runtime.close()
             await self._persist_cpu_fallback()
             await self.context.notify(
@@ -942,13 +942,60 @@ class LibrarianDaemon(ServiceDaemon):
 
     async def _persist_cpu_fallback(self):
         try:
-            await self.context.patch_config({"canalave.analysis_gpu": False})
+            result = await self.context.patch_config({"canalave.analysis_gpu": False})
+            if not isinstance(result, dict) or result.get("applied") is not True:
+                raise ValueError("CPU fallback was not acknowledged")
             if self.gpu_fallback_pending:
                 fd = private_file(self.gpu_fallback_marker, None)
                 os.close(fd)
                 self.gpu_fallback_pending = False
-        except Exception:
-            logger.exception("Could not persist Canalave CPU fallback")
+            self._gpu_fallback_retry_since = None
+            self._gpu_fallback_retry_warned = False
+            self._gpu_fallback_alert_sent = False
+            self._gpu_fallback_notice_warned = False
+            return
+        except Exception as exc:
+            transient = isinstance(exc, (DaemonUnavailable, TimeoutError)) or (
+                isinstance(exc, DaemonOperationError) and exc.code == "unavailable"
+            )
+            if transient:
+                now = time.monotonic()
+                started = getattr(self, "_gpu_fallback_retry_since", None)
+                if started is None:
+                    self._gpu_fallback_retry_since = now
+                    return
+                if now - started < 30:
+                    return
+                if not getattr(self, "_gpu_fallback_retry_warned", False):
+                    logger.warning(
+                        "Canalave CPU fallback is still waiting for the bot."
+                    )
+                    self._gpu_fallback_retry_warned = True
+            elif not getattr(self, "_gpu_fallback_retry_warned", False):
+                logger.warning(
+                    "Could not save Canalave CPU fallback (%s); retrying.",
+                    type(exc).__name__,
+                )
+                self._gpu_fallback_retry_warned = True
+        if not getattr(self, "_gpu_fallback_alert_sent", False):
+            try:
+                result = await self.context.request(
+                    "Bot",
+                    "notify",
+                    timeout=2,
+                    source=type(self).__name__,
+                    text="Canalave could not save its CPU fallback; it will retry.",
+                    alert=True,
+                )
+                self._gpu_fallback_alert_sent = (
+                    isinstance(result, dict) and result.get("accepted") is True
+                )
+            except (IPCError, TimeoutError):
+                pass
+            except Exception:
+                if not getattr(self, "_gpu_fallback_notice_warned", False):
+                    logger.warning("Could not queue Canalave CPU fallback alert.")
+                    self._gpu_fallback_notice_warned = True
 
     async def _gpu_guard_loop(self):
         while self.ns.run:

@@ -5,6 +5,7 @@ import pwd
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, Mock
 import psycopg
 import pytest
 from cynthia.utils.config import Config
-from cynthia.utils.ipc import DaemonUnavailable
+from cynthia.utils.ipc import DaemonOperationError, DaemonUnavailable
 from discord import app_commands
 from host_support import cynthia_host, cynthia_ipc
 
@@ -705,7 +706,9 @@ def test_low_gpu_memory_switches_to_cpu_and_warns(tmp_path):
         daemon.tagger = SimpleNamespace(
             first=SimpleNamespace(gpu=True), second=SimpleNamespace(gpu=True)
         )
-        daemon.context = SimpleNamespace(patch_config=AsyncMock(), notify=AsyncMock())
+        daemon.context = SimpleNamespace(
+            patch_config=AsyncMock(return_value={"applied": True}), notify=AsyncMock()
+        )
         daemon.gpu_reserve_until = 0
         daemon._gpu_workload_state = AsyncMock(return_value=True)
         daemon._gpu_free_mib = AsyncMock(return_value=2047)
@@ -853,6 +856,7 @@ def test_fallback_marker_survives_failed_config_update(tmp_path):
         daemon.context = SimpleNamespace(
             patch_config=AsyncMock(side_effect=RuntimeError("offline")),
             notify=AsyncMock(),
+            request=AsyncMock(return_value={"accepted": True}),
         )
         daemon.gpu_reserve_until = 0
         daemon._gpu_workload_state = AsyncMock(return_value=True)
@@ -861,9 +865,130 @@ def test_fallback_marker_survives_failed_config_update(tmp_path):
         assert daemon.gpu_fallback_marker.is_file()
         assert daemon.gpu_fallback_pending and not daemon.runtime.gpu
         daemon.context.patch_config.side_effect = None
+        daemon.context.patch_config.return_value = {"applied": True}
         await daemon._check_gpu_memory()
         assert daemon.gpu_fallback_marker.is_file()
         assert not daemon.gpu_fallback_pending
+
+    asyncio.run(run())
+
+
+def test_fallback_keeps_config_retry_pending_when_marker_creation_fails(
+    tmp_path, monkeypatch
+):
+    import cylibrarian.daemon as module
+
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.gpu_fallback_marker = tmp_path / ".gpu-cpu-fallback"
+        daemon.gpu_fallback_pending = False
+        daemon.gpu_check_lock = asyncio.Lock()
+        daemon.analysis_active = True
+        daemon.gpu_reserve_until = 0
+        daemon.gpu_reserve_mib = 4096
+        daemon.analysis_threads = daemon.analysis_idle_threads = 2
+        daemon._set_analysis_threads = Mock()
+        daemon._gpu_workload_state = AsyncMock(return_value=True)
+        daemon._gpu_free_mib = AsyncMock(return_value=1)
+        daemon._persist_cpu_fallback = AsyncMock()
+        daemon.runtime = SimpleNamespace(
+            gpu=True, gpu_reserve_mib=4096, close=AsyncMock()
+        )
+        daemon.tagger = SimpleNamespace(
+            first=SimpleNamespace(gpu=True), second=SimpleNamespace(gpu=True)
+        )
+        daemon.context = SimpleNamespace(notify=AsyncMock())
+        monkeypatch.setattr(module, "private_file", Mock(side_effect=OSError("failed")))
+        await daemon._check_gpu_memory()
+        assert daemon.gpu_fallback_pending
+        daemon._persist_cpu_fallback.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DaemonUnavailable("not ready"),
+        DaemonOperationError("not ready", code="unavailable"),
+        TimeoutError("not ready"),
+    ],
+)
+def test_fallback_retries_unavailable_bot_without_false_error(tmp_path, caplog, error):
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.gpu_fallback_marker = tmp_path / ".gpu-cpu-fallback"
+        daemon.gpu_fallback_pending = True
+        daemon.context = SimpleNamespace(patch_config=AsyncMock(side_effect=error))
+        await daemon._persist_cpu_fallback()
+        assert daemon.gpu_fallback_pending
+        assert not caplog.records
+        daemon.context.patch_config.side_effect = None
+        daemon.context.patch_config.return_value = {"applied": True}
+        await daemon._persist_cpu_fallback()
+        assert not daemon.gpu_fallback_pending
+
+    asyncio.run(run())
+
+
+def test_fallback_reports_prolonged_failure_once_while_pending(tmp_path, caplog):
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.gpu_fallback_marker = tmp_path / ".gpu-cpu-fallback"
+        daemon.gpu_fallback_pending = True
+        daemon._gpu_fallback_retry_since = time.monotonic() - 31
+        daemon.context = SimpleNamespace(
+            patch_config=AsyncMock(side_effect=DaemonUnavailable("not ready")),
+            request=AsyncMock(return_value={"accepted": True}),
+        )
+        await daemon._persist_cpu_fallback()
+        await daemon._persist_cpu_fallback()
+        assert len(caplog.records) == 1
+        daemon.context.request.assert_awaited_once()
+        assert daemon.context.request.await_args.kwargs["alert"]
+        daemon.context.patch_config.side_effect = None
+        daemon.context.patch_config.return_value = {"applied": True}
+        await daemon._persist_cpu_fallback()
+        daemon.context.request.assert_awaited_once()
+        assert not daemon.gpu_fallback_pending
+
+    asyncio.run(run())
+
+
+def test_fallback_drops_unsent_warning_if_retry_recovers(tmp_path):
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.gpu_fallback_marker = tmp_path / ".gpu-cpu-fallback"
+        daemon.gpu_fallback_pending = True
+        daemon._gpu_fallback_retry_since = time.monotonic() - 31
+        daemon.context = SimpleNamespace(
+            patch_config=AsyncMock(side_effect=DaemonUnavailable("not ready")),
+            request=AsyncMock(side_effect=DaemonUnavailable("not ready")),
+        )
+        await daemon._persist_cpu_fallback()
+        daemon.context.patch_config.side_effect = None
+        daemon.context.patch_config.return_value = {"applied": True}
+        await daemon._persist_cpu_fallback()
+        assert daemon.context.request.await_count == 1
+        assert not daemon.gpu_fallback_pending
+
+    asyncio.run(run())
+
+
+def test_fallback_keeps_retrying_without_acknowledgement(tmp_path, caplog):
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.gpu_fallback_marker = tmp_path / ".gpu-cpu-fallback"
+        daemon.gpu_fallback_pending = True
+        daemon.context = SimpleNamespace(
+            patch_config=AsyncMock(return_value={}),
+            request=AsyncMock(return_value={"accepted": True}),
+        )
+        await daemon._persist_cpu_fallback()
+        assert daemon.gpu_fallback_pending
+        assert len(caplog.records) == 1
+        assert caplog.records[0].exc_info is None
+        daemon.context.request.assert_awaited_once()
 
     asyncio.run(run())
 
