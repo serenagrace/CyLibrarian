@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import psycopg
 import pytest
 from cynthia.utils.config import Config
 from cynthia.utils.ipc import DaemonUnavailable
@@ -161,6 +162,112 @@ def test_existing_unowned_cluster_is_not_managed(daemon, tmp_path):
         asyncio.run(daemon.initialize())
     assert (data / "PG_VERSION").read_text() == "17"
     daemon._lock.close()
+
+
+def test_startup_recovers_postgres_shutdown_race(tmp_path, monkeypatch):
+    data = tmp_path / "postgres"
+    data.mkdir()
+    (data / "PG_VERSION").touch()
+    (data / ".canalave-owned").touch()
+    monkeypatch.setattr("cylibrarian.daemon.os.geteuid", lambda: 1000)
+    monkeypatch.setattr(
+        "cylibrarian.daemon.private_directory",
+        lambda path, *args: path.mkdir(mode=0o700, exist_ok=True),
+    )
+    monkeypatch.setattr("cylibrarian.daemon.shutil.which", lambda name: name)
+    store = SimpleNamespace(
+        root=tmp_path,
+        initialize=AsyncMock(side_effect=[psycopg.OperationalError("shutdown"), None]),
+    )
+    monkeypatch.setattr("cylibrarian.daemon.Store", lambda *args: store)
+    daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+    daemon.context = SimpleNamespace(
+        config=Config({"canalave": {"path": str(tmp_path)}})
+    )
+    statuses = iter([0, 0, 0, 3])
+    readiness = iter([1, 1, 2])
+    commands = []
+
+    async def command(*args, check=True):
+        commands.append(args)
+        if args[0] == "pg_isready":
+            return next(readiness)
+        if args[-1] == "status":
+            return next(statuses)
+        return 0
+
+    daemon._command = command
+    daemon._start_postgres = AsyncMock()
+    monkeypatch.setattr("cylibrarian.daemon.asyncio.sleep", AsyncMock())
+
+    async def run():
+        await daemon.initialize()
+        assert store.initialize.await_count == 2
+        daemon._start_postgres.assert_awaited_once()
+        await daemon.shutdown()
+        assert commands[-1][-1] == "stop"
+
+    asyncio.run(run())
+
+
+def test_startup_does_not_restart_ready_postgres_on_connection_error(
+    tmp_path, monkeypatch
+):
+    data = tmp_path / "postgres"
+    data.mkdir()
+    (data / "PG_VERSION").touch()
+    (data / ".canalave-owned").touch()
+    monkeypatch.setattr("cylibrarian.daemon.os.geteuid", lambda: 1000)
+    monkeypatch.setattr(
+        "cylibrarian.daemon.private_directory",
+        lambda path, *args: path.mkdir(mode=0o700, exist_ok=True),
+    )
+    monkeypatch.setattr("cylibrarian.daemon.shutil.which", lambda name: name)
+    store = SimpleNamespace(
+        root=tmp_path,
+        initialize=AsyncMock(side_effect=psycopg.OperationalError("authentication")),
+    )
+    monkeypatch.setattr("cylibrarian.daemon.Store", lambda *args: store)
+    daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+    daemon.context = SimpleNamespace(
+        config=Config({"canalave": {"path": str(tmp_path)}})
+    )
+    daemon._command = AsyncMock(return_value=0)
+    daemon._start_postgres = AsyncMock()
+
+    with pytest.raises(psycopg.OperationalError, match="authentication"):
+        asyncio.run(daemon.initialize())
+    daemon._start_postgres.assert_not_awaited()
+    assert daemon._lock.closed
+
+
+def test_postgres_recovery_waits_only_for_a_bounded_time(tmp_path, monkeypatch):
+    daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+    daemon.data = tmp_path / "postgres"
+    daemon._command = AsyncMock(return_value=0)
+    daemon._postgres_readiness = AsyncMock(return_value=1)
+    daemon._start_postgres = AsyncMock()
+
+    async def run():
+        clock = iter([0, 16])
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio.get_running_loop(), "time", lambda: next(clock))
+            with pytest.raises(RuntimeError, match="did not become ready or stop"):
+                await daemon._recover_postgres()
+
+    asyncio.run(run())
+    daemon._start_postgres.assert_not_awaited()
+
+
+def test_postgres_recovery_reuses_server_that_becomes_ready(tmp_path):
+    daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+    daemon.data = tmp_path / "postgres"
+    daemon._command = AsyncMock(return_value=0)
+    daemon._postgres_readiness = AsyncMock(return_value=0)
+    daemon._start_postgres = AsyncMock()
+
+    assert asyncio.run(daemon._recover_postgres()) is False
+    daemon._start_postgres.assert_not_awaited()
 
 
 @pytest.mark.parametrize("account", ["", "root", "canalave-no-such-user"])

@@ -122,7 +122,7 @@ appropriate.
 
 ## Local setup
 
-Install PostgreSQL server binaries (`initdb`, `pg_ctl`, and `postgres`) on the
+Install PostgreSQL binaries (`initdb`, `pg_ctl`, `pg_isready`, and `postgres`) on the
 host and make them available on Cynthia's `PATH`. A non-root Cynthia user must
 have write access to the archive path. If Cynthia runs as root, configure
 `canalave.postgres_user` as an existing non-root account with access to the

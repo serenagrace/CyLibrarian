@@ -13,6 +13,7 @@ import time
 import uuid
 from pathlib import Path
 
+import psycopg
 from cynthia.daemons.service import ServiceDaemon
 from cynthia.utils.ipc import IPCError
 
@@ -116,7 +117,7 @@ class LibrarianDaemon(ServiceDaemon):
         import fcntl
 
         fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for program in ("initdb", "pg_ctl"):
+        for program in ("initdb", "pg_ctl", "pg_isready"):
             if not shutil.which(program):
                 raise RuntimeError(f"PostgreSQL executable {program} is required")
         marker = self.data / ".canalave-owned"
@@ -146,46 +147,7 @@ class LibrarianDaemon(ServiceDaemon):
             raise RuntimeError(f"PostgreSQL status failed with exit code {status}")
         started = status != 0
         if started:
-            log_fd = private_file(self.root / "postgres.log", self.postgres_owner)
-            os.close(log_fd)
-            options = [
-                "-c",
-                "listen_addresses=",
-                "-c",
-                "port=5432",
-                "-c",
-                f"unix_socket_directories={self.socket}",
-                "-c",
-                "unix_socket_permissions=0700",
-            ]
-            if self.postgres_owner:
-                username = self.postgres_owner.pw_name.replace('"', '""')
-                self._write_postgres_config(
-                    "canalave-hba.conf", "local all all peer map=canalave\n"
-                )
-                self._write_postgres_config(
-                    "canalave-ident.conf",
-                    f'canalave root "{username}"\ncanalave "{username}" "{username}"\n',
-                )
-                options.extend(
-                    [
-                        "-c",
-                        f"hba_file={self.socket / 'canalave-hba.conf'}",
-                        "-c",
-                        f"ident_file={self.socket / 'canalave-ident.conf'}",
-                    ]
-                )
-            await self._command(
-                "pg_ctl",
-                "-D",
-                str(self.data),
-                "-l",
-                str(self.root / "postgres.log"),
-                "-o",
-                shlex.join(options),
-                "-w",
-                "start",
-            )
+            await self._start_postgres()
         try:
             self.store = Store(
                 self.root,
@@ -242,7 +204,15 @@ class LibrarianDaemon(ServiceDaemon):
             self.ingest_recovery_checked = False
             self.ingest_recovery_required = False
             self.coordination_warning = False
-            await self.store.initialize()
+            try:
+                await self.store.initialize()
+            except psycopg.OperationalError:
+                ready = await self._postgres_readiness()
+                if ready not in (1, 2):
+                    raise
+                logger.warning("PostgreSQL unavailable during startup; waiting for it")
+                started = await self._recover_postgres() or started
+                await self.store.initialize()
         except BaseException:
             if started:
                 await self._command(
@@ -257,6 +227,82 @@ class LibrarianDaemon(ServiceDaemon):
                 )
             self._lock.close()
             raise
+
+    async def _start_postgres(self):
+        log_fd = private_file(self.root / "postgres.log", self.postgres_owner)
+        os.close(log_fd)
+        options = [
+            "-c",
+            "listen_addresses=",
+            "-c",
+            "port=5432",
+            "-c",
+            f"unix_socket_directories={self.socket}",
+            "-c",
+            "unix_socket_permissions=0700",
+        ]
+        if self.postgres_owner:
+            username = self.postgres_owner.pw_name.replace('"', '""')
+            self._write_postgres_config(
+                "canalave-hba.conf", "local all all peer map=canalave\n"
+            )
+            self._write_postgres_config(
+                "canalave-ident.conf",
+                f'canalave root "{username}"\ncanalave "{username}" "{username}"\n',
+            )
+            options.extend(
+                [
+                    "-c",
+                    f"hba_file={self.socket / 'canalave-hba.conf'}",
+                    "-c",
+                    f"ident_file={self.socket / 'canalave-ident.conf'}",
+                ]
+            )
+        await self._command(
+            "pg_ctl",
+            "-D",
+            str(self.data),
+            "-l",
+            str(self.root / "postgres.log"),
+            "-o",
+            shlex.join(options),
+            "-w",
+            "start",
+        )
+
+    async def _postgres_readiness(self):
+        return await self._command(
+            "pg_isready",
+            "-h",
+            str(self.socket),
+            "-p",
+            "5432",
+            "-t",
+            "1",
+            check=False,
+        )
+
+    async def _recover_postgres(self):
+        deadline = asyncio.get_running_loop().time() + 15
+        while True:
+            status = await self._command(
+                "pg_ctl", "-D", str(self.data), "status", check=False
+            )
+            if status == 3:
+                await self._start_postgres()
+                return True
+            if status != 0:
+                raise RuntimeError(f"PostgreSQL status failed with exit code {status}")
+            ready = await self._postgres_readiness()
+            if ready == 0:
+                return False
+            if ready not in (1, 2):
+                raise RuntimeError(
+                    f"PostgreSQL readiness failed with exit code {ready}"
+                )
+            if asyncio.get_running_loop().time() >= deadline:
+                raise RuntimeError("PostgreSQL did not become ready or stop in time")
+            await asyncio.sleep(0.25)
 
     def _write_postgres_config(self, name, content):
         fd, path = tempfile.mkstemp(prefix=".canalave-", dir=self.socket)
