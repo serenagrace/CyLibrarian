@@ -6,6 +6,7 @@ __pycache__/
 env/
 build/
 dist/
+/tags
 .env
 .env.*
 canalave/
