@@ -463,6 +463,12 @@ def test_tagger_uses_only_installed_local_model():
             assert result["tags"][0]["name"] == "garden"
             assert requests[0]["stream"] is False
             assert (
+                "nsfw only for clearly sexually explicit content"
+                in requests[0]["prompt"]
+            )
+            assert "Violence, gore" in requests[0]["prompt"]
+            assert "non-sexual nudity alone are not nsfw" in requests[0]["prompt"]
+            assert (
                 "score"
                 not in requests[0]["format"]["properties"]["tags"]["items"][
                     "properties"

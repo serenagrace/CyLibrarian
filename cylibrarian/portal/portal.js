@@ -308,6 +308,16 @@ async function showItem(id) {
   identity.append(node("summary", "Metadata"), node("p", item.name), node("code", item.id));
   if (item.date) identity.append(node("p", `Date: ${item.date}`));
   target.append(identity);
+  if (item.kind === "file") {
+    target.append(button("Move to trash", async () => {
+      const result = await api("item-trash", {item_id: id, include_nsfw: includeNsfw()});
+      if (!result.found) throw new Error("Item could not be moved to Trash.");
+      target.replaceChildren();
+      history.pushState({}, "", browsePath());
+      panel("browse");
+      await browse();
+    }));
+  }
   if (item.content) target.append(node("pre", item.content));
   if (item.content_truncated) target.append(node("p", "Text preview truncated."));
   const tagSection = node("details");

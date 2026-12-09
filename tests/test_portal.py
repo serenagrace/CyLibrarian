@@ -1102,18 +1102,24 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
         pagination = {"enabled": False, "total": 60}
         review_suggestions = [{"id": 101, "suggestion": "garden"}]
         review_deleted = False
+        item_trashed = False
+        capture_page_trash = False
         trash_items = []
         calls = []
 
         async def request(daemon, operation, **kwargs):
-            nonlocal review_deleted
+            nonlocal review_deleted, item_trashed, capture_page_trash
             calls.append((operation, kwargs))
             if operation == "portal_list":
                 return {
-                    "items": [item],
+                    "items": [] if item_trashed else [item],
                     "more": pagination["enabled"]
                     and kwargs.get("offset", 0) + 30 < pagination["total"],
-                    "total": pagination["total"] if pagination["enabled"] else 1,
+                    "total": (
+                        pagination["total"]
+                        if pagination["enabled"]
+                        else (0 if item_trashed else 1)
+                    ),
                 }
             if operation == "portal_collections":
                 return {"collections": []}
@@ -1150,6 +1156,8 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 return {"found": True}
             if operation == "review_trash":
                 review_deleted = True
+                if capture_page_trash:
+                    item_trashed = True
                 trash_items.append({"id": item["id"], "name": item["name"]})
                 return {"found": True}
             if operation == "trash_list":
@@ -1843,6 +1851,49 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     raise AssertionError(
                                         "Video player did not request compatible playback"
                                     )
+                            item["name"] = "sample.png"
+                            await evaluate(
+                                "document.querySelector('[data-panel=\"browse\"]').click(); "
+                                "document.querySelector('#search-form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#results button') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Browse image did not reload")
+                            await evaluate(
+                                "document.querySelector('#results button').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#detail img') !== null && "
+                                    "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Move to trash')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Individual image page lacks Trash action"
+                                )
+                            calls.clear()
+                            capture_page_trash = True
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Move to trash').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#browse').hidden === false && document.querySelector('#results').textContent.includes('No items found.')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Image page did not move item to Trash"
+                                )
+                            assert any(op == "review_trash" for op, _ in calls)
                 finally:
                     browser.terminate()
                     try:
