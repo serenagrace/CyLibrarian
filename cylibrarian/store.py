@@ -997,8 +997,23 @@ class Store:
         query = query.strip()
         async with await self.connect() as conn:
             cur = await conn.execute(
-                """SELECT i.id, i.name, i.kind, i.classification, i.archived_at
-                   FROM items i WHERE (i.classification != 'nsfw' OR %s)
+                """SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
+                          a.status AS analysis_status, (a.error IS NOT NULL) AS retry_pending,
+                          ARRAY(SELECT DISTINCT t.name FROM item_tags it
+                                JOIN tags t ON t.id=it.tag_id
+                                WHERE it.item_id=i.id ORDER BY t.name LIMIT 10) AS tags,
+                          COALESCE((SELECT json_agg(json_build_object(
+                              'namespace', m.namespace, 'key', m.key,
+                              'value', left(m.value::text, 512),
+                              'truncated', length(m.value::text) > 512) ORDER BY m.id)
+                            FROM (SELECT id, namespace, key, value FROM metadata
+                                  WHERE item_id=i.id
+                                    AND namespace IN ('google_photos','image','video','ocr')
+                                  ORDER BY CASE namespace WHEN 'google_photos' THEN 0
+                                                           WHEN 'ocr' THEN 1 ELSE 2 END,
+                                           id LIMIT 3) m), '[]'::json) AS metadata
+                   FROM items i LEFT JOIN analysis_jobs a ON a.item_id=i.id
+                   WHERE (i.classification != 'nsfw' OR %s)
                    AND (%s = '' OR
                         to_tsvector('simple', coalesce(i.name,'') || ' ' || coalesce(i.content,''))
                             @@ plainto_tsquery('simple', %s)

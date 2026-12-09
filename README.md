@@ -135,9 +135,10 @@ enable this portal on a publicly reachable listener. Its LAN-only checks and
 password login are not a public-service security review.
 
 The portal browses and searches items, shows available metadata and originals,
-and supports tag, safety, and face review and ingest controls. Media previews
-remain hidden until revealed. Marked NSFW items are excluded unless selected;
-unclassified items may still contain explicit material. Original downloads,
+and supports tag, safety, and face review and ingest controls. Image previews
+display automatically; originals remain available to download. Marked NSFW
+items are excluded unless selected; the model can
+miss explicit material, including in analyzed items. Original downloads,
 OCR, metadata, and face crops are sensitive. Long text and metadata are shown
 as labeled excerpts; the stored originals and metadata are not truncated.
 

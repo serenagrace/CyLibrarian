@@ -19,7 +19,12 @@
       </form>
     </section>
     <div id="app" hidden>
-      <p class="notice">Unclassified items can contain explicit content. Media stays hidden until you open it.</p>
+      <p class="notice">Images display automatically and may contain explicit content, even after classification.</p>
+      <section aria-label="Ingest progress">
+        <h2>Ingest progress</h2>
+        <progress id="progress" max="1" value="0"></progress>
+        <p id="progress-label">Loading progress…</p>
+      </section>
       <label><input id="nsfw" type="checkbox"> Include items marked NSFW</label>
       <nav aria-label="Portal sections">
         <button data-panel="browse">Browse</button>

@@ -4,6 +4,8 @@ const $ = (id) => document.getElementById(id);
 let offset = 0;
 let reviewSeen = [];
 let faceSeen = [];
+let progressTimer = null;
+let lastProgress = null;
 
 function message(text) { $("message").textContent = text; }
 function node(tag, text) {
@@ -25,6 +27,9 @@ async function run(action) {
   }
 }
 function showLogin() {
+  clearInterval(progressTimer);
+  progressTimer = null;
+  lastProgress = null;
   $("app").hidden = true;
   $("logout").hidden = true;
   $("login").hidden = false;
@@ -50,17 +55,18 @@ async function api(path, body = {}) {
   return response.status === 204 ? null : response.json();
 }
 function includeNsfw() { return $("nsfw").checked; }
-function mediaUrl(id) {
-  return `/canalave/media/${encodeURIComponent(id)}?include_nsfw=${includeNsfw()}`;
+function mediaUrl(id, preview = false) {
+  return `/canalave/media/${encodeURIComponent(id)}?include_nsfw=${includeNsfw()}&preview=${preview}`;
 }
 function preview(container, base64) {
   if (!base64) return;
-  container.append(button("Reveal preview", () => {
-    const image = node("img");
-    image.alt = "Revealed preview";
-    image.src = `data:image/jpeg;base64,${base64}`;
-    container.append(image);
-  }));
+  const image = node("img");
+  image.alt = "Review preview";
+  image.src = `data:image/jpeg;base64,${base64}`;
+  container.append(image);
+}
+function imageType(name) {
+  return ["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif"].includes(name.toLowerCase().split(".").pop());
 }
 function panel(name) {
   for (const id of ["browse", "reviews", "faces", "ingest"]) $(id).hidden = id !== name;
@@ -81,6 +87,11 @@ $("login-form").addEventListener("submit", (event) => {
     $("logout").hidden = false;
     $("app").hidden = false;
     await browse();
+    await status();
+    clearInterval(progressTimer);
+    progressTimer = setInterval(() => status().catch((error) => {
+      if (error.status === 401) showLogin();
+    }), 15000);
   });
 });
 $("logout").addEventListener("click", () => run(async () => {
@@ -107,10 +118,31 @@ async function browse() {
   target.replaceChildren();
   if (!data.items.length) target.append(node("p", "No items found."));
   for (const item of data.items) {
-    const suffix = item.classification === "nsfw" ? " · NSFW" : "";
-    const entry = button(`${item.name} (${item.kind}${suffix})`, () => showItem(item.id));
-    entry.className = "item";
-    target.append(entry);
+    const card = node("article");
+    card.className = "item";
+    const open = button(item.name, () => showItem(item.id));
+    if (item.kind === "file" && item.archived_at && imageType(item.name)) {
+      const image = node("img");
+      image.alt = item.name;
+      image.loading = "lazy";
+      image.src = mediaUrl(item.id, true);
+      open.append(image);
+    }
+    card.append(open);
+    if (item.classification === "nsfw") card.append(node("p", "NSFW"));
+    if (item.analysis_status === "queued") {
+      card.append(node("p", item.retry_pending ? "Classification pending (retry scheduled)" : "Classification pending"));
+    }
+    card.append(node("p", item.tags.length ? `Tags: ${item.tags.join(", ")}` :
+      item.analysis_status === "queued" ? "No tags yet." : "No tags found."));
+    for (const entry of item.metadata) {
+      const data = node("pre", `${entry.namespace} / ${entry.key}: ${entry.value}${entry.truncated ? " … [truncated]" : ""}`);
+      data.className = "metadata";
+      card.append(data);
+    }
+    if (!item.metadata.length) card.append(node("p", "No metadata yet."));
+    else card.append(node("p", "Open for full details."));
+    target.append(card);
   }
   $("previous").disabled = offset === 0;
   $("next").disabled = !data.more;
@@ -133,17 +165,16 @@ async function showItem(id) {
   }
   if (item.metadata_more) target.append(node("p", "Additional metadata records are not shown."));
   if (item.kind === "file" && item.archived) {
-    target.append(button("Reveal media", () => {
-      const extension = item.name.toLowerCase().split(".").pop();
-      const type = ["jpg", "jpeg", "png", "gif", "webp"].includes(extension) ? "img"
-        : ["mp4", "m4v", "mov", "webm"].includes(extension) ? "video" : null;
-      if (!type) { message("This format must be downloaded to view."); return; }
+    const extension = item.name.toLowerCase().split(".").pop();
+    const type = imageType(item.name) ? "img"
+      : ["mp4", "m4v", "mov", "webm"].includes(extension) ? "video" : null;
+    if (type) {
       const media = node(type);
-      if (type === "img") media.alt = "Revealed original";
+      if (type === "img") media.alt = "Image preview";
       else { media.controls = true; media.preload = "metadata"; }
-      media.src = mediaUrl(item.id);
+      media.src = mediaUrl(item.id, type === "img");
       target.append(media);
-    }));
+    }
     const link = node("a", "Open or download original");
     link.href = mediaUrl(item.id);
     link.target = "_blank";
@@ -223,6 +254,29 @@ async function loadFace() {
 async function status() {
   const data = await api("status");
   $("status").textContent = JSON.stringify(data, null, 2);
+  const analysis = data.analysis || {};
+  const done = (analysis.complete || 0) + (analysis.skipped || 0);
+  const total = done + (analysis.queued || 0);
+  const importing = (data.jobs?.queued || 0) + (data.jobs?.processing || 0);
+  const state = data.state === "running" ? "" : ` (${data.state})`;
+  const progress = $("progress");
+  if (importing) {
+    progress.removeAttribute("value");
+    const active = (data.recent_jobs || []).find((job) => job.status === "processing");
+    const source = active ? `Current source: ${active.processed} files imported` : "Sources waiting or importing";
+    $("progress-label").textContent = `${source}; total unknown. Archive analysis: ${done}/${total}${state}.`;
+  } else if (total) {
+    progress.max = total;
+    progress.value = done;
+    $("progress-label").textContent = `Archive analysis: ${done}/${total} complete${state}.`;
+  } else {
+    progress.max = 1;
+    progress.value = 0;
+    $("progress-label").textContent = `No files queued (${data.state}).`;
+  }
+  const current = `${data.files_processed}:${done}:${total}`;
+  if (lastProgress !== null && current !== lastProgress && !$("browse").hidden) await browse();
+  lastProgress = current;
 }
 $("refresh-status").addEventListener("click", () => run(status));
 document.querySelectorAll("[data-ingest]").forEach((entry) => {

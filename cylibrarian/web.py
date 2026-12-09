@@ -18,8 +18,10 @@ from urllib.parse import urlsplit
 from cynthia.utils.ipc import IPCError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
+from PIL import Image
 
 from .portal_auth import load_credentials, verify_password
+from .tagger import image_preview
 
 PRIVATE_NETWORKS = tuple(
     ipaddress.ip_network(value)
@@ -120,6 +122,7 @@ def create_router(context):
     sessions = {}
     attempts = defaultdict(deque)
     hash_slots = asyncio.Semaphore(2)
+    preview_slots = asyncio.Semaphore(2)
     root = Path(context.config.get("canalave.path")).expanduser()
 
     async def proxy_check(request: Request):
@@ -286,6 +289,7 @@ def create_router(context):
         item_id: str,
         request: Request,
         include_nsfw: bool = False,
+        preview: bool = False,
         token=Depends(session_check),
     ):
         if not re.fullmatch(r"[0-9a-fA-F-]{36}", item_id):
@@ -309,6 +313,25 @@ def create_router(context):
                 raise HTTPException(404)
         except OSError:
             raise HTTPException(404) from None
+        if preview:
+            try:
+                with os.fdopen(fd, "rb") as file:
+                    async with preview_slots:
+                        result = await asyncio.to_thread(image_preview, file)
+            except (
+                OSError,
+                ValueError,
+                Image.DecompressionBombError,
+                Image.DecompressionBombWarning,
+            ):
+                raise HTTPException(404) from None
+            if result is None:
+                raise HTTPException(404)
+            return Response(
+                base64.b64decode(result[1]),
+                media_type="image/jpeg",
+                headers=SECURITY_HEADERS,
+            )
         start, end = 0, info.st_size - 1
         range_header = request.headers.get("range")
         if range_header:

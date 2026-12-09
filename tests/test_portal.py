@@ -111,16 +111,19 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
         try:
             data = io.BytesIO()
             Image.new("RGB", (20, 20), "blue").save(data, format="PNG")
+            heif = io.BytesIO()
+            Image.new("RGB", (20, 20), "blue").save(heif, format="HEIF")
 
-            async def submit(name, nsfw):
+            async def submit(name, nsfw, payload=None):
                 stage = await daemon.prepare_upload()
                 with open(stage["path"], "wb") as file:
-                    file.write(data.getvalue())
+                    file.write(payload if payload is not None else data.getvalue())
                 item = await daemon.submit("file", stage["token"], name, nsfw, {})
                 await daemon.store.process_next()
                 return item
 
             visible = await submit("visible.png", False)
+            pending = await submit("pending.heic", False, heif.getvalue())
             hidden = await submit("hidden.png", True)
             tagger = SimpleNamespace(
                 analyze=lambda *args: asyncio.sleep(
@@ -198,7 +201,18 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 all_items = (await client.post("/canalave/api/browse", json={})).json()[
                     "items"
                 ]
-                assert [row["id"] for row in all_items] == [visible["item_id"]]
+                by_id = {row["id"]: row for row in all_items}
+                assert set(by_id) == {visible["item_id"], pending["item_id"]}
+                assert by_id[visible["item_id"]]["analysis_status"] == "complete"
+                assert "garden" in by_id[visible["item_id"]]["tags"]
+                assert any(
+                    entry["namespace"] == "ocr"
+                    and entry["value"] == '"synthetic archive words"'
+                    for entry in by_id[visible["item_id"]]["metadata"]
+                )
+                assert by_id[pending["item_id"]]["analysis_status"] == "queued"
+                assert not by_id[pending["item_id"]]["tags"]
+                assert not by_id[pending["item_id"]]["metadata"]
                 detail = (
                     await client.post(
                         "/canalave/api/item", json={"item_id": visible["item_id"]}
@@ -220,6 +234,19 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 image = await client.get(f"/canalave/media/{visible['item_id']}")
                 assert image.content == data.getvalue()
                 assert image.headers["cache-control"] == "no-store"
+                for item in (visible, pending):
+                    thumbnail = await client.get(
+                        f"/canalave/media/{item['item_id']}?preview=true"
+                    )
+                    assert thumbnail.status_code == 200
+                    assert thumbnail.headers["content-type"] == "image/jpeg"
+                    with Image.open(io.BytesIO(thumbnail.content)) as preview:
+                        assert preview.format == "JPEG"
+                assert (
+                    await client.get(
+                        f"/canalave/media/{hidden['item_id']}?preview=true"
+                    )
+                ).status_code == 404
                 part = await client.get(
                     f"/canalave/media/{visible['item_id']}",
                     headers={"range": "bytes=0-9"},
@@ -351,6 +378,60 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
 
     async def run():
         origin = f"https://localhost:{tls_port}"
+        item = {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "sample.png",
+            "kind": "file",
+            "classification": "unknown",
+            "archived_at": True,
+            "analysis_status": "queued",
+            "retry_pending": False,
+            "tags": ["garden"],
+            "metadata": [
+                {
+                    "namespace": "image",
+                    "key": "width",
+                    "value": "20",
+                    "truncated": False,
+                }
+            ],
+        }
+        progress = {
+            "state": "running",
+            "jobs": {},
+            "files_processed": 1,
+            "analysis": {"queued": 1},
+        }
+
+        async def request(daemon, operation, **kwargs):
+            if operation == "portal_list":
+                return {"items": [item], "more": False}
+            if operation == "portal_item":
+                return {
+                    "found": True,
+                    **item,
+                    "archived": True,
+                    "content": "",
+                    "content_truncated": False,
+                    "metadata_more": False,
+                }
+            if operation == "ingest_status":
+                return progress
+            if operation == "review_item":
+                return {
+                    "found": True,
+                    "name": item["name"],
+                    "item_id": item["id"],
+                    "classification": "unknown",
+                    "preview": b"synthetic",
+                    "tags": [],
+                    "suggestions": [],
+                    "safety_pending": False,
+                }
+            if operation == "portal_blob":
+                return {"found": False}
+            raise AssertionError(f"Unexpected operation: {operation}")
+
         context = SimpleNamespace(
             config=Config(
                 {
@@ -362,9 +443,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                     }
                 }
             ),
-            request=lambda *args, **kwargs: asyncio.sleep(
-                0, result={"items": [], "more": False}
-            ),
+            request=request,
         )
         host = WebHost([upstream])
         host.register_exports("cylibrarian", ["cylibrarian.web:create_router"], context)
@@ -395,7 +474,10 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                 result = await client.post(
                     "/canalave/api/browse", json={}, headers={"Origin": origin}
                 )
-                assert result.status_code == 200 and result.json()["items"] == []
+                assert (
+                    result.status_code == 200
+                    and result.json()["items"][0]["id"] == item["id"]
+                )
             chromium = (
                 shutil.which("google-chrome")
                 or shutil.which("chromium")
@@ -479,7 +561,11 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                             for _ in range(100):
                                 if await evaluate(
                                     "!document.querySelector('#app').hidden && "
-                                    "document.querySelector('#results').textContent.includes('No items found.')"
+                                    "document.querySelector('#results img') !== null && "
+                                    "document.querySelector('#results').textContent.includes('garden') && "
+                                    "document.querySelector('#results').textContent.includes('image / width: 20') && "
+                                    "document.querySelector('#results').textContent.includes('Classification pending') && "
+                                    "document.querySelector('#progress-label').textContent.includes('0/1')"
                                 ):
                                     break
                                 await asyncio.sleep(0.1)
@@ -489,6 +575,50 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch):
                                 )
                                 raise AssertionError(
                                     f"Browser did not render archive: {state}"
+                                )
+                            await evaluate(
+                                "document.querySelector('#results button').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#detail img') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Original image was not displayed automatically"
+                                )
+                            await evaluate(
+                                "document.querySelector('#load-review').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#review img') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Review preview was not displayed automatically"
+                                )
+                            progress["jobs"] = {"processing": 1}
+                            progress["recent_jobs"] = [
+                                {"status": "processing", "processed": 3}
+                            ]
+                            await evaluate(
+                                "document.querySelector('#refresh-status').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "!document.querySelector('#progress').hasAttribute('value') && "
+                                    "document.querySelector('#progress-label').textContent.includes('3 files imported')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Unknown import total was not shown as indeterminate"
                                 )
                 finally:
                     browser.terminate()
