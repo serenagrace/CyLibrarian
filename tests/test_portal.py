@@ -389,6 +389,9 @@ def test_browse_dates_and_existing_image_backfill(daemon):
                 ("2024-03-04", "ingest"),
                 ("2023-02-03", "ingest"),
             ]
+            for item in result:
+                detail = await daemon.store.portal_item(item["id"])
+                assert detail["date"] == item["date"]
         finally:
             await daemon.shutdown()
 
@@ -414,10 +417,15 @@ def test_item_tag_controls_and_manual_face(daemon, tmp_path, monkeypatch):
             app=host._servers[8123].config.app, client=("192.168.20.5", 5000)
         )
         try:
-            data = io.BytesIO()
-            Image.new("RGB", (40, 40), "blue").save(data, format="PNG")
 
             async def submit(name, nsfw=False):
+                data = io.BytesIO()
+                color = {
+                    "first.png": "blue",
+                    "second.png": "green",
+                    "hidden.png": "red",
+                }[name]
+                Image.new("RGB", (40, 40), color).save(data, format="PNG")
                 stage = await daemon.prepare_upload()
                 with open(stage["path"], "wb") as file:
                     file.write(data.getvalue())
@@ -585,7 +593,9 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
 
             visible = await submit("visible.png", False)
             pending = await submit("pending.heic", False, heif.getvalue())
-            hidden = await submit("hidden.png", True)
+            hidden_data = io.BytesIO()
+            Image.new("RGB", (20, 20), "red").save(hidden_data, format="PNG")
+            hidden = await submit("hidden.png", True, hidden_data.getvalue())
             tagger = SimpleNamespace(
                 analyze=lambda *args: asyncio.sleep(
                     0,
@@ -733,7 +743,7 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                     await client.get(
                         f"/canalave/media/{hidden['item_id']}?include_nsfw=true"
                     )
-                ).content == data.getvalue()
+                ).content == hidden_data.getvalue()
                 review = (
                     await client.post("/canalave/api/review", json={"excluded": []})
                 ).json()
@@ -872,7 +882,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             "analysis_status": "queued",
             "retry_pending": False,
             "date": "2024-03-04",
-            "date_source": "ingest",
+            "date_source": "capture",
             "tags": ["garden"],
             "tag_counts": {"garden": 2},
             "tag_scores": {"garden": 0.73, "orchid": 0.35},
@@ -1183,6 +1193,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "Original image was not displayed automatically"
                                 )
                             assert await evaluate(
+                                "document.querySelector('#detail a[target=\"_blank\"]') !== null && "
+                                "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Find similar photos') && "
+                                "document.querySelector('#message').hidden"
+                            ), await evaluate(
+                                "document.querySelector('#message').textContent"
+                            )
+                            assert await evaluate(
                                 "location.pathname.endsWith('/item/' + "
                                 + json.dumps(item["id"])
                                 + ") && "
@@ -1200,7 +1217,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             assert await evaluate(
                                 "document.querySelector('#detail .tag-section').open && "
                                 "document.querySelector('#detail .tag-section').contains(document.querySelector('[aria-label=\"New tag\"]')) && "
-                                "!document.querySelector('#detail .tag-section').contains(document.querySelector('.metadata'))"
+                                "!document.querySelector('#detail .tag-section').contains(document.querySelector('.metadata')) && "
+                                "!document.querySelector('#detail details').open && "
+                                "document.querySelector('#detail details summary').textContent === 'Metadata' && "
+                                "document.querySelector('#detail details').textContent.includes('sample.png') && "
+                                "document.querySelector('#detail details').textContent.includes('Date: 2024-03-04') && "
+                                "document.querySelector('#detail details').contains(document.querySelector('.metadata')) && "
+                                "document.querySelector('#detail h3') === null"
                             )
                             await evaluate(
                                 "document.querySelector('#detail .tag-section summary').click()"

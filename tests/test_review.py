@@ -312,7 +312,8 @@ def test_face_review_matching_correction_and_restart(daemon, tmp_path):
 
         async def submit_image(name, nsfw=False):
             image = io.BytesIO()
-            Image.new("RGB", (50, 50), "blue").save(image, format="PNG")
+            color = {"first": "blue", "uncertain": "green", "second": "red"}[name]
+            Image.new("RGB", (50, 50), color).save(image, format="PNG")
             stage = await daemon.prepare_upload()
             with open(stage["path"], "wb") as file:
                 file.write(image.getvalue())

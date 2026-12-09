@@ -293,6 +293,19 @@ def test_web_jobs_retry_atomically_and_deduplicate(daemon, monkeypatch):
                     (failing["job_id"],),
                 )
                 assert (await result.fetchone())["n"] == 0
+            monkeypatch.setattr(daemon.store, "_add_tags", original_add)
+            assert (await daemon.ingest_retry(failing["job_id"]))["found"]
+            await daemon.store.process_next()
+            assert (await daemon.job_status(failing["job_id"]))["status"] == "complete"
+            assert {
+                item["id"]
+                for item in (await daemon.store.portal_list(include_nsfw=True))["items"]
+            } == {item["id"] for item in items}
+            updated = await daemon.store.portal_item(items[0]["id"], True)
+            assert set(updated["source_links"]) == {
+                "https://www.pixiv.net/artworks/123",
+                "https://www.pixiv.net/artworks/456",
+            }
         finally:
             await daemon.shutdown()
 

@@ -28,6 +28,28 @@ from .web_ingest import Client, IngestError, describe, source_url
 
 logger = logging.getLogger(__name__)
 
+ITEM_DATES = """LEFT JOIN LATERAL (
+    SELECT
+      (SELECT to_char(to_timestamp((m.value->'photoTakenTime'->>'timestamp')::numeric)
+                     AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+       FROM metadata m WHERE m.item_id=i.id AND m.namespace='google_photos'
+         AND CASE WHEN m.value->'photoTakenTime'->>'timestamp' ~ '^[0-9]{1,12}$'
+           THEN (m.value->'photoTakenTime'->>'timestamp')::numeric
+             BETWEEN 0 AND 253402300799 ELSE false END
+       ORDER BY m.id LIMIT 1) AS taken,
+      (SELECT m.value #>> '{}' FROM metadata m
+       WHERE m.item_id=i.id AND m.namespace='image' AND m.key='capture_date'
+         AND jsonb_typeof(m.value)='string'
+       ORDER BY m.id LIMIT 1) AS exif,
+      (SELECT to_char(to_timestamp((s.metadata->'member'->>'mtime')::numeric)
+                     AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+       FROM sources s WHERE s.item_id=i.id
+         AND CASE WHEN s.metadata->'member'->>'mtime' ~ '^[0-9]{1,12}([.][0-9]{1,6})?$'
+           THEN (s.metadata->'member'->>'mtime')::numeric
+             BETWEEN 0 AND 253402300799 ELSE false END
+       ORDER BY s.imported_at LIMIT 1) AS file_date
+) d ON true"""
+
 SEARCH_VECTOR = """(
     to_tsvector('simple', coalesce(i.name, '') || ' ' || coalesce(i.content, ''))
     || to_tsvector('simple', coalesce((
@@ -134,6 +156,7 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
 CREATE INDEX IF NOT EXISTS items_search_idx ON items USING gin
     (to_tsvector('simple', coalesce(name, '') || ' ' || coalesce(content, '')));
 CREATE INDEX IF NOT EXISTS items_classification_idx ON items (classification);
+CREATE INDEX IF NOT EXISTS items_file_sha_idx ON items (sha256) WHERE kind='file';
 CREATE INDEX IF NOT EXISTS sources_item_idx ON sources (item_id);
 CREATE INDEX IF NOT EXISTS metadata_item_idx ON metadata (item_id);
 CREATE INDEX IF NOT EXISTS metadata_source_idx ON metadata (namespace, source);
@@ -224,6 +247,25 @@ CREATE TABLE IF NOT EXISTS inbox_entries (
     PRIMARY KEY (job_id, ordinal)
 );
 CREATE INDEX IF NOT EXISTS inbox_entries_path_idx ON inbox_entries (parent, basename);
+CREATE INDEX IF NOT EXISTS inbox_entries_item_idx ON inbox_entries (item_id);
+CREATE TABLE IF NOT EXISTS inbox_metadata (
+    job_id uuid NOT NULL REFERENCES inbox_jobs(id),
+    ordinal bigint NOT NULL,
+    id uuid NOT NULL UNIQUE,
+    path text NOT NULL,
+    parent text NOT NULL,
+    basename text NOT NULL,
+    sha256 text NOT NULL,
+    sidecar jsonb,
+    PRIMARY KEY (job_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS inbox_metadata_path_idx ON inbox_metadata (parent, basename);
+CREATE TABLE IF NOT EXISTS item_cleanup_backups (
+    item_id uuid PRIMARY KEY,
+    target_id uuid,
+    snapshot jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS analysis_metrics (
     item_id uuid PRIMARY KEY REFERENCES items(id),
     kind text NOT NULL,
@@ -302,6 +344,14 @@ class Store:
             await conn.execute(
                 "ALTER TABLE review_queue ADD COLUMN IF NOT EXISTS confidence real CHECK (confidence BETWEEN 0 AND 1)"
             )
+            await self._migrate_inbox_metadata(conn)
+            cursor = await conn.execute(
+                """SELECT (array_agg(id ORDER BY created_at,id))[1] AS id
+                   FROM items WHERE kind='file' AND sha256 IS NOT NULL
+                   GROUP BY sha256 HAVING count(*)>1"""
+            )
+            for row in await cursor.fetchall():
+                await self._deduplicate_file(conn, row["id"])
             await self._normalize_existing_tags(conn)
             await self._convert_nsfw_tags(conn)
             await self._cleanup_pending_tag_reviews(conn)
@@ -326,6 +376,189 @@ class Store:
                    SELECT id, 'queued' FROM items
                    WHERE archived_at IS NOT NULL AND kind IN ('text', 'file')
                    ON CONFLICT DO NOTHING""")
+
+    async def _backup_item(self, conn, item_id, target_id=None):
+        tables = (
+            "sources",
+            "metadata",
+            "item_tags",
+            "review_queue",
+            "collection_items",
+            "analysis_jobs",
+            "analysis_metrics",
+            "image_fingerprints",
+            "faces",
+            "inbox_entries",
+            "ingest_jobs",
+            "web_ingest_entries",
+        )
+        relations = ",".join(
+            f"'{table}',coalesce((SELECT jsonb_agg(to_jsonb(r)) FROM {table} r "
+            "WHERE r.item_id=i.id),'[]'::jsonb)"
+            for table in tables
+        )
+        await conn.execute(
+            f"""INSERT INTO item_cleanup_backups (item_id,target_id,snapshot)
+                SELECT id,%s,jsonb_build_object('item',to_jsonb(i),{relations})
+                FROM items i WHERE id=%s ON CONFLICT DO NOTHING""",
+            (target_id, item_id),
+        )
+
+    async def _delete_item(self, conn, item_id):
+        for table in (
+            "sources",
+            "metadata",
+            "item_tags",
+            "review_queue",
+            "collection_items",
+            "analysis_jobs",
+            "analysis_metrics",
+            "image_fingerprints",
+            "faces",
+        ):
+            await conn.execute(f"DELETE FROM {table} WHERE item_id=%s", (item_id,))
+        await conn.execute("DELETE FROM items WHERE id=%s", (item_id,))
+
+    async def _migrate_inbox_metadata(self, conn):
+        cursor = await conn.execute(
+            """SELECT DISTINCT i.id FROM inbox_entries e JOIN items i ON i.id=e.item_id
+               WHERE right(lower(e.basename),5)='.json'"""
+        )
+        ids = [row["id"] for row in await cursor.fetchall()]
+        for item_id in ids:
+            await self._backup_item(conn, item_id)
+        await conn.execute(
+            """INSERT INTO inbox_metadata (job_id,ordinal,id,path,parent,basename,sha256,sidecar)
+               SELECT e.job_id,e.ordinal,e.item_id,e.path,e.parent,e.basename,i.sha256,e.sidecar
+               FROM inbox_entries e JOIN items i ON i.id=e.item_id
+               WHERE right(lower(e.basename),5)='.json'
+               ON CONFLICT (job_id,ordinal) DO NOTHING"""
+        )
+        await conn.execute("""DELETE FROM inbox_entries e USING inbox_metadata m
+               WHERE e.job_id=m.job_id AND e.ordinal=m.ordinal AND e.item_id=m.id""")
+        for item_id in ids:
+            await self._delete_item(conn, item_id)
+
+    async def _deduplicate_file(self, conn, item_id):
+        cursor = await conn.execute(
+            "SELECT sha256 FROM items WHERE id=%s AND kind='file'", (item_id,)
+        )
+        item = await cursor.fetchone()
+        if not item or not item["sha256"]:
+            return item_id
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (item["sha256"],)
+        )
+        cursor = await conn.execute(
+            """SELECT id,size_bytes FROM items WHERE kind='file' AND sha256=%s
+               ORDER BY created_at,id FOR UPDATE""",
+            (item["sha256"],),
+        )
+        matches = await cursor.fetchall()
+        target = matches[0]["id"]
+        if len(matches) == 1:
+            return target
+        if len({row["size_bytes"] for row in matches}) != 1:
+            raise ValueError("Identical file digests have inconsistent sizes")
+        await self._backup_item(conn, target)
+        for duplicate in matches[1:]:
+            original = duplicate["id"]
+            await self._backup_item(conn, original, target)
+            for table in (
+                "sources",
+                "metadata",
+                "ingest_jobs",
+                "inbox_entries",
+                "web_ingest_entries",
+            ):
+                await conn.execute(
+                    f"UPDATE {table} SET item_id=%s WHERE item_id=%s",
+                    (target, original),
+                )
+            await conn.execute(
+                """INSERT INTO item_tags (item_id,tag_id,source,confidence)
+                   SELECT %s,tag_id,source,confidence FROM item_tags WHERE item_id=%s
+                   ON CONFLICT (item_id,tag_id,source) DO UPDATE
+                   SET confidence=greatest(item_tags.confidence,excluded.confidence)""",
+                (target, original),
+            )
+            await conn.execute(
+                """INSERT INTO collection_items (collection_id,item_id,added_at)
+                   SELECT collection_id,%s,added_at FROM collection_items WHERE item_id=%s
+                   ON CONFLICT (collection_id,item_id) DO UPDATE
+                   SET added_at=least(collection_items.added_at,excluded.added_at)""",
+                (target, original),
+            )
+            await conn.execute(
+                """INSERT INTO review_queue (item_id,kind,suggestion,source,status,created_at,confidence)
+                   SELECT %s,kind,suggestion,source,status,created_at,confidence
+                   FROM review_queue WHERE item_id=%s
+                   ON CONFLICT (item_id,kind,suggestion,source) DO UPDATE
+                   SET status=CASE
+                         WHEN review_queue.status='rejected' OR excluded.status='rejected' THEN 'rejected'
+                         WHEN review_queue.status='accepted' OR excluded.status='accepted' THEN 'accepted'
+                         ELSE 'pending' END,
+                       created_at=least(review_queue.created_at,excluded.created_at),
+                       confidence=greatest(review_queue.confidence,excluded.confidence)""",
+                (target, original),
+            )
+            await conn.execute(
+                """INSERT INTO analysis_jobs
+                     (item_id,status,next_attempt_at,error,model,safety,reviewed_nsfw,updated_at)
+                   SELECT %s,status,next_attempt_at,error,model,safety,reviewed_nsfw,updated_at
+                   FROM analysis_jobs WHERE item_id=%s
+                   ON CONFLICT (item_id) DO UPDATE
+                   SET status=CASE
+                         WHEN analysis_jobs.status='complete' OR excluded.status='complete' THEN 'complete'
+                         WHEN analysis_jobs.status='queued' OR excluded.status='queued' THEN 'queued'
+                         ELSE 'skipped' END,
+                       next_attempt_at=least(analysis_jobs.next_attempt_at,excluded.next_attempt_at),
+                       error=CASE WHEN analysis_jobs.status='complete' OR excluded.status='complete'
+                                  THEN NULL ELSE coalesce(analysis_jobs.error,excluded.error) END,
+                       model=coalesce(analysis_jobs.model,excluded.model),
+                       safety=CASE
+                         WHEN analysis_jobs.safety='nsfw' OR excluded.safety='nsfw' THEN 'nsfw'
+                         WHEN analysis_jobs.safety='uncertain' OR excluded.safety='uncertain' THEN 'uncertain'
+                         ELSE coalesce(analysis_jobs.safety,excluded.safety) END,
+                       updated_at=greatest(analysis_jobs.updated_at,excluded.updated_at),
+                       reviewed_nsfw=CASE
+                         WHEN analysis_jobs.reviewed_nsfw=true OR excluded.reviewed_nsfw=true THEN true
+                         WHEN analysis_jobs.reviewed_nsfw=false OR excluded.reviewed_nsfw=false THEN false END""",
+                (target, original),
+            )
+            await conn.execute(
+                """UPDATE items target SET classification=CASE
+                     WHEN target.classification='nsfw' OR original.classification='nsfw'
+                     THEN 'nsfw' ELSE target.classification END,
+                     archived_at=least(target.archived_at,original.archived_at)
+                   FROM items original WHERE target.id=%s AND original.id=%s""",
+                (target, original),
+            )
+            for table, columns in (
+                ("image_fingerprints", "dhash"),
+                ("analysis_metrics", "kind,duration_seconds,completed_at"),
+            ):
+                await conn.execute(
+                    f"""INSERT INTO {table} (item_id,{columns})
+                        SELECT %s,{columns} FROM {table} WHERE item_id=%s
+                        ON CONFLICT DO NOTHING""",
+                    (target, original),
+                )
+            await conn.execute(
+                """UPDATE faces SET item_id=%s,ordinal=ordinal+
+                     (SELECT coalesce(max(ordinal),-1)+1 FROM faces WHERE item_id=%s)
+                   WHERE item_id=%s""",
+                (target, target, original),
+            )
+            await self._delete_item(conn, original)
+        await conn.execute(
+            """DELETE FROM item_tags it USING tags t,review_queue r
+               WHERE it.item_id=%s AND it.tag_id=t.id AND r.item_id=it.item_id
+                 AND r.kind='tag' AND r.source='user' AND r.status='rejected'
+                 AND r.suggestion=t.name""",
+            (target,),
+        )
+        return target
 
     async def _normalize_existing_tags(self, conn):
         cursor = await conn.execute("""SELECT name FROM tags UNION
@@ -595,6 +828,8 @@ class Store:
                 "ON CONFLICT DO NOTHING",
                 (job["item_id"],),
             )
+            if job["kind"] == "file":
+                await self._deduplicate_file(conn, job["item_id"])
         if job["kind"] == "file":
             (self.root / "staging" / job["staging_name"]).unlink(missing_ok=True)
 
@@ -728,6 +963,7 @@ class Store:
                             ),
                         ),
                     )
+                    item_id = await self._deduplicate_file(conn, item_id)
                     await conn.execute(
                         """INSERT INTO sources (id,item_id,kind,reference,metadata)
                            VALUES (%s,%s,%s,%s,%s::jsonb)""",
@@ -740,7 +976,7 @@ class Store:
                         ),
                     )
                     await conn.execute(
-                        "INSERT INTO analysis_jobs (item_id,status) VALUES (%s,'queued')",
+                        "INSERT INTO analysis_jobs (item_id,status) VALUES (%s,'queued') ON CONFLICT DO NOTHING",
                         (item_id,),
                     )
                 for key, value in {"source_url": post["url"], **metadata}.items():
@@ -1780,27 +2016,7 @@ class Store:
                                                            WHEN 'ocr' THEN 1 ELSE 2 END,
                                            id LIMIT 3) m), '[]'::json) AS metadata
                    FROM items i LEFT JOIN analysis_jobs a ON a.item_id=i.id
-                   LEFT JOIN LATERAL (
-                     SELECT
-                       (SELECT to_char(to_timestamp((m.value->'photoTakenTime'->>'timestamp')::numeric)
-                                      AT TIME ZONE 'UTC', 'YYYY-MM-DD')
-                        FROM metadata m WHERE m.item_id=i.id AND m.namespace='google_photos'
-                          AND CASE WHEN m.value->'photoTakenTime'->>'timestamp' ~ '^[0-9]{{1,12}}$'
-                            THEN (m.value->'photoTakenTime'->>'timestamp')::numeric
-                              BETWEEN 0 AND 253402300799 ELSE false END
-                        ORDER BY m.id LIMIT 1) AS taken,
-                       (SELECT m.value #>> '{{}}' FROM metadata m
-                        WHERE m.item_id=i.id AND m.namespace='image' AND m.key='capture_date'
-                          AND jsonb_typeof(m.value)='string'
-                        ORDER BY m.id LIMIT 1) AS exif,
-                       (SELECT to_char(to_timestamp((s.metadata->'member'->>'mtime')::numeric)
-                                      AT TIME ZONE 'UTC', 'YYYY-MM-DD')
-                        FROM sources s WHERE s.item_id=i.id
-                          AND CASE WHEN s.metadata->'member'->>'mtime' ~ '^[0-9]{{1,12}}([.][0-9]{{1,6}})?$'
-                            THEN (s.metadata->'member'->>'mtime')::numeric
-                              BETWEEN 0 AND 253402300799 ELSE false END
-                        ORDER BY s.imported_at LIMIT 1) AS file_date
-                   ) d ON true
+                   {ITEM_DATES}
                    WHERE (i.classification != 'nsfw' OR %s)
                    AND (NOT %s OR i.classification = 'nsfw')
                    AND (%s::uuid IS NULL OR EXISTS (
@@ -1846,8 +2062,11 @@ class Store:
             raise ValueError("Invalid portal filter")
         async with await self.connect() as conn:
             cur = await conn.execute(
-                """SELECT id, name, kind, content, sha256, size_bytes, classification,
-                          archived_at FROM items
+                f"""SELECT id, name, kind, content, sha256, size_bytes, classification,
+                          archived_at,
+                          COALESCE(d.taken,d.exif,d.file_date,
+                            to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD')) AS date
+                   FROM items i {ITEM_DATES}
                    WHERE id=%s AND (classification != 'nsfw' OR %s)
                      AND (NOT %s OR classification='nsfw')""",
                 (item_id, include_nsfw, nsfw_only),
@@ -2013,6 +2232,7 @@ class Store:
             "size_bytes": item["size_bytes"],
             "classification": item["classification"],
             "archived": bool(item["archived_at"]),
+            "date": item["date"],
             "tags": tags,
             "tag_counts": {row["name"]: row["other_count"] for row in tag_rows},
             "pending_tags": pending_tags,

@@ -147,12 +147,14 @@ class Inbox:
             )
             jobs = {row["status"]: row["count"] for row in await cur.fetchall()}
             cur = await conn.execute("""SELECT j.id, j.name, j.status, j.error,
-                          (SELECT count(*) FROM inbox_entries e WHERE e.job_id=j.id) AS processed
+                          ((SELECT count(*) FROM inbox_entries e WHERE e.job_id=j.id)
+                           + (SELECT count(*) FROM inbox_metadata m WHERE m.job_id=j.id)) AS processed
                    FROM inbox_jobs j ORDER BY j.created_at DESC LIMIT 5""")
             recent_jobs = await cur.fetchall()
             for job in recent_jobs:
                 job["id"] = str(job["id"])
-            cur = await conn.execute("SELECT count(*) AS count FROM inbox_entries")
+            cur = await conn.execute("""SELECT (SELECT count(*) FROM inbox_entries)
+                          + (SELECT count(*) FROM inbox_metadata) AS count""")
             processed = (await cur.fetchone())["count"]
             cur = await conn.execute(
                 "SELECT status, count(*) AS count FROM analysis_jobs GROUP BY status"
@@ -215,7 +217,9 @@ class Inbox:
                 (job["id"],),
             )
             cur = await conn.execute(
-                "SELECT ordinal FROM inbox_entries WHERE job_id=%s", (job["id"],)
+                """SELECT ordinal FROM inbox_entries WHERE job_id=%s
+                   UNION ALL SELECT ordinal FROM inbox_metadata WHERE job_id=%s""",
+                (job["id"], job["id"]),
             )
             processed = {row["ordinal"] for row in await cur.fetchall()}
         path = self.inbox / job["name"]
@@ -372,11 +376,32 @@ class Inbox:
             raise ValueError("Existing archived blob does not match")
         item_id, source_id = uuid.uuid4(), uuid.uuid4()
         async with await self.store.connect() as conn:
+            if path.suffix.lower() == ".json":
+                await conn.execute(
+                    """INSERT INTO inbox_metadata
+                         (job_id,ordinal,id,path,parent,basename,sha256,sidecar)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb)""",
+                    (
+                        job["id"],
+                        ordinal,
+                        item_id,
+                        name,
+                        str(path.parent),
+                        path.name,
+                        digest,
+                        json.dumps(sidecar) if sidecar is not None else None,
+                    ),
+                )
+                await self._associate_sidecars(
+                    conn, str(path.parent), path.name, sidecar
+                )
+                return
             await conn.execute(
                 """INSERT INTO items (id,kind,name,sha256,size_bytes,classification,archived_at)
                    VALUES (%s,'file',%s,%s,%s,'unknown',now())""",
                 (item_id, path.name, digest, size),
             )
+            item_id = await self.store._deduplicate_file(conn, item_id)
             await conn.execute(
                 """INSERT INTO sources (id,item_id,kind,reference,metadata)
                    VALUES (%s,%s,'inbox',%s,%s::jsonb)""",
@@ -412,7 +437,7 @@ class Inbox:
                 else "skipped"
             )
             await conn.execute(
-                "INSERT INTO analysis_jobs (item_id,status) VALUES (%s,%s)",
+                "INSERT INTO analysis_jobs (item_id,status) VALUES (%s,%s) ON CONFLICT DO NOTHING",
                 (item_id, status),
             )
             await self._associate_sidecars(conn, str(path.parent), path.name, sidecar)
@@ -420,7 +445,7 @@ class Inbox:
     async def _associate_sidecars(self, conn, parent, basename, sidecar):
         title = sidecar["title"] if sidecar else basename
         cur = await conn.execute(
-            """SELECT e.item_id, e.basename, e.sidecar FROM inbox_entries e
+            """SELECT e.id AS item_id, e.basename, e.sidecar FROM inbox_metadata e
                WHERE e.parent=%s AND e.sidecar IS NOT NULL
                  AND (e.sidecar->>'title'=%s OR e.basename=%s
                       OR e.basename=%s OR e.basename=%s)""",
@@ -453,7 +478,7 @@ class Inbox:
                 if not name:
                     continue
                 cur = await conn.execute(
-                    """SELECT e.item_id, i.sha256 FROM inbox_entries e JOIN items i ON i.id=e.item_id
+                    """SELECT DISTINCT e.item_id, i.sha256 FROM inbox_entries e JOIN items i ON i.id=e.item_id
                        WHERE e.parent=%s AND e.basename=%s AND e.sidecar IS NULL""",
                     (parent, name),
                 )

@@ -178,11 +178,13 @@ items are excluded unless selected; the model can
 miss explicit material, including in analyzed items. Original downloads,
 OCR, metadata, and face crops are sensitive. Long text and metadata are shown
 as labeled excerpts; the stored originals and metadata are not truncated.
-Browse groups items by date, using Google Photos capture time, then EXIF
+Browse orders items by date, using Google Photos capture time, then EXIF
 original capture date, then the source file's modification time. File dates
-are labeled and may not be capture dates. Google Photos and file timestamps
+may not be capture dates. Filenames, dates, and extended metadata appear only
+inside each item's collapsed Metadata section, not as Browse headings.
+Google Photos and file timestamps
 use UTC dates; EXIF dates use the camera's recorded date. Items without a
-usable date use their ingest date and appear last without a date heading.
+usable date use their ingest date and appear last.
 Archived images receive EXIF dates
 gradually while ingest is running. Search matches words across names, text,
 tags, OCR, Google Photos metadata, and named people. OCR storage removes
@@ -286,10 +288,20 @@ Successfully imported sources move to `ingest-sources/`. They are deleted
 automatically after 30 days from successful import or last modification,
 whichever is later, if identity and checksum still match. Failed or changed
 sources are retained. The deletion check is best effort, not a substitute for
-backups. Metadata sidecars are retained as blobs; unambiguous exact
-same-directory sidecar-filename or title matches are attached to photos,
+backups. Inbox JSON files are retained internally but are not shown as archive
+items in Browse, search, or review. They have internal ingestion records rather
+than archive items. Existing inbox JSON items migrate automatically on startup.
+Metadata sidecars are retained as blobs; unambiguous exact same-directory
+sidecar-filename or title matches are attached to photos,
 including across archives.
 Ambiguous or renamed sidecars may remain unmatched.
+
+Exact-byte duplicate files share one archive item, including across Takeout
+archives, uploads, and supported URL imports. Sources, metadata, tags, and
+collection membership are retained. Startup also merges existing duplicates;
+NSFW classifications and explicit tag rejections take precedence when they
+conflict. Cleanup snapshots are stored in `item_cleanup_backups`; restoring them
+requires manual database recovery. Original blobs are not deleted.
 
 Pause and stop take effect between archive members or model calls, not
 immediately. Both states persist across restart and require explicit resume.

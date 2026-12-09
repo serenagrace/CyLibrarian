@@ -5,7 +5,9 @@ import os
 import tarfile
 import time
 import uuid
+from pathlib import Path
 
+import pytest
 from test_canalave import daemon
 
 from cylibrarian.inbox import Inbox
@@ -84,6 +86,349 @@ def test_split_takeout_metadata_and_restart(daemon, monkeypatch):
                 )
                 assert (await cur.fetchone())["count"] == 1
             assert len((await daemon.search("synthetic holiday"))["items"]) == 1
+            assert [
+                item["name"] for item in (await daemon.store.portal_list())["items"]
+            ] == ["photo.jpg"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_inbox_json_stays_internal_while_sidecars_wait_for_media(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            folder = daemon.root / "ingest-inbox"
+            sidecar = {
+                "title": "photo.jpg",
+                "description": "synthetic holiday",
+                "photoTakenTime": {"timestamp": "100000"},
+            }
+            archive(
+                folder / "metadata.tgz",
+                [
+                    ("album/photo.jpg.json", json.dumps(sidecar).encode()),
+                    ("album/metadata.JSON", b'{"title": "album"}'),
+                    ("album/broken.json", b"invalid json"),
+                    *[(f"album/metadata-{number}.json", b"{}") for number in range(32)],
+                ],
+            )
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT id,sha256 FROM inbox_metadata ORDER BY ordinal"
+                )
+                internal = await cursor.fetchall()
+                cursor = await conn.execute("SELECT count(*) AS count FROM items")
+                assert (await cursor.fetchone())["count"] == 0
+            assert len(internal) == 35
+            for item in internal:
+                digest = item["sha256"]
+                assert (daemon.root / "blobs" / digest[:2] / digest).is_file()
+            item_id = str(internal[0]["id"])
+            await daemon.store.portal_collection_create("Synthetic")
+            assert await daemon.store.portal_list() == {"items": [], "more": False}
+            assert (await daemon.search("photo"))["items"] == []
+            assert (await daemon.store.portal_item(item_id)) == {"found": False}
+            assert (await daemon.store.portal_blob(item_id)) == {"found": False}
+            assert (await daemon.store.review_item(item_id)) == {"found": False}
+            assert (await daemon.store.review_queue())["items"] == []
+            assert (await daemon.store.portal_tags())["tags"] == []
+            assert (await daemon.store.portal_collections())["collections"][0][
+                "item_count"
+            ] == 0
+
+            archive(folder / "media.tgz", [("album/photo.jpg", b"synthetic-image")])
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            page = await daemon.store.portal_list()
+            assert [item["name"] for item in page["items"]] == ["photo.jpg"]
+            image_id = page["items"][0]["id"]
+            detail = await daemon.store.portal_item(image_id)
+            assert detail["found"]
+            assert any(
+                entry["namespace"] == "google_photos" for entry in detail["metadata"]
+            )
+            assert [
+                item["id"]
+                for item in (await daemon.search("synthetic holiday"))["items"]
+            ] == [image_id]
+            assert (await daemon.inbox.status())["files_processed"] == 36
+
+            note = await daemon.submit("text", "manual note", "manual.json", False, {})
+            await daemon.store.process_next()
+            assert (await daemon.store.portal_item(note["item_id"]))["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_existing_json_items_migrate_atomically_without_losing_metadata(
+    daemon, monkeypatch
+):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            sidecar = {"title": "photo.jpg", "description": "retained metadata"}
+            archive(
+                daemon.root / "ingest-inbox" / "legacy.tgz",
+                [
+                    ("album/photo.jpg", b"synthetic-image"),
+                    ("album/photo.jpg.json", json.dumps(sidecar).encode()),
+                ],
+            )
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO items (id,kind,name,sha256,size_bytes,classification,archived_at)
+                       SELECT id,'file',basename,sha256,%s,'unknown',now() FROM inbox_metadata""",
+                    (len(json.dumps(sidecar).encode()),),
+                )
+                await conn.execute(
+                    """INSERT INTO inbox_entries (job_id,ordinal,item_id,path,parent,basename,sidecar)
+                       SELECT job_id,ordinal,id,path,parent,basename,sidecar FROM inbox_metadata"""
+                )
+                await conn.execute("DELETE FROM inbox_metadata")
+                cursor = await conn.execute(
+                    "SELECT id FROM items WHERE name='photo.jpg.json'"
+                )
+                json_id = (await cursor.fetchone())["id"]
+            original_delete = daemon.store._delete_item
+
+            async def fail_after_delete(conn, item_id):
+                await original_delete(conn, item_id)
+                raise RuntimeError("synthetic cleanup failure")
+
+            monkeypatch.setattr(daemon.store, "_delete_item", fail_after_delete)
+            with pytest.raises(RuntimeError, match="synthetic cleanup failure"):
+                await daemon.store.initialize()
+            assert (await daemon.store.portal_item(str(json_id)))["found"]
+            monkeypatch.setattr(daemon.store, "_delete_item", original_delete)
+            await daemon.store.initialize()
+            await daemon.store.initialize()
+            assert not (await daemon.store.portal_item(str(json_id)))["found"]
+            assert (await daemon.inbox.status())["files_processed"] == 2
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute("SELECT id,sidecar FROM inbox_metadata")
+                assert await cursor.fetchone() == {"id": json_id, "sidecar": sidecar}
+                cursor = await conn.execute(
+                    "SELECT snapshot FROM item_cleanup_backups WHERE item_id=%s",
+                    (json_id,),
+                )
+                assert (await cursor.fetchone())["snapshot"]["item"][
+                    "name"
+                ] == "photo.jpg.json"
+                cursor = await conn.execute(
+                    "SELECT value FROM metadata WHERE namespace='google_photos'"
+                )
+                assert [row["value"] for row in await cursor.fetchall()] == [sidecar]
+            assert len((await daemon.search("retained metadata"))["items"]) == 1
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_exact_duplicates_share_item_across_archives_and_uploads(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            folder = daemon.root / "ingest-inbox"
+            for number in range(2):
+                archive(
+                    folder / f"part-{number}.tgz",
+                    [
+                        (f"album-{number}/photo.jpg", b"same bytes"),
+                        (
+                            f"album-{number}/photo.jpg.json",
+                            json.dumps(
+                                {"title": "photo.jpg", "description": f"album {number}"}
+                            ).encode(),
+                        ),
+                    ],
+                )
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            await daemon.inbox.process_next()
+            page = await daemon.store.portal_list()
+            assert len(page["items"]) == 1
+            item_id = page["items"][0]["id"]
+            detail = await daemon.store.portal_item(item_id)
+            assert (
+                len(
+                    [m for m in detail["metadata"] if m["namespace"] == "google_photos"]
+                )
+                == 2
+            )
+            stage = await daemon.prepare_upload()
+            Path(stage["path"]).write_bytes(b"same bytes")
+            await daemon.submit("file", stage["token"], "uploaded.jpg", False, {})
+            await daemon.store.process_next()
+            assert [
+                item["id"] for item in (await daemon.store.portal_list())["items"]
+            ] == [item_id]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT count(*) AS count FROM sources WHERE item_id=%s", (item_id,)
+                )
+                assert (await cursor.fetchone())["count"] == 3
+                cursor = await conn.execute(
+                    "SELECT count(*) AS count FROM analysis_jobs"
+                )
+                assert (await cursor.fetchone())["count"] == 1
+            assert (await daemon.inbox.status())["files_processed"] == 4
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_legacy_duplicates_merge_sources_metadata_and_review_state(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            archive(
+                daemon.root / "ingest-inbox" / "legacy.tgz", [("photo.jpg", b"image")]
+            )
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            original = (await daemon.store.portal_list())["items"][0]["id"]
+            duplicate = uuid.uuid4()
+            collection = (await daemon.store.portal_collection_create("Synthetic"))[
+                "id"
+            ]
+            await daemon.store.review_add_tag(original, "keep")
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO items (id,kind,name,sha256,size_bytes,classification,archived_at)
+                       SELECT %s,kind,'copy.jpg',sha256,size_bytes,'nsfw',archived_at
+                       FROM items WHERE id=%s""",
+                    (duplicate, original),
+                )
+                await conn.execute(
+                    """INSERT INTO sources (id,item_id,kind,reference)
+                       VALUES (%s,%s,'inbox','copy.jpg')""",
+                    (uuid.uuid4(), duplicate),
+                )
+                await conn.execute(
+                    """INSERT INTO metadata (item_id,namespace,key,value,source)
+                       VALUES (%s,'google_photos','sidecar','{"description":"retained duplicate"}','test')""",
+                    (duplicate,),
+                )
+                await conn.execute(
+                    """INSERT INTO analysis_jobs (item_id,status,safety,reviewed_nsfw)
+                       VALUES (%s,'complete','nsfw',true)""",
+                    (duplicate,),
+                )
+                await conn.execute(
+                    """INSERT INTO collection_items (collection_id,item_id)
+                       VALUES (%s,%s)""",
+                    (collection, duplicate),
+                )
+                await conn.execute(
+                    """INSERT INTO review_queue (item_id,kind,suggestion,source,status)
+                       VALUES (%s,'tag','keep','user','rejected')""",
+                    (duplicate,),
+                )
+                await conn.execute(
+                    """INSERT INTO faces (id,item_id,ordinal,box,embedding,status)
+                       VALUES (%s,%s,0,'{0.1,0.1,0.2,0.2}','{1}','pending'),
+                              (%s,%s,0,'{0.2,0.2,0.2,0.2}','{1}','pending')""",
+                    (uuid.uuid4(), original, uuid.uuid4(), duplicate),
+                )
+            delete_item = daemon.store._delete_item
+
+            async def fail_after_merge(conn, item_id):
+                await delete_item(conn, item_id)
+                raise RuntimeError("synthetic merge failure")
+
+            monkeypatch.setattr(daemon.store, "_delete_item", fail_after_merge)
+            with pytest.raises(RuntimeError, match="synthetic merge failure"):
+                await daemon.store.initialize()
+            assert (
+                len((await daemon.store.portal_list(include_nsfw=True))["items"]) == 2
+            )
+            monkeypatch.setattr(daemon.store, "_delete_item", delete_item)
+            await daemon.store.initialize()
+            await daemon.store.initialize()
+            assert [
+                item["id"]
+                for item in (await daemon.store.portal_list(include_nsfw=True))["items"]
+            ] == [original]
+            assert not (await daemon.store.portal_item(str(duplicate), True))["found"]
+            detail = await daemon.store.portal_item(original, True)
+            assert detail["classification"] == "nsfw" and "keep" not in detail["tags"]
+            assert (await daemon.store.portal_collections(include_nsfw=True))[
+                "collections"
+            ][0]["item_count"] == 1
+            assert [
+                item["id"]
+                for item in (await daemon.search("retained duplicate", True))["items"]
+            ] == [original]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT count(*) AS n FROM sources WHERE item_id=%s", (original,)
+                )
+                assert (await cursor.fetchone())["n"] == 2
+                cursor = await conn.execute(
+                    "SELECT status,safety,reviewed_nsfw FROM analysis_jobs WHERE item_id=%s",
+                    (original,),
+                )
+                assert await cursor.fetchone() == {
+                    "status": "complete",
+                    "safety": "nsfw",
+                    "reviewed_nsfw": True,
+                }
+                cursor = await conn.execute(
+                    "SELECT ordinal FROM faces WHERE item_id=%s ORDER BY ordinal",
+                    (original,),
+                )
+                assert [row["ordinal"] for row in await cursor.fetchall()] == [0, 1]
+                cursor = await conn.execute(
+                    "SELECT snapshot FROM item_cleanup_backups WHERE item_id=%s",
+                    (duplicate,),
+                )
+                assert (await cursor.fetchone())["snapshot"]["item"][
+                    "name"
+                ] == "copy.jpg"
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_concurrent_uploads_cannot_create_duplicate_file_items(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            for name in ("first.jpg", "second.jpg"):
+                stage = await daemon.prepare_upload()
+                Path(stage["path"]).write_bytes(b"identical payload")
+                await daemon.submit("file", stage["token"], name, False, {})
+            await asyncio.wait_for(
+                asyncio.gather(
+                    daemon.store.process_next(), daemon.store.process_next()
+                ),
+                10,
+            )
+            assert len((await daemon.store.portal_list())["items"]) == 1
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT count(DISTINCT item_id) AS n FROM ingest_jobs WHERE status='complete'"
+                )
+                assert (await cursor.fetchone())["n"] == 1
         finally:
             await daemon.shutdown()
 

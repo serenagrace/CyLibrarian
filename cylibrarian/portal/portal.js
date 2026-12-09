@@ -217,17 +217,10 @@ async function browse() {
   const target = $("results");
   target.replaceChildren();
   if (!data.items.length) target.append(node("p", "No items found."));
-  let dateGroup;
-  let grid;
+  const grid = node("div");
+  grid.className = "grid";
+  if (data.items.length) target.append(grid);
   for (const item of data.items) {
-    const label = item.date_source === "ingest" ? null : (item.date || null);
-    if (label !== dateGroup || !grid) {
-      dateGroup = label;
-      if (label) target.append(node("h3", label));
-      grid = node("div");
-      grid.className = "grid";
-      target.append(grid);
-    }
     const card = node("article");
     card.className = "item";
     const open = button("", () => openItem(item.id));
@@ -238,7 +231,7 @@ async function browse() {
       image.loading = "lazy";
       image.src = mediaUrl(item.id, true);
       open.append(image);
-    } else open.textContent = item.name;
+    } else open.textContent = item.kind === "file" ? "Open file" : item.name;
     card.append(open);
     if (item.analysis_status === "queued") {
       const badge = node("span", item.retry_pending ? "Pending (retry)" : "Pending");
@@ -269,9 +262,9 @@ async function showItem(id) {
   target.replaceChildren();
   target.dataset.itemId = id;
   if (!item.found) { target.append(node("p", "Item not found.")); return; }
-  target.append(node("h3", item.name));
   const identity = node("details");
-  identity.append(node("summary", "Item ID"), node("code", item.id));
+  identity.append(node("summary", "Metadata"), node("p", item.name), node("code", item.id));
+  if (item.date) identity.append(node("p", `Date: ${item.date}`));
   target.append(identity);
   if (item.content) target.append(node("pre", item.content));
   if (item.content_truncated) target.append(node("p", "Text preview truncated."));
@@ -374,15 +367,15 @@ async function showItem(id) {
     link.href = source;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    target.append(link);
+    identity.append(link);
   }
-  if (item.location) target.append(node("p", `Location: ${item.location.latitude}, ${item.location.longitude}`));
+  if (item.location) identity.append(node("p", `Location: ${item.location.latitude}, ${item.location.longitude}`));
   for (const entry of item.metadata) {
     const data = node("pre", `${entry.namespace} / ${entry.key}: ${entry.value}${entry.truncated ? " … [truncated]" : ""}`);
     data.className = "metadata";
-    target.append(data);
+    identity.append(data);
   }
-  if (item.metadata_more) target.append(node("p", "Additional metadata records are not shown."));
+  if (item.metadata_more) identity.append(node("p", "Additional metadata records are not shown."));
   if (item.kind === "file" && item.archived) {
     const extension = item.name.toLowerCase().split(".").pop();
     const type = imageType(item.name) ? "img"
@@ -449,7 +442,9 @@ async function showItem(id) {
     link.href = mediaUrl(item.id);
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    target.append(node("p")).append(link);
+    const download = node("p");
+    download.append(link);
+    target.append(download);
     target.append(button("Find similar photos", async () => {
       const similar = await api("similar", {item_id: item.id, include_nsfw: includeNsfw()});
       const results = node("div");
@@ -468,7 +463,9 @@ async function loadReview(id = null) {
   const target = $("review");
   target.replaceChildren();
   if (!item.found) { target.append(node("p", "No more items in this session.")); return; }
-  target.append(node("h3", item.name), node("p", `ID: ${item.item_id} · ${item.classification}`));
+  const metadata = node("details");
+  metadata.append(node("summary", "Metadata"), node("p", item.name), node("p", `ID: ${item.item_id} · ${item.classification}`));
+  target.append(metadata);
   if (item.excerpt) target.append(node("pre", item.excerpt));
   preview(target, item.preview);
   const tagSection = node("details");

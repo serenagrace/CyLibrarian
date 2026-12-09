@@ -593,7 +593,8 @@ def test_review_feedback_guides_related_new_items(daemon, kind):
             result = await daemon.submit("text", "synthetic note", name, False, {})
         else:
             image = io.BytesIO()
-            Image.new("RGB", (10, 10), "blue").save(image, format="PNG")
+            color = {"first": "blue", "second": "green", "third": "red"}[name]
+            Image.new("RGB", (10, 10), color).save(image, format="PNG")
             stage = await daemon.prepare_upload()
             with open(stage["path"], "wb") as file:
                 file.write(image.getvalue())
