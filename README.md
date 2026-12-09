@@ -172,8 +172,23 @@ enable this portal on a publicly reachable listener. Its LAN-only checks and
 password login are not a public-service security review.
 
 The portal browses and searches items, shows available metadata and originals,
-and supports tag, safety, and face review and ingest controls. Image previews
-display automatically; originals remain available to download. Marked NSFW
+and lets tag reviewers remove tags, confirm all pending tags, or move an item
+to Trash. Trashed items and their files remain stored but hidden from browsing,
+search, and review. Restore keeps their annotations and collection memberships.
+Emptying Trash requires confirmation and permanently removes its visible items,
+their records, and any stored blobs not shared by other items. Original Takeout
+archives remain untouched, and deleted members keep import checkpoints so an
+interrupted import does not immediately recreate them. Reimporting an original
+archive as a new job can restore a permanently deleted image.
+
+The portal also supports tag, safety, and face review and ingest controls.
+Video cards show thumbnails with a play indicator. Video playback uses cached
+browser-compatible copies; original downloads remain unchanged. Playback copies
+and thumbnails use extra disk space and are removed with the last referencing
+item when Trash is emptied.
+
+Image previews display automatically; originals remain available to download.
+Marked NSFW
 items are excluded unless selected; the model can
 miss explicit material, including in analyzed items. Original downloads,
 OCR, metadata, and face crops are sensitive. Long text and metadata are shown
@@ -182,6 +197,8 @@ Browse orders items by date, using Google Photos capture time, then EXIF
 original capture date, then the source file's modification time. File dates
 may not be capture dates. Filenames, dates, and extended metadata appear only
 inside each item's collapsed Metadata section, not as Browse headings.
+Numbered navigation keeps the first and last pages, nearby pages, and
+Previous/Next controls available for the current search and filters.
 Google Photos and file timestamps
 use UTC dates; EXIF dates use the camera's recorded date. Items without a
 usable date use their ingest date and appear last.

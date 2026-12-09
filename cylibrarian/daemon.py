@@ -308,6 +308,11 @@ class LibrarianDaemon(ServiceDaemon):
             "review_add_tag": self.review_add_tag,
             "review_remove_tag": self.review_remove_tag,
             "review_accept_tag": self.review_accept_tag,
+            "review_confirm_all": self.store.review_confirm_all,
+            "review_trash": self.store.review_trash,
+            "trash_list": self.store.trash_list,
+            "trash_restore": self.store.trash_restore,
+            "trash_empty": self.store.trash_empty,
             "review_classify": self.review_classify,
             "ingest_state": self.ingest_state,
             "ingest_status": self.ingest_status,
@@ -493,8 +498,10 @@ class LibrarianDaemon(ServiceDaemon):
     async def _has_ingest_work(self):
         async with await self.store.connect() as conn:
             cur = await conn.execute("""SELECT EXISTS (
-                     SELECT 1 FROM ingest_jobs WHERE status='queued'
-                     UNION ALL SELECT 1 FROM analysis_jobs WHERE status='queued'
+                     SELECT 1 FROM ingest_jobs j JOIN items i ON i.id=j.item_id
+                       WHERE j.status='queued' AND i.trashed_at IS NULL
+                     UNION ALL SELECT 1 FROM analysis_jobs a JOIN items i ON i.id=a.item_id
+                       WHERE a.status='queued' AND i.trashed_at IS NULL
                      UNION ALL SELECT 1 FROM inbox_jobs
                        WHERE status IN ('queued', 'processing')
                    ) AS pending""")
@@ -514,7 +521,8 @@ class LibrarianDaemon(ServiceDaemon):
             cur = await conn.execute("""SELECT EXISTS (
                      SELECT 1 FROM analysis_jobs a JOIN items i ON i.id=a.item_id
                      WHERE a.status='queued' AND a.next_attempt_at <= now()
-                       AND i.archived_at IS NOT NULL AND i.kind IN ('text','file')
+                       AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL
+                       AND i.kind IN ('text','file')
                    ) AS pending""")
             return (await cur.fetchone())["pending"]
 

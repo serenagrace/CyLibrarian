@@ -71,8 +71,8 @@ async function api(path, body = {}) {
   return response.status === 204 ? null : response.json();
 }
 function includeNsfw() { return $("nsfw").checked; }
-function mediaUrl(id, preview = false) {
-  return `/canalave/media/${encodeURIComponent(id)}?include_nsfw=${includeNsfw()}&preview=${preview}`;
+function mediaUrl(id, preview = false, playback = false) {
+  return `/canalave/media/${encodeURIComponent(id)}?include_nsfw=${includeNsfw()}&preview=${preview}&playback=${playback}`;
 }
 function preview(container, base64) {
   if (!base64) return;
@@ -84,8 +84,11 @@ function preview(container, base64) {
 function imageType(name) {
   return ["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif"].includes(name.toLowerCase().split(".").pop());
 }
+function videoType(name) {
+  return ["mp4", "m4v", "mov", "webm", "mkv", "avi", "mpg", "mpeg", "3gp", "mts", "m2ts"].includes(name.toLowerCase().split(".").pop());
+}
 function panel(name) {
-  for (const id of ["browse", "item-page", "tag-page", "reviews", "faces", "ingest"]) $(id).hidden = id !== name;
+  for (const id of ["browse", "item-page", "tag-page", "reviews", "faces", "ingest", "trash"]) $(id).hidden = id !== name;
 }
 document.querySelectorAll("[data-panel]").forEach((entry) => {
   entry.addEventListener("click", () => {
@@ -93,6 +96,7 @@ document.querySelectorAll("[data-panel]").forEach((entry) => {
     panel(entry.dataset.panel);
     if (entry.dataset.panel === "ingest") run(status);
     if (entry.dataset.panel === "tag-page") run(loadTags);
+    if (entry.dataset.panel === "trash") run(loadTrash);
   });
 });
 $("login-form").addEventListener("submit", (event) => {
@@ -204,6 +208,8 @@ async function browse() {
   }
   $("collection-filter").value = selection;
   const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), collection_id: selection || null, tag: activeTag, exclude_item: excludedItem});
+  const lastOffset = Math.max(0, (Math.ceil(data.total / 30) - 1) * 30);
+  if (offset > lastOffset) { offset = lastOffset; await browse(); return; }
   const filter = $("tag-filter");
   filter.replaceChildren();
   if (activeTag) {
@@ -225,12 +231,20 @@ async function browse() {
     card.className = "item";
     const open = button("", () => openItem(item.id));
     open.setAttribute("aria-label", `${item.name}${item.analysis_status === "queued" ? " — classification pending" : ""}`);
-    if (item.kind === "file" && item.archived_at && imageType(item.name)) {
+    if (item.kind === "file" && item.archived_at && (imageType(item.name) || videoType(item.name))) {
       const image = node("img");
       image.alt = item.name;
       image.loading = "lazy";
       image.src = mediaUrl(item.id, true);
       open.append(image);
+      if (videoType(item.name)) {
+        open.classList.add("video-thumbnail");
+        const play = node("span", "\u25b6");
+        play.className = "play-icon";
+        play.setAttribute("aria-hidden", "true");
+        open.setAttribute("aria-label", `Play video: ${item.name}`);
+        open.append(play);
+      }
     } else open.textContent = item.kind === "file" ? "Open file" : item.name;
     card.append(open);
     if (item.analysis_status === "queued") {
@@ -242,6 +256,34 @@ async function browse() {
   }
   $("previous").hidden = offset === 0;
   $("next").hidden = !data.more;
+  const pages = $("page-numbers");
+  pages.replaceChildren();
+  const current = Math.floor(offset / 30) + 1;
+  for (const page of browsePages(current, Math.ceil(data.total / 30))) {
+    if (page === null) { pages.append(node("span", "\u2026")); continue; }
+    const control = button(String(page), async () => { offset = (page - 1) * 30; await browse(); });
+    control.setAttribute("aria-label", `Page ${page}`);
+    if (page === current) {
+      control.setAttribute("aria-current", "page");
+      control.disabled = true;
+    }
+    pages.append(control);
+  }
+}
+function browsePages(current, last) {
+  if (last < 1) return [];
+  const numbers = new Set([1, last]);
+  for (let page = Math.max(1, current - 2); page <= Math.min(last, current + 2); page++) numbers.add(page);
+  const result = [];
+  for (const page of [...numbers].sort((a, b) => a - b)) {
+    const previous = result[result.length - 1];
+    if (previous !== undefined && page - previous > 1) {
+      if (page - previous === 2) result.push(previous + 1);
+      else result.push(null);
+    }
+    result.push(page);
+  }
+  return result;
 }
 $("collection-filter").addEventListener("change", () => run(async () => { offset = 0; await browse(); }));
 $("collection-create").addEventListener("submit", (event) => {
@@ -386,14 +428,20 @@ async function showItem(id) {
   }
   if (item.metadata_more) identity.append(node("p", "Additional metadata records are not shown."));
   if (item.kind === "file" && item.archived) {
-    const extension = item.name.toLowerCase().split(".").pop();
     const type = imageType(item.name) ? "img"
-      : ["mp4", "m4v", "mov", "webm"].includes(extension) ? "video" : null;
+      : videoType(item.name) ? "video" : null;
     if (type) {
       const media = node(type);
       if (type === "img") media.alt = "Image preview";
-      else { media.controls = true; media.preload = "metadata"; }
-      media.src = mediaUrl(item.id, type === "img");
+      else {
+        media.controls = true;
+        media.preload = "metadata";
+        media.addEventListener("error", () => {
+          const notice = node("p", "This browser cannot play this video. Use the original download to open it in a compatible player.");
+          media.replaceWith(notice);
+        }, {once: true});
+      }
+      media.src = mediaUrl(item.id, type === "img", type === "video");
       if (type === "img") {
         const frame = node("div");
         frame.className = "face-image";
@@ -481,7 +529,21 @@ async function loadReview(id = null) {
   tagSection.className = "tag-section";
   tagSection.open = true;
   tagSection.append(node("summary", "Tags"));
-  if (item.tags.length) tagSection.append(node("p", `Tags: ${item.tags.join(", ")}`));
+  const tags = node("div");
+  tags.className = "tags";
+  for (const tag of item.tags) {
+    const bubble = node("span");
+    bubble.className = "tag";
+    bubble.append(node("span", tag));
+    const remove = button("×", async () => {
+      await api("tag-remove", {item_id: item.item_id, tag_name: tag, include_nsfw: includeNsfw()});
+      await loadReview(item.item_id);
+    });
+    remove.setAttribute("aria-label", `Remove ${tag}`);
+    bubble.append(remove);
+    tags.append(bubble);
+  }
+  tagSection.append(tags);
   for (const tag of item.suggestions) {
     tagSection.append(button(`Accept: ${tag.suggestion}`, async () => {
       await api("accept", {item_id: item.item_id, review_id: tag.id, include_nsfw: includeNsfw()});
@@ -494,6 +556,12 @@ async function loadReview(id = null) {
     await api("tag", {item_id: item.item_id, tag_name: tag, include_nsfw: includeNsfw()});
     await loadReview(item.item_id);
   }));
+  if (item.suggestions.length) {
+    tagSection.append(button("Confirm all tags", async () => {
+      await api("confirm-all", {item_id: item.item_id, include_nsfw: includeNsfw()});
+      await loadReview(item.item_id);
+    }));
+  }
   target.append(tagSection);
   if (item.safety_pending) {
     for (const [label, nsfw] of [["Mark NSFW", true], ["Mark not NSFW", false]]) {
@@ -503,13 +571,42 @@ async function loadReview(id = null) {
       }));
     }
   }
-  target.append(button("Reject displayed suggestions and next", async () => {
+  target.append(button(item.suggestions.length ? "Reject displayed suggestions and next" : "Mark review complete", async () => {
     const result = await api("finish", {item_id: item.item_id, review_ids: item.suggestions.map((tag) => tag.id), include_nsfw: includeNsfw()});
     if (result.found && result.remaining_tags) await loadReview(item.item_id);
     else { reviewSeen.push(item.item_id); await loadReview(); }
   }));
   target.append(button("Skip", async () => { reviewSeen.push(item.item_id); await loadReview(); }));
+  target.append(button("Move to trash", async () => {
+    await api("item-trash", {item_id: item.item_id, include_nsfw: includeNsfw()});
+    reviewSeen.push(item.item_id);
+    await loadReview();
+    await browse();
+  }));
 }
+
+async function loadTrash() {
+  const data = await api("trash", {include_nsfw: includeNsfw()});
+  const target = $("trash-items");
+  target.replaceChildren();
+  if (!data.items.length) target.append(node("p", "Trash is empty."));
+  for (const item of data.items) {
+    const row = node("p", item.name);
+    row.append(button("Restore", async () => {
+      await api("trash-restore", {item_id: item.id, include_nsfw: includeNsfw()});
+      reviewSeen = reviewSeen.filter((id) => id !== item.id);
+      await loadTrash();
+      await browse();
+    }));
+    target.append(row);
+  }
+}
+$("empty-trash").addEventListener("click", () => run(async () => {
+  const scope = includeNsfw() ? "all items" : "all non-NSFW items";
+  if (!window.confirm(`Permanently delete ${scope} in Trash and their stored files, including any not listed? This cannot be undone. Original Takeout archives remain untouched.`)) return;
+  await api("trash-empty", {confirmed: true, include_nsfw: includeNsfw()});
+  await loadTrash();
+}));
 
 $("load-face").addEventListener("click", () => run(loadFace));
 async function loadFace() {

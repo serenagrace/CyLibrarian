@@ -30,6 +30,44 @@ async def discover(inbox):
     await inbox.scan()
 
 
+def test_deleted_image_checkpoint_survives_resume(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            path = daemon.root / "ingest-inbox" / "photos.tgz"
+            archive(
+                path, [("photo.jpg", b"first image"), ("other.jpg", b"second image")]
+            )
+            original = path.read_bytes()
+            await discover(daemon.inbox)
+            record = daemon.inbox._record
+
+            async def pause_after_first(*args):
+                await record(*args)
+                await daemon.inbox.set_state("paused")
+
+            monkeypatch.setattr(daemon.inbox, "_record", pause_after_first)
+            await daemon.inbox.process_next()
+            item = (await daemon.store.portal_list())["items"][0]
+            assert (await daemon.store.review_trash(item["id"]))["found"]
+            assert (await daemon.store.trash_empty(True))["deleted"] == 1
+            monkeypatch.setattr(daemon.inbox, "_record", record)
+            await daemon.store.initialize()
+            await daemon.inbox.set_state("running")
+            await daemon.inbox.process_next()
+            items = (await daemon.store.portal_list())["items"]
+            assert [item["name"] for item in items] == ["other.jpg"]
+            retained = list((daemon.root / "ingest-sources").iterdir())
+            assert len(retained) == 1
+            assert retained[0].read_bytes() == original
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_split_takeout_metadata_and_restart(daemon, monkeypatch):
     monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
 
@@ -131,7 +169,11 @@ def test_inbox_json_stays_internal_while_sidecars_wait_for_media(daemon, monkeyp
                 assert (daemon.root / "blobs" / digest[:2] / digest).is_file()
             item_id = str(internal[0]["id"])
             await daemon.store.portal_collection_create("Synthetic")
-            assert await daemon.store.portal_list() == {"items": [], "more": False}
+            assert await daemon.store.portal_list() == {
+                "items": [],
+                "more": False,
+                "total": 0,
+            }
             assert (await daemon.search("photo"))["items"] == []
             assert (await daemon.store.portal_item(item_id)) == {"found": False}
             assert (await daemon.store.portal_blob(item_id)) == {"found": False}

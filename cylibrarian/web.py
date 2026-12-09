@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from PIL import Image
 
+from .media import MediaError, VideoCache
 from .portal_auth import load_credentials, verify_password
 from .tagger import image_preview
 
@@ -44,6 +45,7 @@ INLINE_TYPES = {
     "video/mp4",
     "video/webm",
     "video/quicktime",
+    "video/x-matroska",
 }
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
@@ -56,6 +58,93 @@ SECURITY_HEADERS = {
         "frame-ancestors 'none'"
     ),
 }
+
+
+def video_container_type(data):
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"AVI ":
+        return "video/x-msvideo"
+    if data.startswith(b"\x00\x00\x01\xba"):
+        return "video/mpeg"
+    if data.startswith(b"\x00\x00\x01\xb3"):
+        return "video/x-mpegvideo"
+    if len(data) > 376:
+        if all(data[offset] == 0x47 for offset in (0, 188, 376)):
+            return "video/mp2t"
+    if len(data) > 388 and all(data[offset] == 0x47 for offset in (4, 196, 388)):
+        return "video/mp2t"
+    if (
+        len(data) >= 8
+        and data[4:8] in {b"moov", b"mdat", b"wide"}
+        and (
+            int.from_bytes(data[:4], "big") in (0, 1)
+            or int.from_bytes(data[:4], "big") >= 8
+        )
+    ):
+        return "video/quicktime"
+    if len(data) >= 16 and data[4:8] == b"ftyp":
+        size = int.from_bytes(data[:4], "big")
+        if 16 <= size <= len(data) and (size - 16) % 4 == 0:
+            brands = {data[8:12], *(data[i : i + 4] for i in range(16, size, 4))}
+            image_brands = {
+                b"avif",
+                b"avis",
+                b"heic",
+                b"heix",
+                b"hevc",
+                b"hevx",
+                b"mif1",
+                b"msf1",
+            }
+            if not brands & image_brands:
+                return "video/quicktime" if data[8:12] == b"qt  " else "video/mp4"
+
+    if not data.startswith(b"\x1a\x45\xdf\xa3"):
+        return None
+
+    def vint(offset, *, identifier=False):
+        if offset >= len(data) or not data[offset]:
+            return None
+        mask, length = 0x80, 1
+        while not data[offset] & mask:
+            mask >>= 1
+            length += 1
+        if offset + length > len(data):
+            return None
+        value = int.from_bytes(data[offset : offset + length], "big")
+        if not identifier:
+            value &= (1 << (7 * length)) - 1
+            if value == (1 << (7 * length)) - 1:
+                return None
+        return value, length
+
+    header = vint(4)
+    if header is None:
+        return None
+    size, length = header
+    offset, end = 4 + length, 4 + length + size
+    if end > len(data):
+        return None
+    while offset < end:
+        element = vint(offset, identifier=True)
+        if element is None:
+            return None
+        element_id, length = element
+        offset += length
+        element_size = vint(offset)
+        if element_size is None:
+            return None
+        size, length = element_size
+        offset += length
+        if offset + size > end:
+            return None
+        if element_id == 0x4282:
+            if data[offset : offset + size] == b"webm":
+                return "video/webm"
+            if data[offset : offset + size] == b"matroska":
+                return "video/x-matroska"
+            return None
+        offset += size
+    return None
 
 
 async def json_body(request):
@@ -128,6 +217,7 @@ def create_router(context):
     hash_slots = asyncio.Semaphore(2)
     preview_slots = asyncio.Semaphore(2)
     root = Path(context.config.get("canalave.path")).expanduser()
+    video_cache = VideoCache(root)
 
     async def proxy_check(request: Request):
         try:
@@ -305,6 +395,11 @@ def create_router(context):
         "review": ("review_item", ("item_id", "excluded", "include_nsfw")),
         "accept": ("review_accept", ("item_id", "review_id", "include_nsfw")),
         "finish": ("review_finish", ("item_id", "review_ids", "include_nsfw")),
+        "confirm-all": ("review_confirm_all", ("item_id", "include_nsfw")),
+        "item-trash": ("review_trash", ("item_id", "include_nsfw")),
+        "trash": ("trash_list", ("include_nsfw",)),
+        "trash-restore": ("trash_restore", ("item_id", "include_nsfw")),
+        "trash-empty": ("trash_empty", ("confirmed", "include_nsfw")),
         "tag": ("review_add_tag", ("item_id", "tag_name", "include_nsfw")),
         "tag-remove": ("review_remove_tag", ("item_id", "tag_name", "include_nsfw")),
         "tag-accept": ("review_accept_tag", ("item_id", "tag_name", "include_nsfw")),
@@ -332,6 +427,7 @@ def create_router(context):
         request: Request,
         include_nsfw: bool = False,
         preview: bool = False,
+        playback: bool = False,
         token=Depends(session_check),
     ):
         if not re.fullmatch(r"[0-9a-fA-F-]{36}", item_id):
@@ -355,7 +451,58 @@ def create_router(context):
                 raise HTTPException(404)
         except OSError:
             raise HTTPException(404) from None
-        if preview:
+        if preview and playback:
+            os.close(fd)
+            raise HTTPException(400, "Choose either preview or playback")
+        is_video_name = Path(item["name"]).suffix.lower() in {
+            ".mp4",
+            ".m4v",
+            ".mov",
+            ".webm",
+            ".mkv",
+            ".avi",
+            ".mpg",
+            ".mpeg",
+            ".3gp",
+            ".mts",
+            ".m2ts",
+        }
+        video_type = None
+        if is_video_name:
+            try:
+                header = await asyncio.to_thread(os.pread, fd, 4096, 0)
+                video_type = video_container_type(header)
+            except OSError:
+                os.close(fd)
+                raise HTTPException(404) from None
+        if playback or (preview and is_video_name):
+            if not video_type:
+                os.close(fd)
+                raise HTTPException(415, "Unsupported video container")
+
+            async def validate():
+                current = await call(
+                    "portal_blob", item_id=item_id, include_nsfw=include_nsfw
+                )
+                return (
+                    current.get("found")
+                    and current.get("archived")
+                    and current.get("kind") == "file"
+                    and current.get("sha256") == digest
+                )
+
+            try:
+                cached_fd = await video_cache.get(
+                    digest, path, fd, video_type, preview, validate
+                )
+            except MediaError as error:
+                raise HTTPException(error.status, str(error)) from None
+            finally:
+                os.close(fd)
+            fd = cached_fd
+            info = os.fstat(fd)
+            derived_type = "image/jpeg" if preview else "video/mp4"
+        elif preview:
             try:
                 with os.fdopen(fd, "rb") as file:
                     async with preview_slots:
@@ -374,6 +521,8 @@ def create_router(context):
                 media_type="image/jpeg",
                 headers=SECURITY_HEADERS,
             )
+        else:
+            derived_type = None
         start, end = 0, info.st_size - 1
         range_header = request.headers.get("range")
         if range_header:
@@ -399,7 +548,17 @@ def create_router(context):
                 raise HTTPException(
                     416, headers={"Content-Range": f"bytes */{info.st_size}"}
                 )
-        media_type = mimetypes.guess_type(item["name"])[0] or "application/octet-stream"
+        media_type = (
+            derived_type
+            or (
+                video_type
+                if Path(item["name"]).suffix.lower()
+                in {".mp4", ".m4v", ".mov", ".webm", ".mkv"}
+                else None
+            )
+            or mimetypes.guess_type(item["name"])[0]
+            or "application/octet-stream"
+        )
         inline = media_type in INLINE_TYPES
         if not inline:
             media_type = "application/octet-stream"

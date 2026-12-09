@@ -16,6 +16,10 @@ label { display: inline-block; margin: .4rem; }
 .item { position: relative; margin: 0; min-width: 0; }
 .item button { display: block; width: 100%; aspect-ratio: 1; padding: 0; overflow-wrap: anywhere; }
 .item img { width: 100%; height: 100%; object-fit: cover; margin: 0; }
+.video-thumbnail { position: relative; }
+#page-numbers { margin: 0; align-items: center; }
+#page-numbers [aria-current="page"] { border-color: #e8b44b; font-weight: bold; }
+.play-icon { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); border-radius: 50%; background: #101923cc; padding: .5rem .7rem; color: #fff; pointer-events: none; }
 .pending { position: absolute; bottom: .4rem; left: .4rem; background: #101923; padding: .2rem .4rem; border-radius: .2rem; }
 .tags { display: flex; flex-wrap: wrap; gap: .4rem; margin: .6rem 0; }
 .tag { display: inline-flex; align-items: center; border: 1px solid #66809d; border-radius: 2rem; overflow: hidden; }

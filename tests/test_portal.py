@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import aiohttp
@@ -39,6 +40,158 @@ def test_exif_geolocation(tmp_path):
     path = tmp_path / "synthetic.jpg"
     image.save(path, exif=exif)
     assert image_location(path) == {"latitude": 12.5, "longitude": -23.5}
+
+
+def test_browse_page_totals(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4() for _ in range(65)]
+            async with await daemon.store.connect() as conn:
+                async with conn.cursor() as cursor:
+                    await cursor.executemany(
+                        """INSERT INTO items(id,kind,name,content,classification)
+                           VALUES (%s,'text','page record','page record','unknown')""",
+                        [(item_id,) for item_id in ids],
+                    )
+                await conn.execute(
+                    "UPDATE items SET classification='nsfw' WHERE id=%s", (ids[0],)
+                )
+                await conn.execute(
+                    "UPDATE items SET trashed_at=now() WHERE id=%s", (ids[1],)
+                )
+                await daemon.store._add_tags(conn, ids[2], ["special"], "user")
+            first = await daemon.store.portal_list()
+            last = await daemon.store.portal_list(offset=60)
+            assert first["total"] == last["total"] == 63
+            assert len(first["items"]) == 30 and first["more"]
+            assert len(last["items"]) == 3 and not last["more"]
+            assert (await daemon.store.portal_list(offset=90))["total"] == 63
+            assert (await daemon.store.portal_list(include_nsfw=True))["total"] == 64
+            assert (await daemon.store.portal_list(tag="special"))["total"] == 1
+            assert (await daemon.store.portal_list(query="nonexistent"))["total"] == 0
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_review_confirm_all_and_trash_lifecycle(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            data = io.BytesIO()
+            Image.new("RGB", (40, 40), "blue").save(data, format="PNG")
+            stage = await daemon.prepare_upload()
+            Path(stage["path"]).write_bytes(data.getvalue())
+            item = await daemon.submit("file", stage["token"], "photo.png", False, {})
+            await daemon.store.process_next()
+            item_id = item["item_id"]
+            collection = (await daemon.store.portal_collection_create("Keep"))["id"]
+            await daemon.store.portal_collection_change(collection, item_id, True)
+            detail = await daemon.store.portal_blob(item_id)
+            blob = daemon.root / "blobs" / detail["sha256"][:2] / detail["sha256"]
+            async with await daemon.store.connect() as conn:
+                await daemon.store._add_tags(
+                    conn, item_id, ["garden", "flower"], "model"
+                )
+                for tag in ("garden", "flower"):
+                    await daemon.store._add_review(conn, item_id, "tag", tag, "model")
+                await daemon.store._add_review(conn, item_id, "safety", "", "model")
+            assert (await daemon.store.review_confirm_all(item_id))["found"]
+            review = await daemon.store.review_item(item_id)
+            assert review["suggestions"] == []
+            assert review["safety_pending"]
+            assert review["tags"] == ["flower", "garden"]
+            assert (await daemon.review_remove_tag(item_id, "flower"))["found"]
+            assert (await daemon.store.review_item(item_id))["tags"] == ["garden"]
+            with pytest.raises(ValueError, match="Confirm"):
+                await daemon.store.review_delete(item_id)
+            assert (await daemon.store.review_trash(item_id))["found"]
+            assert blob.exists()
+            assert not (await daemon.store.portal_item(item_id))["found"]
+            assert not (await daemon.store.portal_blob(item_id))["found"]
+            assert not (await daemon.store.review_item(item_id))["found"]
+            assert not (await daemon.store.portal_list())["items"]
+            assert (await daemon.store.portal_collections())["collections"][0][
+                "item_count"
+            ] == 0
+            duplicate_stage = await daemon.prepare_upload()
+            Path(duplicate_stage["path"]).write_bytes(data.getvalue())
+            await daemon.submit("file", duplicate_stage["token"], "copy.png", False, {})
+            await daemon.store.process_next()
+            assert not (await daemon.store.portal_list())["items"]
+            assert len((await daemon.store.trash_list())["items"]) == 1
+            assert (await daemon.store.trash_list())["items"][0]["id"] == item_id
+            await daemon.store.initialize()
+            assert (await daemon.store.trash_restore(item_id))["found"]
+            assert (await daemon.store.portal_item(item_id))["tags"] == ["garden"]
+            assert (await daemon.store.portal_list(collection_id=collection))["items"][
+                0
+            ]["id"] == item_id
+            assert not (await daemon.store.trash_list())["items"]
+            assert not (await daemon.store.review_delete(item_id, True))["found"]
+            await daemon.review_classify(item_id, True)
+            assert not (await daemon.store.review_trash(item_id))["found"]
+            assert (await daemon.store.review_trash(item_id, True))["found"]
+            assert not (await daemon.store.trash_list())["items"]
+            assert not (await daemon.store.trash_restore(item_id))["found"]
+            with pytest.raises(ValueError, match="Confirm"):
+                await daemon.store.trash_empty()
+            assert (await daemon.store.trash_empty(True))["deleted"] == 0
+            assert (await daemon.store.trash_empty(True, True))["deleted"] == 1
+            assert not blob.exists()
+            assert not (await daemon.store.portal_item(item_id))["found"]
+            await daemon.store.initialize()
+            assert not (await daemon.store.review_item(item_id))["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_trash_shared_blob_and_interrupted_empty(daemon, monkeypatch):
+    async def run():
+        await daemon.initialize()
+        try:
+            items = [
+                await daemon.submit("text", "shared content", name, False, {})
+                for name in ("first", "second")
+            ]
+            for _ in items:
+                await daemon.store.process_next()
+            detail = await daemon.store.portal_blob(items[0]["item_id"])
+            blob = daemon.root / "blobs" / detail["sha256"][:2] / detail["sha256"]
+            previews = daemon.root / "previews"
+            previews.mkdir()
+            cached = [
+                previews / (detail["sha256"] + suffix) for suffix in (".mp4", ".jpg")
+            ]
+            for path in cached:
+                path.write_bytes(b"synthetic preview")
+            await daemon.store.review_trash(items[0]["item_id"])
+            assert (await daemon.store.trash_empty(True))["deleted"] == 1
+            assert blob.exists()
+            assert all(path.exists() for path in cached)
+            assert (await daemon.store.portal_item(items[1]["item_id"]))["found"]
+            await daemon.store.review_trash(items[1]["item_id"])
+            cleanup = daemon.store._delete_pending_blobs
+
+            async def fail():
+                raise OSError("synthetic filesystem failure")
+
+            monkeypatch.setattr(daemon.store, "_delete_pending_blobs", fail)
+            with pytest.raises(OSError, match="synthetic"):
+                await daemon.store.trash_empty(True)
+            assert blob.exists()
+            monkeypatch.setattr(daemon.store, "_delete_pending_blobs", cleanup)
+            await daemon.store.initialize()
+            assert not blob.exists()
+            assert not any(path.exists() for path in cached)
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
 
 
 def test_comma_delimited_manual_tags(daemon):
@@ -946,15 +1099,21 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             "files_processed": 1,
             "analysis": {"queued": 1},
         }
-        pagination = {"enabled": False}
+        pagination = {"enabled": False, "total": 60}
+        review_suggestions = [{"id": 101, "suggestion": "garden"}]
+        review_deleted = False
+        trash_items = []
         calls = []
 
         async def request(daemon, operation, **kwargs):
+            nonlocal review_deleted
             calls.append((operation, kwargs))
             if operation == "portal_list":
                 return {
                     "items": [item],
-                    "more": pagination["enabled"] and kwargs.get("offset", 0) == 0,
+                    "more": pagination["enabled"]
+                    and kwargs.get("offset", 0) + 30 < pagination["total"],
+                    "total": pagination["total"] if pagination["enabled"] else 1,
                 }
             if operation == "portal_collections":
                 return {"collections": []}
@@ -974,16 +1133,34 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             if operation == "ingest_status":
                 return progress
             if operation == "review_item":
+                if review_deleted:
+                    return {"found": False}
                 return {
                     "found": True,
                     "name": item["name"],
                     "item_id": item["id"],
                     "classification": "unknown",
                     "preview": b"synthetic",
-                    "tags": [],
-                    "suggestions": [],
+                    "tags": list(item["tags"]),
+                    "suggestions": list(review_suggestions),
                     "safety_pending": False,
                 }
+            if operation == "review_confirm_all":
+                review_suggestions.clear()
+                return {"found": True}
+            if operation == "review_trash":
+                review_deleted = True
+                trash_items.append({"id": item["id"], "name": item["name"]})
+                return {"found": True}
+            if operation == "trash_list":
+                return {"items": list(trash_items)}
+            if operation == "trash_restore":
+                review_deleted = False
+                trash_items.clear()
+                return {"found": True}
+            if operation == "trash_empty":
+                trash_items.clear()
+                return {"deleted": 1}
             if operation == "portal_blob":
                 return {
                     "found": True,
@@ -1226,6 +1403,47 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 await asyncio.sleep(0.1)
                             else:
                                 raise AssertionError("Previous page was not shown")
+                            for current, expected in (
+                                (1, [1, 2, 3, None, 99]),
+                                (3, [1, 2, 3, 4, 5, None, 99]),
+                                (36, [1, None, 34, 35, 36, 37, 38, None, 99]),
+                                (98, [1, None, 96, 97, 98, 99]),
+                            ):
+                                assert (
+                                    await evaluate(f"browsePages({current}, 99)")
+                                    == expected
+                                )
+                            pagination["total"] = 2970
+                            await evaluate(
+                                "document.querySelector('#search-form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#page-numbers [aria-label=\"Page 99\"]') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Last page button was not shown")
+                            await evaluate(
+                                "document.querySelector('#page-numbers [aria-label=\"Page 99\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#page-numbers [aria-current=\"page\"]')?.textContent === '99' && document.querySelector('#next').hidden"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Last page did not load")
+                            assert any(
+                                op == "portal_list" and args.get("offset") == 2940
+                                for op, args in calls
+                            )
+                            pagination["total"] = 60
+                            await evaluate(
+                                "document.querySelector('#search-form').requestSubmit()"
+                            )
                             calls.clear()
                             await evaluate(
                                 "document.querySelector('#collection-name').value = 'Favorites'; "
@@ -1454,6 +1672,104 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 raise AssertionError(
                                     "Review preview was not displayed automatically"
                                 )
+                            assert await evaluate(
+                                "Array.from(document.querySelectorAll('#review button')).some(b => b.textContent === 'Reject displayed suggestions and next')"
+                            )
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#review button')).find(b => b.textContent === 'Confirm all tags').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#review button')).some(b => b.textContent === 'Mark review complete')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Confirm all did not update review controls"
+                                )
+                            assert await evaluate(
+                                "!document.querySelector('#review').textContent.includes('Reject displayed')"
+                            )
+                            await evaluate(
+                                "document.querySelector('#review [aria-label=\"Remove custom\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#review [aria-label=\"Remove custom\"]') === null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Review tag was not removed")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#review button')).find(b => b.textContent === 'Move to trash').click()"
+                            )
+                            for _ in range(100):
+                                if any(op == "review_trash" for op, _ in calls):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Move to trash was not requested")
+                            await evaluate(
+                                "document.querySelector('[data-panel=\"trash\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#trash-items button')).some(b => b.textContent === 'Restore')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Trashed image was not listed")
+                            await evaluate(
+                                "document.querySelector('#trash-items button').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#trash-items').textContent.includes('Trash is empty.')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Image restore did not refresh trash"
+                                )
+                            await evaluate(
+                                "document.querySelector('#load-review').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#review button')).some(b => b.textContent === 'Move to trash')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Restored image was not reviewable"
+                                )
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#review button')).find(b => b.textContent === 'Move to trash').click()"
+                            )
+                            for _ in range(100):
+                                if trash_items:
+                                    break
+                                await asyncio.sleep(0.1)
+                            await evaluate(
+                                "window.confirm = () => false; document.querySelector('#empty-trash').click()"
+                            )
+                            assert not any(op == "trash_empty" for op, _ in calls)
+                            await evaluate(
+                                "window.confirm = () => true; document.querySelector('#empty-trash').click()"
+                            )
+                            for _ in range(100):
+                                if any(op == "trash_empty" for op, _ in calls):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Confirmed empty trash was not requested"
+                                )
                             progress["jobs"] = {"processing": 1}
                             progress["recent_jobs"] = [
                                 {"status": "processing", "processed": 3}
@@ -1471,6 +1787,60 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             else:
                                 raise AssertionError(
                                     "Unknown import total was not shown as indeterminate"
+                                )
+                            video = tmp_path / "sample.mkv"
+                            subprocess.run(
+                                [
+                                    "ffmpeg",
+                                    "-nostdin",
+                                    "-v",
+                                    "error",
+                                    "-f",
+                                    "lavfi",
+                                    "-i",
+                                    "color=c=blue:s=64x64:d=0.2",
+                                    "-c:v",
+                                    "mpeg4",
+                                    "-threads",
+                                    "1",
+                                    str(video),
+                                ],
+                                check=True,
+                            )
+                            video_bytes = video.read_bytes()
+                            digest = hashlib.sha256(video_bytes).hexdigest()
+                            video_blob = tmp_path / "blobs" / digest[:2] / digest
+                            video_blob.parent.mkdir(parents=True, exist_ok=True)
+                            video_blob.write_bytes(video_bytes)
+                            item["name"] = "sample.mkv"
+                            await evaluate(
+                                "document.querySelector('[data-panel=\"browse\"]').click(); "
+                                "document.querySelector('#search-form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#results .video-thumbnail img')?.naturalWidth > 0"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Video thumbnail did not load")
+                            assert await evaluate(
+                                "document.querySelector('#results .play-icon').getAttribute('aria-hidden') === 'true' && "
+                                "getComputedStyle(document.querySelector('#results .play-icon')).position === 'absolute'"
+                            )
+                            await evaluate(
+                                "document.querySelector('#results .video-thumbnail').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#detail video')?.getAttribute('src').includes('playback=true')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Video player did not request compatible playback"
                                 )
                 finally:
                     browser.terminate()

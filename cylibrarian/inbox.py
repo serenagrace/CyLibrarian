@@ -148,16 +148,19 @@ class Inbox:
             jobs = {row["status"]: row["count"] for row in await cur.fetchall()}
             cur = await conn.execute("""SELECT j.id, j.name, j.status, j.error,
                           ((SELECT count(*) FROM inbox_entries e WHERE e.job_id=j.id)
-                           + (SELECT count(*) FROM inbox_metadata m WHERE m.job_id=j.id)) AS processed
+                           + (SELECT count(*) FROM inbox_metadata m WHERE m.job_id=j.id)
+                           + (SELECT count(*) FROM inbox_removed_entries r WHERE r.job_id=j.id)) AS processed
                    FROM inbox_jobs j ORDER BY j.created_at DESC LIMIT 5""")
             recent_jobs = await cur.fetchall()
             for job in recent_jobs:
                 job["id"] = str(job["id"])
             cur = await conn.execute("""SELECT (SELECT count(*) FROM inbox_entries)
-                          + (SELECT count(*) FROM inbox_metadata) AS count""")
+                          + (SELECT count(*) FROM inbox_metadata)
+                          + (SELECT count(*) FROM inbox_removed_entries) AS count""")
             processed = (await cur.fetchone())["count"]
             cur = await conn.execute(
-                "SELECT status, count(*) AS count FROM analysis_jobs GROUP BY status"
+                """SELECT a.status, count(*) AS count FROM analysis_jobs a
+                   JOIN items i ON i.id=a.item_id WHERE i.trashed_at IS NULL GROUP BY a.status"""
             )
             analysis = {row["status"]: row["count"] for row in await cur.fetchall()}
             cur = await conn.execute(
@@ -218,8 +221,9 @@ class Inbox:
             )
             cur = await conn.execute(
                 """SELECT ordinal FROM inbox_entries WHERE job_id=%s
-                   UNION ALL SELECT ordinal FROM inbox_metadata WHERE job_id=%s""",
-                (job["id"], job["id"]),
+                   UNION ALL SELECT ordinal FROM inbox_metadata WHERE job_id=%s
+                   UNION ALL SELECT ordinal FROM inbox_removed_entries WHERE job_id=%s""",
+                (job["id"], job["id"], job["id"]),
             )
             processed = {row["ordinal"] for row in await cur.fetchall()}
         path = self.inbox / job["name"]
@@ -365,17 +369,17 @@ class Inbox:
                     sidecar = value
             except (ValueError, UnicodeError):
                 pass
-        digest, size = await asyncio.to_thread(
-            self.store._store_blob, {"kind": "file", "staging_name": token}
-        )
-        blob = self.store.root / "blobs" / digest[:2] / digest
-        if not os.path.samefile(stage, blob) and (
-            blob.stat().st_size != size
-            or await asyncio.to_thread(self._hash, blob) != digest
-        ):
-            raise ValueError("Existing archived blob does not match")
         item_id, source_id = uuid.uuid4(), uuid.uuid4()
         async with await self.store.connect() as conn:
+            digest, size = await self.store.store_blob(
+                conn, {"kind": "file", "staging_name": token}
+            )
+            blob = self.store.root / "blobs" / digest[:2] / digest
+            if not os.path.samefile(stage, blob) and (
+                blob.stat().st_size != size
+                or await asyncio.to_thread(self._hash, blob) != digest
+            ):
+                raise ValueError("Existing archived blob does not match")
             if path.suffix.lower() == ".json":
                 await conn.execute(
                     """INSERT INTO inbox_metadata

@@ -39,6 +39,7 @@ class Faces:
         async with await self.store.connect() as conn:
             cur = await conn.execute(
                 """SELECT sha256 FROM items WHERE id=%s AND kind='file'
+                   AND trashed_at IS NULL
                    AND archived_at IS NOT NULL AND (classification != 'nsfw' OR %s)
                    FOR NO KEY UPDATE""",
                 (item_id, include_nsfw),
@@ -127,7 +128,7 @@ class Faces:
                    FROM faces f JOIN items i ON i.id=f.item_id
                    LEFT JOIN people p ON p.id=coalesce(f.person_id,f.candidate_id)
                    WHERE (f.status='pending' OR (%s AND f.status IN ('automatic','confirmed')))
-                     AND (i.classification != 'nsfw' OR %s)
+                     AND i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
                      AND NOT (f.id=ANY(%s::uuid[]))
                    ORDER BY (f.status='pending') DESC, f.created_at, f.id LIMIT 1""",
                 (include_assigned, include_nsfw, excluded),
@@ -194,7 +195,7 @@ class Faces:
             if not face:
                 return {"found": False}
             cur = await conn.execute(
-                "SELECT id FROM items WHERE id=%s AND (classification != 'nsfw' OR %s) FOR SHARE",
+                "SELECT id FROM items WHERE id=%s AND trashed_at IS NULL AND (classification != 'nsfw' OR %s) FOR SHARE",
                 (face["item_id"], include_nsfw),
             )
             if not await cur.fetchone():

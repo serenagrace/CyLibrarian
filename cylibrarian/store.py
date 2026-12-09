@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS items (
     created_at timestamptz NOT NULL DEFAULT now(),
     archived_at timestamptz
 );
+ALTER TABLE items ADD COLUMN IF NOT EXISTS trashed_at timestamptz;
 CREATE TABLE IF NOT EXISTS sources (
     id uuid PRIMARY KEY,
     item_id uuid NOT NULL REFERENCES items(id),
@@ -248,6 +249,14 @@ CREATE TABLE IF NOT EXISTS inbox_entries (
 );
 CREATE INDEX IF NOT EXISTS inbox_entries_path_idx ON inbox_entries (parent, basename);
 CREATE INDEX IF NOT EXISTS inbox_entries_item_idx ON inbox_entries (item_id);
+CREATE TABLE IF NOT EXISTS inbox_removed_entries (
+    job_id uuid NOT NULL REFERENCES inbox_jobs(id),
+    ordinal bigint NOT NULL,
+    PRIMARY KEY (job_id, ordinal)
+);
+CREATE TABLE IF NOT EXISTS pending_blob_deletions (
+    sha256 text PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS inbox_metadata (
     job_id uuid NOT NULL REFERENCES inbox_jobs(id),
     ordinal bigint NOT NULL,
@@ -376,6 +385,161 @@ class Store:
                    SELECT id, 'queued' FROM items
                    WHERE archived_at IS NOT NULL AND kind IN ('text', 'file')
                    ON CONFLICT DO NOTHING""")
+        await self._delete_pending_blobs()
+
+    async def _delete_pending_blobs(self):
+        async with await self.connect() as conn:
+            cursor = await conn.execute("SELECT sha256 FROM pending_blob_deletions")
+            digests = [row["sha256"] for row in await cursor.fetchall()]
+        for digest in digests:
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise ValueError("Invalid blob digest")
+            async with await self.connect() as conn:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (digest,)
+                )
+                cursor = await conn.execute(
+                    """SELECT EXISTS(SELECT 1 FROM items WHERE sha256=%s
+                       UNION ALL SELECT 1 FROM inbox_metadata WHERE sha256=%s) AS used""",
+                    (digest, digest),
+                )
+                if not (await cursor.fetchone())["used"]:
+                    path = self.root / "blobs" / digest[:2] / digest
+                    path.unlink(missing_ok=True)
+                    if path.parent.exists():
+                        sync_directory(path.parent)
+                    for extension in (".mp4", ".jpg"):
+                        preview = self.root / "previews" / (digest + extension)
+                        preview.unlink(missing_ok=True)
+                    if (self.root / "previews").exists():
+                        sync_directory(self.root / "previews")
+                await conn.execute(
+                    "DELETE FROM pending_blob_deletions WHERE sha256=%s", (digest,)
+                )
+
+    async def review_delete(self, item_id, confirmed=False, include_nsfw=False):
+        item_id = uuid.UUID(item_id)
+        if confirmed is not True or type(include_nsfw) is not bool:
+            raise ValueError("Confirm permanent item deletion")
+        async with await self.connect() as conn:
+            await conn.execute(
+                "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
+                (item_id,),
+            )
+            cursor = await conn.execute(
+                """SELECT sha256 FROM items WHERE id=%s AND trashed_at IS NOT NULL
+                   AND (classification!='nsfw' OR %s) FOR UPDATE""",
+                (item_id, include_nsfw),
+            )
+            item = await cursor.fetchone()
+            if not item:
+                return {"found": False}
+            if item["sha256"]:
+                await conn.execute(
+                    "INSERT INTO pending_blob_deletions VALUES (%s) ON CONFLICT DO NOTHING",
+                    (item["sha256"],),
+                )
+            await conn.execute(
+                """INSERT INTO inbox_removed_entries(job_id,ordinal)
+                   SELECT job_id,ordinal FROM inbox_entries WHERE item_id=%s
+                   ON CONFLICT DO NOTHING""",
+                (item_id,),
+            )
+            await conn.execute(
+                """DELETE FROM web_ingest_entries WHERE item_id=%s OR job_id IN
+                   (SELECT id FROM ingest_jobs WHERE item_id=%s)""",
+                (item_id, item_id),
+            )
+            for table in ("inbox_entries", "ingest_jobs"):
+                await conn.execute(f"DELETE FROM {table} WHERE item_id=%s", (item_id,))
+            await conn.execute(
+                "DELETE FROM item_cleanup_backups WHERE item_id=%s OR target_id=%s",
+                (item_id, item_id),
+            )
+            await conn.execute(
+                "DELETE FROM web_ingest_backups WHERE item_id=%s", (item_id,)
+            )
+            await self._delete_item(conn, item_id)
+        await self._delete_pending_blobs()
+        return {"found": True}
+
+    async def review_trash(self, item_id, include_nsfw=False):
+        return await self._change_trash(item_id, True, include_nsfw)
+
+    async def trash_restore(self, item_id, include_nsfw=False):
+        return await self._change_trash(item_id, False, include_nsfw)
+
+    async def _change_trash(self, item_id, trash, include_nsfw):
+        item_id = uuid.UUID(item_id)
+        if type(include_nsfw) is not bool:
+            raise ValueError("Invalid trash request")
+        async with await self.connect() as conn:
+            await conn.execute(
+                "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
+                (item_id,),
+            )
+            cursor = await conn.execute(
+                """UPDATE items SET trashed_at=CASE WHEN %s THEN now() ELSE NULL END
+                   WHERE id=%s AND (classification!='nsfw' OR %s) RETURNING id""",
+                (trash, item_id, include_nsfw),
+            )
+            return {"found": await cursor.fetchone() is not None}
+
+    async def trash_list(self, include_nsfw=False):
+        if type(include_nsfw) is not bool:
+            raise ValueError("Invalid trash filter")
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT id,name,trashed_at FROM items WHERE trashed_at IS NOT NULL
+                   AND (classification!='nsfw' OR %s) ORDER BY trashed_at,id LIMIT 100""",
+                (include_nsfw,),
+            )
+            return {
+                "items": [
+                    {"id": str(row["id"]), "name": row["name"]}
+                    for row in await cursor.fetchall()
+                ]
+            }
+
+    async def trash_empty(self, confirmed=False, include_nsfw=False):
+        if confirmed is not True or type(include_nsfw) is not bool:
+            raise ValueError("Confirm permanent trash deletion")
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT id FROM items WHERE trashed_at IS NOT NULL
+                   AND (classification!='nsfw' OR %s) ORDER BY id""",
+                (include_nsfw,),
+            )
+            ids = [str(row["id"]) for row in await cursor.fetchall()]
+        deleted = 0
+        for item_id in ids:
+            result = await self.review_delete(item_id, True, include_nsfw)
+            deleted += bool(result["found"])
+        await self._delete_pending_blobs()
+        return {"deleted": deleted}
+
+    async def review_confirm_all(self, item_id, include_nsfw=False):
+        item_id = uuid.UUID(item_id)
+        if type(include_nsfw) is not bool:
+            raise ValueError("Invalid review request")
+        async with await self.connect() as conn:
+            await conn.execute(
+                "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
+                (item_id,),
+            )
+            cursor = await conn.execute(
+                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
+                   AND (classification!='nsfw' OR %s) FOR SHARE""",
+                (item_id, include_nsfw),
+            )
+            if not await cursor.fetchone():
+                return {"found": False}
+            await conn.execute(
+                """UPDATE review_queue SET status='accepted',confidence=NULL
+                   WHERE item_id=%s AND kind='tag' AND status='pending'""",
+                (item_id,),
+            )
+        return {"found": True}
 
     async def _backup_item(self, conn, item_id, target_id=None):
         tables = (
@@ -774,7 +938,7 @@ class Store:
             cursor = await conn.execute(
                 """SELECT j.id, j.item_id, j.kind, j.staging_name, i.content, i.classification
                    FROM ingest_jobs j JOIN items i ON i.id = j.item_id
-                   WHERE j.status = 'queued' ORDER BY j.created_at
+                   WHERE j.status = 'queued' AND i.trashed_at IS NULL ORDER BY j.created_at
                    FOR UPDATE OF j SKIP LOCKED LIMIT 1"""
             )
             job = await cursor.fetchone()
@@ -808,7 +972,7 @@ class Store:
                     )
                 return
             try:
-                digest, size = await asyncio.to_thread(self._store_blob, job)
+                digest, size = await self.store_blob(conn, job)
             except (OSError, ValueError):
                 await conn.execute(
                     "UPDATE ingest_jobs SET status='failed', error=%s, updated_at=now() WHERE id=%s",
@@ -887,8 +1051,8 @@ class Store:
                         tags.append(name)
             downloaded = []
             for stage, suffix in prepared:
-                digest, size = await asyncio.to_thread(
-                    self._store_blob, {"kind": "file", "staging_name": stage.name}
+                digest, size = await self.store_blob(
+                    conn, {"kind": "file", "staging_name": stage.name}
                 )
                 target = self.root / "blobs" / digest[:2] / digest
 
@@ -1148,7 +1312,14 @@ class Store:
         await conn.execute("DELETE FROM items WHERE id=%s", (item_id,))
         return True
 
-    def _store_blob(self, job):
+    async def store_blob(self, conn, job):
+        identity = await asyncio.to_thread(self._blob_identity, job)
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (identity[0],)
+        )
+        return await asyncio.to_thread(self._store_blob, job, identity)
+
+    def _blob_identity(self, job):
         if job["kind"] == "text":
             payload = job["content"].encode("utf-8")
             digest = hashlib.sha256(payload).hexdigest()
@@ -1162,6 +1333,14 @@ class Store:
                     hasher.update(chunk)
                     size += len(chunk)
             digest = hasher.hexdigest()
+        return digest, size
+
+    def _store_blob(self, job, identity=None):
+        digest, size = identity or self._blob_identity(job)
+        if job["kind"] == "text":
+            payload = job["content"].encode("utf-8")
+        else:
+            path = self.root / "staging" / job["staging_name"]
         target = self.root / "blobs" / digest[:2] / digest
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         sync_directory(target.parent.parent)
@@ -1198,6 +1377,7 @@ class Store:
                           a.reviewed_nsfw
                    FROM analysis_jobs a JOIN items i ON i.id = a.item_id
                    WHERE a.status = 'queued' AND a.next_attempt_at <= now()
+                     AND i.trashed_at IS NULL
                      AND i.archived_at IS NOT NULL AND i.kind IN ('text', 'file')
                    ORDER BY a.next_attempt_at, i.created_at
                    FOR UPDATE OF a SKIP LOCKED LIMIT 1"""
@@ -1549,7 +1729,8 @@ class Store:
             cursor = await conn.execute(
                 """SELECT r.id, r.item_id, r.kind, r.suggestion, i.name
                    FROM review_queue r JOIN items i ON i.id=r.item_id
-                   WHERE r.status='pending' AND (i.classification != 'nsfw' OR %s)
+                   WHERE r.status='pending' AND i.trashed_at IS NULL
+                   AND (i.classification != 'nsfw' OR %s)
                    ORDER BY r.created_at, r.id LIMIT 10""",
                 (include_nsfw,),
             )
@@ -1569,7 +1750,7 @@ class Store:
             cursor = await conn.execute(
                 """SELECT i.id, i.name, i.kind, i.content, i.sha256, i.classification
                    FROM items i
-                   WHERE (i.classification != 'nsfw' OR %s)
+                   WHERE i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
                    AND ((%s::uuid IS NOT NULL AND i.id=%s::uuid)
                         OR (%s::uuid IS NULL AND NOT (i.id=ANY(%s::uuid[]))
                             AND EXISTS (SELECT 1 FROM review_queue r
@@ -1647,7 +1828,7 @@ class Store:
                 (item_id,),
             )
             cursor = await conn.execute(
-                """SELECT id FROM items WHERE id=%s
+                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
                    AND (classification != 'nsfw' OR %s) FOR SHARE""",
                 (item_id, include_nsfw),
             )
@@ -1676,7 +1857,7 @@ class Store:
                 (item_id,),
             )
             cursor = await conn.execute(
-                """SELECT id FROM items WHERE id=%s
+                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
                    AND (classification != 'nsfw' OR %s) FOR SHARE""",
                 (item_id, include_nsfw),
             )
@@ -1724,7 +1905,7 @@ class Store:
                 (item_id,),
             )
             cursor = await conn.execute(
-                """SELECT id FROM items WHERE id=%s
+                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
                    AND (classification != 'nsfw' OR %s) FOR UPDATE""",
                 (item_id, include_nsfw),
             )
@@ -1768,7 +1949,7 @@ class Store:
                 (item_id,),
             )
             cur = await conn.execute(
-                """SELECT id FROM items WHERE id=%s
+                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
                    AND (classification != 'nsfw' OR %s) FOR SHARE""",
                 (item_id, include_nsfw),
             )
@@ -1808,7 +1989,7 @@ class Store:
                 (item_id,),
             )
             cur = await conn.execute(
-                """SELECT id FROM items WHERE id=%s
+                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
                    AND (classification != 'nsfw' OR %s) FOR SHARE""",
                 (item_id, include_nsfw),
             )
@@ -1832,7 +2013,7 @@ class Store:
                 (item_id,),
             )
             cursor = await conn.execute(
-                """SELECT id FROM items WHERE id=%s
+                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
                    AND (classification != 'nsfw' OR %s) FOR UPDATE""",
                 (item_id, include_nsfw),
             )
@@ -1933,7 +2114,7 @@ class Store:
         async with await self.connect() as conn:
             cursor = await conn.execute(
                 f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at
-                   FROM items i WHERE (i.classification != 'nsfw' OR %s)
+                   FROM items i WHERE i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
                    AND {SEARCH_VECTOR} @@ plainto_tsquery('simple', %s)
                    ORDER BY i.created_at DESC LIMIT 10""",
                 (include_nsfw, query),
@@ -1950,7 +2131,8 @@ class Store:
         async with await self.connect() as conn:
             cur = await conn.execute(
                 """SELECT i.id, i.sha256 FROM items i
-                   WHERE i.kind='file' AND i.sha256 IS NOT NULL AND i.archived_at IS NOT NULL
+                   WHERE i.kind='file' AND i.trashed_at IS NULL
+                   AND i.sha256 IS NOT NULL AND i.archived_at IS NOT NULL
                    AND i.name ~* '[.](jpg|jpeg|png|gif|webp|bmp|tif|tiff|heic|heif|avif)$'
                    AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.item_id=i.id
                                    AND m.namespace='image' AND m.key='capture_date'
@@ -2010,7 +2192,33 @@ class Store:
         tag = normalize_tag(tag)
         exclude_item = uuid.UUID(exclude_item) if exclude_item is not None else None
         collection_id = uuid.UUID(collection_id) if collection_id is not None else None
+        filters = f"""i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
+                   AND (NOT %s OR i.classification = 'nsfw')
+                   AND (%s::uuid IS NULL OR EXISTS (
+                       SELECT 1 FROM collection_items ci
+                       WHERE ci.item_id=i.id AND ci.collection_id=%s::uuid))
+                   AND (%s::uuid IS NULL OR i.id != %s::uuid)
+                   AND (%s = '' OR EXISTS (
+                       SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
+                       WHERE it.item_id=i.id AND t.name=%s))
+                   AND (%s = '' OR {SEARCH_VECTOR} @@ plainto_tsquery('simple', %s))"""
+        parameters = (
+            include_nsfw,
+            nsfw_only,
+            collection_id,
+            collection_id,
+            exclude_item,
+            exclude_item,
+            tag,
+            tag,
+            query,
+            query,
+        )
         async with await self.connect() as conn:
+            cur = await conn.execute(
+                f"SELECT count(*) AS total FROM items i WHERE {filters}", parameters
+            )
+            total = (await cur.fetchone())["total"]
             cur = await conn.execute(
                 f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
                           a.status AS analysis_status, (a.error IS NOT NULL) AS retry_pending,
@@ -2034,31 +2242,10 @@ class Store:
                                            id LIMIT 3) m), '[]'::json) AS metadata
                    FROM items i LEFT JOIN analysis_jobs a ON a.item_id=i.id
                    {ITEM_DATES}
-                   WHERE (i.classification != 'nsfw' OR %s)
-                   AND (NOT %s OR i.classification = 'nsfw')
-                   AND (%s::uuid IS NULL OR EXISTS (
-                       SELECT 1 FROM collection_items ci
-                       WHERE ci.item_id=i.id AND ci.collection_id=%s::uuid))
-                   AND (%s::uuid IS NULL OR i.id != %s::uuid)
-                   AND (%s = '' OR EXISTS (
-                       SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
-                       WHERE it.item_id=i.id AND t.name=%s))
-                   AND (%s = '' OR {SEARCH_VECTOR} @@ plainto_tsquery('simple', %s))
+                   WHERE {filters}
                    ORDER BY CASE WHEN d.taken IS NULL AND d.exif IS NULL AND d.file_date IS NULL
                                  THEN 1 ELSE 0 END, date DESC, i.id DESC LIMIT 31 OFFSET %s""",
-                (
-                    include_nsfw,
-                    nsfw_only,
-                    collection_id,
-                    collection_id,
-                    exclude_item,
-                    exclude_item,
-                    tag,
-                    tag,
-                    query,
-                    query,
-                    offset,
-                ),
+                (*parameters, offset),
             )
             rows = await cur.fetchall()
         return {
@@ -2067,6 +2254,7 @@ class Store:
                 for row in rows[:30]
             ],
             "more": len(rows) > 30,
+            "total": total,
         }
 
     async def portal_item(self, item_id, include_nsfw=False, nsfw_only=False):
@@ -2084,7 +2272,7 @@ class Store:
                           COALESCE(d.taken,d.exif,d.file_date,
                             to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD')) AS date
                    FROM items i {ITEM_DATES}
-                   WHERE id=%s AND (classification != 'nsfw' OR %s)
+                   WHERE id=%s AND i.trashed_at IS NULL AND (classification != 'nsfw' OR %s)
                      AND (NOT %s OR classification='nsfw')""",
                 (item_id, include_nsfw, nsfw_only),
             )
@@ -2095,7 +2283,7 @@ class Store:
                 """SELECT DISTINCT t.name,
                    (SELECT count(DISTINCT other.item_id) FROM item_tags other
                     JOIN items i ON i.id=other.item_id
-                    WHERE other.tag_id=t.id AND other.item_id<>%s
+                    WHERE other.tag_id=t.id AND other.item_id<>%s AND i.trashed_at IS NULL
                       AND (i.classification != 'nsfw' OR %s)
                       AND (NOT %s OR i.classification='nsfw')) AS other_count
                    FROM tags t JOIN item_tags it ON it.tag_id=t.id
@@ -2277,6 +2465,7 @@ class Store:
                    FROM collections c
                    LEFT JOIN collection_items ci ON ci.collection_id=c.id
                    LEFT JOIN items i ON i.id=ci.item_id
+                     AND i.trashed_at IS NULL
                      AND (i.classification!='nsfw' OR %s)
                      AND (NOT %s OR i.classification='nsfw')
                    GROUP BY c.id ORDER BY lower(c.name),c.id""",
@@ -2305,7 +2494,7 @@ class Store:
                 f"""SELECT t.name,count(DISTINCT i.id) AS item_count
                    FROM tags t JOIN item_tags it ON it.tag_id=t.id
                    JOIN items i ON i.id=it.item_id
-                   WHERE (i.classification!='nsfw' OR %s)
+                   WHERE i.trashed_at IS NULL AND (i.classification!='nsfw' OR %s)
                      AND (NOT %s OR i.classification='nsfw')
                    GROUP BY t.id ORDER BY {order} LIMIT 101 OFFSET %s""",
                 (include_nsfw, nsfw_only, offset),
@@ -2337,7 +2526,7 @@ class Store:
         async with await self.connect() as conn:
             cur = await conn.execute(
                 """SELECT c.id FROM collections c JOIN items i ON i.id=%s
-                   WHERE c.id=%s AND (i.classification!='nsfw' OR %s)""",
+                   WHERE c.id=%s AND i.trashed_at IS NULL AND (i.classification!='nsfw' OR %s)""",
                 (item_id, collection_id, include_nsfw),
             )
             if not await cur.fetchone():
@@ -2362,7 +2551,7 @@ class Store:
         async with await self.connect() as conn:
             cur = await conn.execute(
                 """SELECT name, kind, sha256, archived_at FROM items
-                   WHERE id=%s AND (classification != 'nsfw' OR %s)""",
+                WHERE id=%s AND trashed_at IS NULL AND (classification != 'nsfw' OR %s)""",
                 (item_id, include_nsfw),
             )
             item = await cur.fetchone()
@@ -2390,7 +2579,7 @@ class Store:
                            FROM metadata m WHERE m.item_id=i.id AND m.namespace='google_photos'
                            LIMIT 1) AS taken
                    FROM items i JOIN image_fingerprints f ON f.item_id=i.id
-                   WHERE i.id=%s AND (i.classification != 'nsfw' OR %s)""",
+                   WHERE i.id=%s AND i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)""",
                 (item_id, include_nsfw),
             )
             target = await cur.fetchone()
@@ -2402,7 +2591,7 @@ class Store:
                            FROM metadata m WHERE m.item_id=i.id AND m.namespace='google_photos'
                            LIMIT 1) AS taken
                    FROM image_fingerprints f JOIN items i ON i.id=f.item_id
-                   WHERE i.id != %s AND (i.classification != 'nsfw' OR %s)
+                   WHERE i.id != %s AND i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
                      AND (substr(f.dhash,1,16)=substr(%s,1,16)
                        OR substr(f.dhash,17,16)=substr(%s,17,16)
                        OR substr(f.dhash,33,16)=substr(%s,33,16)

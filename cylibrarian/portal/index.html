@@ -31,6 +31,7 @@
         <button data-panel="tag-page">Tags</button>
         <button data-panel="reviews">Tag review</button>
         <button data-panel="faces">Face review</button>
+        <button data-panel="trash">Trash</button>
         <button data-panel="ingest">Ingest</button>
       </nav>
       <section id="browse">
@@ -43,7 +44,7 @@
         <label>Collection <select id="collection-filter"><option value="">All collections</option></select></label>
         <div id="tag-filter"></div>
         <div id="results"></div>
-        <div class="row"><button id="previous" hidden>Previous</button><button id="next" hidden>Next</button></div>
+        <nav class="row" aria-label="Browse pages"><button id="previous" hidden>Previous</button><span id="page-numbers" class="row"></span><button id="next" hidden>Next</button></nav>
       </section>
       <section id="item-page" hidden>
         <button id="back-to-browse">Back to browse</button>
@@ -65,6 +66,12 @@
         <label><input id="assigned" type="checkbox"> Include assigned faces for correction</label>
         <button id="load-face">Load next face</button>
         <div id="face"></div>
+      </section>
+      <section id="trash" hidden>
+        <h2>Trash</h2>
+        <p>Trashed items stay hidden until restored. Up to 100 are listed. Emptying trash permanently removes all matching trashed items, their records, and unshared stored files, including items not listed. Original Takeout archives remain untouched.</p>
+        <button id="empty-trash">Empty trash permanently</button>
+        <div id="trash-items"></div>
       </section>
       <section id="ingest" hidden>
         <h2>Ingest</h2>
