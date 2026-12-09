@@ -273,7 +273,10 @@ def create_router(context):
         )
 
     operations = {
-        "browse": ("portal_list", ("query", "offset", "include_nsfw")),
+        "browse": (
+            "portal_list",
+            ("query", "offset", "include_nsfw", "tag", "exclude_item"),
+        ),
         "item": ("portal_item", ("item_id", "include_nsfw")),
         "status": ("ingest_status", ()),
         "ingest": ("ingest_state", ("state",)),
@@ -282,9 +285,12 @@ def create_router(context):
         "accept": ("review_accept", ("item_id", "review_id", "include_nsfw")),
         "finish": ("review_finish", ("item_id", "review_ids", "include_nsfw")),
         "tag": ("review_add_tag", ("item_id", "tag_name", "include_nsfw")),
+        "tag-remove": ("review_remove_tag", ("item_id", "tag_name", "include_nsfw")),
+        "tag-accept": ("review_accept_tag", ("item_id", "tag_name", "include_nsfw")),
         "classify": ("review_classify", ("item_id", "nsfw", "include_nsfw")),
         "face": ("face_review_item", ("excluded", "include_nsfw", "include_assigned")),
         "face-assign": ("face_assign", ("face_id", "name", "include_nsfw")),
+        "face-add": ("face_add", ("item_id", "box", "include_nsfw")),
         "similar": ("similar", ("item_id", "include_nsfw")),
     }
 

@@ -3,6 +3,7 @@
 import asyncio
 import io
 import math
+import re
 import uuid
 import warnings
 
@@ -12,6 +13,66 @@ from PIL import Image, ImageOps
 class Faces:
     def __init__(self, store):
         self.store = store
+
+    async def add(self, item_id, box, include_nsfw=False):
+        item_id = uuid.UUID(item_id)
+        if (
+            type(include_nsfw) is not bool
+            or not isinstance(box, list)
+            or len(box) != 4
+            or any(
+                type(value) not in (int, float) or not math.isfinite(value)
+                for value in box
+            )
+        ):
+            raise ValueError("Invalid face box")
+        x, y, width, height = box
+        if (
+            x < 0
+            or y < 0
+            or width <= 0
+            or height <= 0
+            or x + width > 1
+            or y + height > 1
+        ):
+            raise ValueError("Invalid face box")
+        async with await self.store.connect() as conn:
+            await conn.execute(
+                "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
+                (item_id,),
+            )
+            cur = await conn.execute(
+                """SELECT sha256 FROM items WHERE id=%s AND kind='file'
+                   AND archived_at IS NOT NULL AND (classification != 'nsfw' OR %s)
+                   FOR SHARE""",
+                (item_id, include_nsfw),
+            )
+            item = await cur.fetchone()
+            if not item or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"] or ""):
+                return {"found": False}
+            digest = item["sha256"]
+            try:
+                await asyncio.to_thread(
+                    self._preview,
+                    self.store.root / "blobs" / digest[:2] / digest,
+                    box,
+                )
+            except (
+                OSError,
+                ValueError,
+                Image.DecompressionBombError,
+                Image.DecompressionBombWarning,
+            ):
+                return {"found": False}
+            face_id = uuid.uuid4()
+            # Negative ordinals and empty embeddings keep manual boxes separate from detections.
+            await conn.execute(
+                """INSERT INTO faces (id,item_id,ordinal,box,embedding,status)
+                   SELECT %s,%s,LEAST(COALESCE(min(ordinal),0),0)-1,%s,
+                          ARRAY[]::real[],'pending' FROM faces WHERE item_id=%s""",
+                (face_id, item_id, box, item_id),
+            )
+            return {"found": True, "face_id": str(face_id)}
 
     async def record(self, conn, item_id, faces):
         cur = await conn.execute("""SELECT person_id, embedding FROM faces

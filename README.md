@@ -147,8 +147,15 @@ are labeled and may not be capture dates. Google Photos and file timestamps
 use UTC dates; EXIF dates use the camera's recorded date. Items without a
 usable date appear last. Archived images receive EXIF dates
 gradually while ingest is running. Search matches words across names, text,
-tags, OCR, Google Photos metadata, and named people. OCR display normalizes
-whitespace; the database retains the raw OCR output.
+tags, OCR, Google Photos metadata, and named people. OCR storage removes
+consecutive blank lines, including from existing records on startup. The
+portal also normalizes whitespace in its display.
+Item details allow adding and removing tags, accepting pending or low-confidence
+suggestions, and browsing exact tags with counts filtered by the current NSFW
+setting. Removing a tag rejects all of its sources and prevents analysis from
+re-adding it until it is manually added again. Draw a box on an image to add a
+missed face and optionally name it. Manual face boxes do not produce embeddings,
+so they cannot train automatic face matching.
 
 While Cynthia is stopped, run the following from **Cynthia's application
 working directory** with its Python environment. Enter a new password at the

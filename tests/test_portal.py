@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import os
@@ -241,6 +242,162 @@ def test_browse_dates_and_existing_image_backfill(daemon):
     asyncio.run(run())
 
 
+def test_item_tag_controls_and_manual_face(daemon, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    create_credentials(tmp_path, PASSWORD)
+    _, _, key = load_credentials(tmp_path)
+
+    async def run():
+        await daemon.initialize()
+        server = Server(str(tmp_path / "controls.sock"), daemon.operations)
+        await server.start()
+        ipc = Client({"LibrarianDaemon": str(tmp_path / "controls.sock")})
+        context = SimpleNamespace(
+            config=portal_config(daemon.root), request=ipc.request
+        )
+        host = WebHost([8123])
+        host.register_exports("cylibrarian", ["cylibrarian.web:create_router"], context)
+        transport = httpx.ASGITransport(
+            app=host._servers[8123].config.app, client=("192.168.20.5", 5000)
+        )
+        try:
+            data = io.BytesIO()
+            Image.new("RGB", (40, 40), "blue").save(data, format="PNG")
+
+            async def submit(name, nsfw=False):
+                stage = await daemon.prepare_upload()
+                with open(stage["path"], "wb") as file:
+                    file.write(data.getvalue())
+                item = await daemon.submit("file", stage["token"], name, nsfw, {})
+                await daemon.store.process_next()
+                return item["item_id"]
+
+            first = await submit("first.png")
+            second = await submit("second.png")
+            hidden = await submit("hidden.png", True)
+            async with await daemon.store.connect() as conn:
+                for item_id in (first, second, hidden):
+                    await daemon.store._add_tags(conn, item_id, ["garden"], "model")
+                await daemon.store._add_tags(conn, first, ["garden"], "other-model")
+                await daemon.store._add_review(conn, first, "tag", "garden", "model")
+                await daemon.store._add_review(
+                    conn, first, "tag", "garden", "other-model"
+                )
+                await conn.execute(
+                    """INSERT INTO metadata (item_id,namespace,key,value,source)
+                       VALUES (%s,'analysis','model_results',%s::jsonb,'test')""",
+                    (
+                        first,
+                        json.dumps(
+                            {
+                                "model": {
+                                    "tags": [
+                                        {"name": "orchid", "confidence": "low"},
+                                        {"name": "garden", "confidence": "low"},
+                                    ]
+                                }
+                            }
+                        ),
+                    ),
+                )
+            headers = {"x-canalave-proxy-key": key, "origin": ORIGIN}
+            async with httpx.AsyncClient(
+                transport=transport, base_url=ORIGIN, headers=headers
+            ) as client:
+                assert (
+                    await client.post(
+                        "/canalave/api/login", json={"password": PASSWORD}
+                    )
+                ).status_code == 204
+
+                async def post(path, **body):
+                    response = await client.post("/canalave/api/" + path, json=body)
+                    assert response.status_code == 200
+                    return response.json()
+
+                detail = await post("item", item_id=first)
+                assert detail["tag_counts"]["garden"] == 1
+                assert detail["pending_tags"] == ["garden"]
+                assert detail["suggested_tags"] == ["orchid"]
+                assert (await post("item", item_id=first, include_nsfw=True))[
+                    "tag_counts"
+                ]["garden"] == 2
+                assert {
+                    row["id"] for row in (await post("browse", tag="garden"))["items"]
+                } == {first, second}
+                assert not (await post("browse", tag="gard"))["items"]
+                assert [
+                    row["id"]
+                    for row in (await post("browse", tag="garden", exclude_item=first))[
+                        "items"
+                    ]
+                ] == [second]
+                assert (await post("tag-accept", item_id=first, tag_name="garden"))[
+                    "found"
+                ]
+                assert not (await post("item", item_id=first))["pending_tags"]
+                assert (await post("tag", item_id=first, tag_name="orchid"))["found"]
+                assert (
+                    "orchid"
+                    not in (await post("item", item_id=first))["suggested_tags"]
+                )
+                assert (await post("tag-remove", item_id=first, tag_name="orchid"))[
+                    "found"
+                ]
+                assert (
+                    "orchid"
+                    not in (await post("item", item_id=first))["suggested_tags"]
+                )
+                assert (await post("tag-remove", item_id=first, tag_name="garden"))[
+                    "found"
+                ]
+                assert not (
+                    await post("tag-remove", item_id=hidden, tag_name="garden")
+                )["found"]
+                async with await daemon.store.connect() as conn:
+                    await daemon.store._add_tags(conn, first, ["garden"], "new-model")
+                    assert not await daemon.store._add_review(
+                        conn, first, "tag", "garden", "new-model"
+                    )
+                assert "garden" not in (await post("item", item_id=first))["tags"]
+                assert (await post("tag", item_id=first, tag_name="garden"))["found"]
+                assert "garden" in (await post("item", item_id=first))["tags"]
+
+                assert not (
+                    await post("face-add", item_id=hidden, box=[0.1, 0.1, 0.5, 0.5])
+                )["found"]
+                added = await post("face-add", item_id=first, box=[0.1, 0.2, 0.4, 0.5])
+                assert added["found"]
+                face = await post("face", excluded=[])
+                assert face["face_id"] == added["face_id"] and face["preview"]
+                assert (
+                    await post("face-assign", face_id=added["face_id"], name="Example")
+                )["found"]
+                assert (await post("browse", query="Example"))["items"][0][
+                    "id"
+                ] == first
+                async with await daemon.store.connect() as conn:
+                    await daemon.faces.record(
+                        conn,
+                        first,
+                        [{"box": [0.2, 0.2, 0.3, 0.3], "embedding": [1.0, 0.0]}],
+                    )
+                    cur = await conn.execute(
+                        "SELECT ordinal, embedding FROM faces WHERE item_id=%s ORDER BY ordinal",
+                        (first,),
+                    )
+                    rows = await cur.fetchall()
+                    assert [row["ordinal"] for row in rows] == [-1, 0]
+                    assert rows[0]["embedding"] == []
+                with pytest.raises(ValueError):
+                    await daemon.face_add(first, [0.9, 0.9, 0.5, 0.5])
+        finally:
+            await server.close()
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     create_credentials(tmp_path, PASSWORD)
@@ -295,7 +452,7 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                        VALUES (%s,'ocr','text',%s::jsonb,'test')""",
                     (
                         visible["item_id"],
-                        json.dumps("synthetic\n archive   words\n\n\n end"),
+                        json.dumps("synthetic\n archive   words\n\n mid\n\n\n end"),
                     ),
                 )
                 await conn.execute(
@@ -373,7 +530,8 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 assert "garden" in by_id[visible["item_id"]]["tags"]
                 assert any(
                     entry["namespace"] == "ocr"
-                    and entry["value"] == '"synthetic\\n archive   words\\n\\n\\n end"'
+                    and entry["value"]
+                    == '"synthetic\\n archive   words\\n\\n mid\\n\\n\\n end"'
                     for entry in by_id[visible["item_id"]]["metadata"]
                 )
                 assert by_id[pending["item_id"]]["analysis_status"] == "queued"
@@ -387,7 +545,7 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 assert detail["found"] and "sha256" not in detail
                 assert any(
                     entry["namespace"] == "ocr"
-                    and entry["value"] == "synthetic\narchive words\n\nend"
+                    and entry["value"] == "synthetic\narchive words\nmid\nend"
                     for entry in detail["metadata"]
                 )
                 assert any(
@@ -545,6 +703,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
 
     async def run():
         origin = f"https://localhost:{tls_port}"
+        image_data = io.BytesIO()
+        Image.new("RGB", (200, 200), "blue").save(image_data, format="PNG")
+        payload = image_data.getvalue()
+        digest = hashlib.sha256(payload).hexdigest()
+        blob = tmp_path / "blobs" / digest[:2] / digest
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(payload)
         item = {
             "id": "00000000-0000-0000-0000-000000000001",
             "name": "sample.png",
@@ -554,6 +719,9 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             "analysis_status": "queued",
             "retry_pending": False,
             "tags": ["garden"],
+            "tag_counts": {"garden": 2},
+            "pending_tags": ["garden"],
+            "suggested_tags": ["orchid"],
             "metadata": [
                 {
                     "namespace": "image",
@@ -570,8 +738,10 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             "analysis": {"queued": 1},
         }
         pagination = {"enabled": False}
+        calls = []
 
         async def request(daemon, operation, **kwargs):
+            calls.append((operation, kwargs))
             if operation == "portal_list":
                 return {
                     "items": [item],
@@ -600,7 +770,29 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                     "safety_pending": False,
                 }
             if operation == "portal_blob":
-                return {"found": False}
+                return {
+                    "found": True,
+                    "archived": True,
+                    "kind": "file",
+                    "name": item["name"],
+                    "sha256": digest,
+                }
+            if operation == "review_accept_tag":
+                item["pending_tags"].remove(kwargs["tag_name"])
+                return {"found": True}
+            if operation == "review_add_tag":
+                item["tags"].append(kwargs["tag_name"])
+                if kwargs["tag_name"] in item["suggested_tags"]:
+                    item["suggested_tags"].remove(kwargs["tag_name"])
+                return {"found": True}
+            if operation == "review_remove_tag":
+                item["tags"].remove(kwargs["tag_name"])
+                return {"found": True}
+            if operation == "face_add":
+                return {
+                    "found": True,
+                    "face_id": "00000000-0000-0000-0000-000000000002",
+                }
             raise AssertionError(f"Unexpected operation: {operation}")
 
         context = SimpleNamespace(
@@ -788,6 +980,131 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 raise AssertionError(
                                     "Original image was not displayed automatically"
                                 )
+                            assert await evaluate(
+                                "document.querySelector('#detail').textContent.includes('garden (2 others)') && "
+                                "document.querySelector('[aria-label=\"Accept garden\"]') !== null && "
+                                "document.querySelector('#detail').textContent.includes('orchid')"
+                            )
+                            await evaluate(
+                                "document.querySelector('[aria-label=\"Accept garden\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('[aria-label=\"Accept garden\"]') === null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Pending tag was not accepted")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === '✓ orchid').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('[aria-label=\"Remove orchid\"]') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Suggested tag was not added")
+                            await evaluate(
+                                "document.querySelector('[aria-label=\"Remove orchid\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('[aria-label=\"Remove orchid\"]') === null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Tag was not removed")
+                            await evaluate(
+                                "document.querySelector('[aria-label=\"New tag\"]').value = 'custom'; "
+                                "document.querySelector('#detail form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('[aria-label=\"Remove custom\"]') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Custom tag was not added")
+                            await evaluate(
+                                "window.prompt = () => ''; "
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Add face').click(); "
+                                "document.querySelector('.face-image').scrollIntoView()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.face-image img').naturalWidth > 0"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Face selection image did not load"
+                                )
+                            rect = await evaluate(
+                                "(() => { const r = document.querySelector('.face-image img').getBoundingClientRect(); "
+                                "return {x:r.x,y:r.y,w:r.width,h:r.height}; })()"
+                            )
+                            x, y = (
+                                rect["x"] + rect["w"] * 0.2,
+                                rect["y"] + rect["h"] * 0.2,
+                            )
+                            await command(
+                                "Input.dispatchMouseEvent",
+                                type="mousePressed",
+                                x=x,
+                                y=y,
+                                button="left",
+                                clickCount=1,
+                            )
+                            await command(
+                                "Input.dispatchMouseEvent",
+                                type="mouseMoved",
+                                x=x + rect["w"] * 0.4,
+                                y=y + rect["h"] * 0.4,
+                                button="left",
+                            )
+                            await command(
+                                "Input.dispatchMouseEvent",
+                                type="mouseReleased",
+                                x=x + rect["w"] * 0.4,
+                                y=y + rect["h"] * 0.4,
+                                button="left",
+                                clickCount=1,
+                            )
+                            for _ in range(100):
+                                if any(op == "face_add" for op, _ in calls):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Drawn face was not submitted")
+                            box = next(
+                                args["box"] for op, args in calls if op == "face_add"
+                            )
+                            assert box == pytest.approx([0.2, 0.2, 0.4, 0.4], abs=0.02)
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail .tag button')).find(b => b.textContent.includes('garden (')).click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#tag-filter').textContent.includes('garden')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Exact tag browse did not activate"
+                                )
+                            assert any(
+                                op == "portal_list"
+                                and args.get("tag") == "garden"
+                                and args.get("exclude_item") == item["id"]
+                                for op, args in calls
+                            )
                             await evaluate(
                                 "document.querySelector('#load-review').click()"
                             )

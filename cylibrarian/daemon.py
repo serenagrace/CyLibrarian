@@ -278,12 +278,15 @@ class LibrarianDaemon(ServiceDaemon):
             "review_accept": self.review_accept,
             "review_finish": self.review_finish,
             "review_add_tag": self.review_add_tag,
+            "review_remove_tag": self.review_remove_tag,
+            "review_accept_tag": self.review_accept_tag,
             "review_classify": self.review_classify,
             "ingest_state": self.ingest_state,
             "ingest_status": self.ingest_status,
             "ingest_retry": self.ingest_retry,
             "face_review_item": self.face_review_item,
             "face_assign": self.face_assign,
+            "face_add": self.face_add,
             "similar": self.similar,
             "portal_list": self.portal_list,
             "portal_item": self.portal_item,
@@ -331,6 +334,12 @@ class LibrarianDaemon(ServiceDaemon):
     async def review_add_tag(self, item_id, tag_name, include_nsfw=False):
         return await self.store.review_add_tag(item_id, tag_name, include_nsfw)
 
+    async def review_remove_tag(self, item_id, tag_name, include_nsfw=False):
+        return await self.store.review_remove_tag(item_id, tag_name, include_nsfw)
+
+    async def review_accept_tag(self, item_id, tag_name, include_nsfw=False):
+        return await self.store.review_accept_tag(item_id, tag_name, include_nsfw)
+
     async def review_classify(self, item_id, nsfw, include_nsfw=False):
         return await self.store.review_classify(item_id, nsfw, include_nsfw)
 
@@ -351,11 +360,18 @@ class LibrarianDaemon(ServiceDaemon):
     async def face_assign(self, face_id, name, include_nsfw=False):
         return await self.faces.assign(face_id, name, include_nsfw)
 
+    async def face_add(self, item_id, box, include_nsfw=False):
+        return await self.faces.add(item_id, box, include_nsfw)
+
     async def similar(self, item_id, include_nsfw=False):
         return await self.store.similar(item_id, include_nsfw)
 
-    async def portal_list(self, query="", offset=0, include_nsfw=False):
-        return await self.store.portal_list(query, offset, include_nsfw)
+    async def portal_list(
+        self, query="", offset=0, include_nsfw=False, tag="", exclude_item=None
+    ):
+        return await self.store.portal_list(
+            query, offset, include_nsfw, tag, exclude_item
+        )
 
     async def portal_item(self, item_id, include_nsfw=False):
         return await self.store.portal_item(item_id, include_nsfw)

@@ -7,6 +7,8 @@ let faceSeen = [];
 let progressTimer = null;
 let lastProgress = null;
 let passwordBypass = false;
+let activeTag = "";
+let excludedItem = null;
 
 function message(text) { $("message").textContent = text; }
 function node(tag, text) {
@@ -127,11 +129,23 @@ $("nsfw").addEventListener("change", () => run(async () => {
 }));
 $("search-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  activeTag = "";
+  excludedItem = null;
   offset = 0;
   run(browse);
 });
 async function browse() {
-  const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw()});
+  const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw(), tag: activeTag, exclude_item: excludedItem});
+  const filter = $("tag-filter");
+  filter.replaceChildren();
+  if (activeTag) {
+    filter.append(node("span", `Tag: ${activeTag} `), button("Clear tag", async () => {
+      activeTag = "";
+      excludedItem = null;
+      offset = 0;
+      await browse();
+    }));
+  }
   const target = $("results");
   target.replaceChildren();
   if (!data.items.length) target.append(node("p", "No items found."));
@@ -183,7 +197,66 @@ async function showItem(id) {
   target.append(node("h3", item.name), node("p", `ID: ${item.id} · ${item.classification}`));
   if (item.content) target.append(node("pre", item.content));
   if (item.content_truncated) target.append(node("p", "Text preview truncated."));
-  if (item.tags.length) target.append(node("p", `Tags: ${item.tags.join(", ")}`));
+  const tags = node("div");
+  tags.className = "tags";
+  for (const tag of item.tags) {
+    const bubble = node("span");
+    bubble.className = "tag";
+    bubble.append(button(`${tag} (${item.tag_counts?.[tag] || 0} others)`, async () => {
+      activeTag = tag;
+      excludedItem = id;
+      $("query").value = "";
+      offset = 0;
+      target.replaceChildren();
+      await browse();
+      $("results").scrollIntoView({behavior: "smooth", block: "start"});
+    }));
+    if ((item.pending_tags || []).includes(tag)) {
+      const accept = button("✓", async () => {
+        await api("tag-accept", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
+        await showItem(id);
+      });
+      accept.setAttribute("aria-label", `Accept ${tag}`);
+      bubble.append(accept);
+    }
+    const remove = button("×", async () => {
+      await api("tag-remove", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
+      await showItem(id);
+    });
+    remove.setAttribute("aria-label", `Remove ${tag}`);
+    bubble.append(remove);
+    tags.append(bubble);
+  }
+  target.append(tags);
+  const addTag = node("form");
+  const input = node("input");
+  input.placeholder = "Add tag";
+  input.maxLength = 64;
+  input.required = true;
+  input.setAttribute("aria-label", "New tag");
+  const submit = node("button", "Add tag");
+  submit.type = "submit";
+  addTag.append(input, submit);
+  addTag.addEventListener("submit", (event) => {
+    event.preventDefault();
+    run(async () => {
+      await api("tag", {item_id: id, tag_name: input.value, include_nsfw: includeNsfw()});
+      await showItem(id);
+    });
+  });
+  target.append(addTag);
+  if (item.suggested_tags?.length) {
+    target.append(node("p", "Other suggestions (low confidence):"));
+    const suggestions = node("div");
+    suggestions.className = "tags";
+    for (const tag of item.suggested_tags) {
+      suggestions.append(button(`✓ ${tag}`, async () => {
+        await api("tag", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
+        await showItem(id);
+      }));
+    }
+    target.append(suggestions);
+  }
   for (const entry of item.metadata) {
     const data = node("pre", `${entry.namespace} / ${entry.key}: ${entry.value}${entry.truncated ? " … [truncated]" : ""}`);
     data.className = "metadata";
@@ -199,7 +272,58 @@ async function showItem(id) {
       if (type === "img") media.alt = "Image preview";
       else { media.controls = true; media.preload = "metadata"; }
       media.src = mediaUrl(item.id, type === "img");
-      target.append(media);
+      if (type === "img") {
+        const frame = node("div");
+        frame.className = "face-image";
+        frame.append(media);
+        target.append(frame);
+        target.append(button("Add face", async () => {
+          frame.classList.add("selecting");
+          message("Drag a box around the face.");
+          let start = null;
+          let box = null;
+          const point = (event) => {
+            const rect = media.getBoundingClientRect();
+            return [Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
+              Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height))];
+          };
+          frame.onpointerdown = (event) => {
+            if (!media.complete || !media.naturalWidth) return;
+            event.preventDefault();
+            start = point(event);
+            frame.setPointerCapture(event.pointerId);
+            box = node("div");
+            box.className = "face-box";
+            frame.append(box);
+          };
+          frame.onpointermove = (event) => {
+            if (!start) return;
+            const end = point(event);
+            const left = Math.min(start[0], end[0]), top = Math.min(start[1], end[1]);
+            Object.assign(box.style, {left: `${left * 100}%`, top: `${top * 100}%`,
+              width: `${Math.abs(end[0] - start[0]) * 100}%`, height: `${Math.abs(end[1] - start[1]) * 100}%`});
+          };
+          frame.onpointerup = (event) => {
+            if (!start) return;
+            const end = point(event);
+            const selection = [Math.min(start[0], end[0]), Math.min(start[1], end[1]),
+              Math.abs(end[0] - start[0]), Math.abs(end[1] - start[1])];
+            start = null;
+            box.remove();
+            frame.classList.remove("selecting");
+            frame.onpointerdown = frame.onpointermove = frame.onpointerup = null;
+            if (selection[2] < 0.01 || selection[3] < 0.01) { message("Draw a larger face box."); return; }
+            const name = window.prompt("Face name (leave blank for review):");
+            if (name === null) return;
+            run(async () => {
+              const added = await api("face-add", {item_id: id, box: selection, include_nsfw: includeNsfw()});
+              if (!added.found) throw new Error("Face could not be added.");
+              if (name.trim()) await api("face-assign", {face_id: added.face_id, name, include_nsfw: includeNsfw()});
+              message(name.trim() ? "Face added." : "Face added to review.");
+            });
+          };
+        }));
+      } else target.append(media);
     }
     const link = node("a", "Open or download original");
     link.href = mediaUrl(item.id);

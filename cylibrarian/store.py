@@ -32,6 +32,12 @@ SEARCH_VECTOR = """(
         WHERE f.item_id=i.id), ''))
 )"""
 
+
+def clean_ocr(text):
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return re.sub(r"\n(?:[ \t]*\n)+", "\n", text)
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS canalave_schema (version integer PRIMARY KEY);
 INSERT INTO canalave_schema (version) VALUES (1) ON CONFLICT DO NOTHING;
@@ -240,6 +246,16 @@ class Store:
             if version is not None and version != 1:
                 raise RuntimeError("Unsupported Canalave schema version")
             await conn.execute(SCHEMA)
+            await conn.execute(r"""WITH normalized AS (
+                       SELECT id, regexp_replace(
+                           replace(replace(value #>> '{}', E'\r\n', E'\n'), E'\r', E'\n'),
+                           E'\n([ \t]*\n)+', E'\n', 'g') AS text
+                       FROM metadata
+                       WHERE namespace='ocr' AND key='text' AND jsonb_typeof(value)='string'
+                   )
+                   UPDATE metadata m SET value=to_jsonb(normalized.text)
+                   FROM normalized WHERE m.id=normalized.id
+                     AND m.value IS DISTINCT FROM to_jsonb(normalized.text)""")
             await conn.execute("""INSERT INTO analysis_jobs (item_id, status)
                    SELECT id, 'queued' FROM items
                    WHERE archived_at IS NOT NULL AND kind IN ('text', 'file')
@@ -513,7 +529,7 @@ class Store:
                 await conn.execute(
                     """INSERT INTO metadata (item_id,namespace,key,value,source)
                        VALUES (%s,'ocr','text',%s::jsonb,'tesseract')""",
-                    (item["item_id"], json.dumps(visual["ocr"])),
+                    (item["item_id"], json.dumps(clean_ocr(visual["ocr"]))),
                 )
                 speakers = [
                     name
@@ -654,6 +670,15 @@ class Store:
 
     async def _add_tags(self, conn, item_id, names, source):
         for name in names:
+            if source != "user":
+                cursor = await conn.execute(
+                    """SELECT EXISTS(SELECT 1 FROM review_queue WHERE item_id=%s
+                       AND kind='tag' AND suggestion=%s AND source='user'
+                       AND status='rejected') AS rejected""",
+                    (item_id, name),
+                )
+                if (await cursor.fetchone())["rejected"]:
+                    continue
             cursor = await conn.execute(
                 """INSERT INTO tags (name) VALUES (%s)
                    ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name RETURNING id""",
@@ -667,6 +692,15 @@ class Store:
             )
 
     async def _add_review(self, conn, item_id, kind, suggestion, source):
+        if kind == "tag" and source != "user":
+            cursor = await conn.execute(
+                """SELECT EXISTS(SELECT 1 FROM review_queue WHERE item_id=%s
+                   AND kind='tag' AND suggestion=%s AND source='user'
+                   AND status='rejected') AS rejected""",
+                (item_id, suggestion),
+            )
+            if (await cursor.fetchone())["rejected"]:
+                return False
         cursor = await conn.execute(
             """INSERT INTO review_queue (item_id, kind, suggestion, source)
                VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id""",
@@ -856,8 +890,80 @@ class Store:
             )
             if not await cursor.fetchone():
                 return {"found": False}
+            await conn.execute(
+                """DELETE FROM review_queue WHERE item_id=%s AND kind='tag'
+                   AND suggestion=%s AND source='user' AND status='rejected'""",
+                (item_id, name),
+            )
             await self._add_tags(conn, item_id, [name], "user")
             return {"found": True}
+
+    async def review_remove_tag(self, item_id, name, include_nsfw=False):
+        item_id = uuid.UUID(item_id)
+        if not isinstance(name, str) or type(include_nsfw) is not bool:
+            raise ValueError("Invalid tag")
+        name = " ".join(name.casefold().split())
+        if not 1 <= len(name) <= 64 or not name.isprintable():
+            raise ValueError("Invalid tag")
+        async with await self.connect() as conn:
+            await conn.execute(
+                "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
+                (item_id,),
+            )
+            cur = await conn.execute(
+                """SELECT id FROM items WHERE id=%s
+                   AND (classification != 'nsfw' OR %s) FOR SHARE""",
+                (item_id, include_nsfw),
+            )
+            if not await cur.fetchone():
+                return {"found": False}
+            cur = await conn.execute(
+                """DELETE FROM item_tags it USING tags t
+                   WHERE it.item_id=%s AND it.tag_id=t.id AND t.name=%s RETURNING it.tag_id""",
+                (item_id, name),
+            )
+            if not await cur.fetchone():
+                return {"found": False}
+            await conn.execute(
+                """UPDATE review_queue SET status='rejected'
+                   WHERE item_id=%s AND kind='tag' AND suggestion=%s""",
+                (item_id, name),
+            )
+            await conn.execute(
+                """INSERT INTO review_queue (item_id,kind,suggestion,source,status)
+                   VALUES (%s,'tag',%s,'user','rejected')
+                   ON CONFLICT (item_id,kind,suggestion,source)
+                   DO UPDATE SET status='rejected'""",
+                (item_id, name),
+            )
+            return {"found": True}
+
+    async def review_accept_tag(self, item_id, name, include_nsfw=False):
+        item_id = uuid.UUID(item_id)
+        if not isinstance(name, str) or type(include_nsfw) is not bool:
+            raise ValueError("Invalid tag")
+        name = " ".join(name.casefold().split())
+        if not 1 <= len(name) <= 64 or not name.isprintable():
+            raise ValueError("Invalid tag")
+        async with await self.connect() as conn:
+            await conn.execute(
+                "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
+                (item_id,),
+            )
+            cur = await conn.execute(
+                """SELECT id FROM items WHERE id=%s
+                   AND (classification != 'nsfw' OR %s) FOR SHARE""",
+                (item_id, include_nsfw),
+            )
+            if not await cur.fetchone():
+                return {"found": False}
+            cur = await conn.execute(
+                """UPDATE review_queue SET status='accepted'
+                   WHERE item_id=%s AND kind='tag' AND suggestion=%s AND status='pending'
+                   RETURNING id""",
+                (item_id, name),
+            )
+            return {"found": await cur.fetchone() is not None}
 
     async def review_classify(self, item_id, nsfw, include_nsfw=False):
         item_id = uuid.UUID(item_id)
@@ -1021,16 +1127,22 @@ class Store:
             )
             return True
 
-    async def portal_list(self, query="", offset=0, include_nsfw=False):
+    async def portal_list(
+        self, query="", offset=0, include_nsfw=False, tag="", exclude_item=None
+    ):
         if (
             not isinstance(query, str)
             or len(query) > 200
             or type(offset) is not int
             or not 0 <= offset <= 1000000
             or type(include_nsfw) is not bool
+            or not isinstance(tag, str)
+            or len(tag) > 64
         ):
             raise ValueError("Invalid portal search")
         query = query.strip()
+        tag = " ".join(tag.casefold().split())
+        exclude_item = uuid.UUID(exclude_item) if exclude_item is not None else None
         async with await self.connect() as conn:
             cur = await conn.execute(
                 f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
@@ -1074,10 +1186,23 @@ class Store:
                         ORDER BY s.imported_at LIMIT 1) AS file_date
                    ) d ON true
                    WHERE (i.classification != 'nsfw' OR %s)
+                   AND (%s::uuid IS NULL OR i.id != %s::uuid)
+                   AND (%s = '' OR EXISTS (
+                       SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
+                       WHERE it.item_id=i.id AND t.name=%s))
                    AND (%s = '' OR {SEARCH_VECTOR} @@ plainto_tsquery('simple', %s))
                    ORDER BY COALESCE(d.taken, d.exif, d.file_date) DESC NULLS LAST,
                             i.id DESC LIMIT 31 OFFSET %s""",
-                (include_nsfw, query, query, offset),
+                (
+                    include_nsfw,
+                    exclude_item,
+                    exclude_item,
+                    tag,
+                    tag,
+                    query,
+                    query,
+                    offset,
+                ),
             )
             rows = await cur.fetchall()
         return {
@@ -1103,11 +1228,59 @@ class Store:
             if not item:
                 return {"found": False}
             cur = await conn.execute(
-                """SELECT DISTINCT t.name FROM tags t JOIN item_tags it ON it.tag_id=t.id
+                """SELECT DISTINCT t.name,
+                   (SELECT count(DISTINCT other.item_id) FROM item_tags other
+                    JOIN items i ON i.id=other.item_id
+                    WHERE other.tag_id=t.id AND other.item_id<>%s
+                      AND (i.classification != 'nsfw' OR %s)) AS other_count
+                   FROM tags t JOIN item_tags it ON it.tag_id=t.id
                    WHERE it.item_id=%s ORDER BY t.name LIMIT 100""",
+                (item_id, include_nsfw, item_id),
+            )
+            tag_rows = await cur.fetchall()
+            tags = [row["name"] for row in tag_rows]
+            cur = await conn.execute(
+                """SELECT DISTINCT suggestion FROM review_queue
+                   WHERE item_id=%s AND kind='tag' AND status='pending'""",
                 (item_id,),
             )
-            tags = [row["name"] for row in await cur.fetchall()]
+            pending_tags = [row["suggestion"] for row in await cur.fetchall()]
+            cur = await conn.execute(
+                """SELECT suggestion FROM review_queue WHERE item_id=%s AND kind='tag'
+                   AND source='user' AND status='rejected'""",
+                (item_id,),
+            )
+            rejected = {row["suggestion"] for row in await cur.fetchall()}
+            cur = await conn.execute(
+                """SELECT value FROM metadata WHERE item_id=%s AND namespace='analysis'
+                   AND key='model_results' ORDER BY id DESC LIMIT 10""",
+                (item_id,),
+            )
+            suggested = set()
+            for record in await cur.fetchall():
+                results = record["value"]
+                if not isinstance(results, dict):
+                    continue
+                for result in results.values():
+                    if not isinstance(result, dict) or not isinstance(
+                        result.get("tags"), list
+                    ):
+                        continue
+                    for entry in result["tags"]:
+                        if (
+                            not isinstance(entry, dict)
+                            or entry.get("confidence") != "low"
+                        ):
+                            continue
+                        name = entry.get("name")
+                        if (
+                            isinstance(name, str)
+                            and 1 <= len(name) <= 64
+                            and all(char.isalnum() or char in " -_" for char in name)
+                            and name not in tags
+                            and name not in rejected
+                        ):
+                            suggested.add(name)
             cur = await conn.execute(
                 """SELECT namespace, key, value FROM metadata WHERE item_id=%s
                    AND namespace IN ('google_photos','image','video','ocr')
@@ -1126,7 +1299,7 @@ class Store:
                         re.sub(r"[^\S\n]+", " ", line).strip()
                         for line in row["value"].splitlines()
                     ).strip()
-                    value = re.sub(r"\n{3,}", "\n\n", value)
+                    value = re.sub(r"\n{2,}", "\n", value)
                 else:
                     value = json.dumps(row["value"], ensure_ascii=False)
                 metadata.append(
@@ -1149,6 +1322,9 @@ class Store:
             "classification": item["classification"],
             "archived": bool(item["archived_at"]),
             "tags": tags,
+            "tag_counts": {row["name"]: row["other_count"] for row in tag_rows},
+            "pending_tags": pending_tags,
+            "suggested_tags": sorted(suggested),
             "metadata": metadata,
             "metadata_more": len(rows) > 32,
         }

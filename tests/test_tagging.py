@@ -649,7 +649,10 @@ def test_ocr_text_and_corroborated_speaker_names_are_searchable(daemon):
             )
             vision = SimpleNamespace(
                 analyze=Mock(
-                    return_value={"tags": ["monitor"], "ocr": "Alice: hello world"}
+                    return_value={
+                        "tags": ["monitor"],
+                        "ocr": "Alice: hello\r\n\r\n \t\r\nworld",
+                    }
                 )
             )
             await daemon.store.analyze_next(tagger, vision)
@@ -664,10 +667,47 @@ def test_ocr_text_and_corroborated_speaker_names_are_searchable(daemon):
             ]
             async with await daemon.store.connect() as conn:
                 cur = await conn.execute(
+                    "SELECT value FROM metadata WHERE item_id=%s AND namespace='ocr' AND key='text'",
+                    (photo["item_id"],),
+                )
+                assert (await cur.fetchone())["value"] == "Alice: hello\nworld"
+                cur = await conn.execute(
                     "SELECT value FROM metadata WHERE item_id=%s AND key='possible_speakers'",
                     (photo["item_id"],),
                 )
                 assert (await cur.fetchone())["value"] == ["Alice"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_existing_ocr_blank_lines_are_removed_on_startup(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "synthetic note", "note", False, {})
+            async with await daemon.store.connect() as conn:
+                for namespace, value in (
+                    ("ocr", "first\r\n\r\n \t\r\nsecond\nthird"),
+                    ("google_photos", "first\n\nsecond"),
+                ):
+                    await conn.execute(
+                        """INSERT INTO metadata (item_id,namespace,key,value,source)
+                           VALUES (%s,%s,'text',%s::jsonb,'test')""",
+                        (item["item_id"], namespace, json.dumps(value)),
+                    )
+            await daemon.store.initialize()
+            await daemon.store.initialize()
+            async with await daemon.store.connect() as conn:
+                cur = await conn.execute(
+                    "SELECT namespace,value FROM metadata WHERE item_id=%s ORDER BY namespace",
+                    (item["item_id"],),
+                )
+                assert await cur.fetchall() == [
+                    {"namespace": "google_photos", "value": "first\n\nsecond"},
+                    {"namespace": "ocr", "value": "first\nsecond\nthird"},
+                ]
         finally:
             await daemon.shutdown()
 
