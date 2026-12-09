@@ -1788,60 +1788,61 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 raise AssertionError(
                                     "Unknown import total was not shown as indeterminate"
                                 )
-                            video = tmp_path / "sample.mkv"
-                            subprocess.run(
-                                [
-                                    "ffmpeg",
-                                    "-nostdin",
-                                    "-v",
-                                    "error",
-                                    "-f",
-                                    "lavfi",
-                                    "-i",
-                                    "color=c=blue:s=64x64:d=0.2",
-                                    "-c:v",
-                                    "mpeg4",
-                                    "-threads",
-                                    "1",
-                                    str(video),
-                                ],
-                                check=True,
-                            )
-                            video_bytes = video.read_bytes()
-                            digest = hashlib.sha256(video_bytes).hexdigest()
-                            video_blob = tmp_path / "blobs" / digest[:2] / digest
-                            video_blob.parent.mkdir(parents=True, exist_ok=True)
-                            video_blob.write_bytes(video_bytes)
-                            item["name"] = "sample.mkv"
-                            await evaluate(
-                                "document.querySelector('[data-panel=\"browse\"]').click(); "
-                                "document.querySelector('#search-form').requestSubmit()"
-                            )
-                            for _ in range(100):
-                                if await evaluate(
-                                    "document.querySelector('#results .video-thumbnail img')?.naturalWidth > 0"
-                                ):
-                                    break
-                                await asyncio.sleep(0.1)
-                            else:
-                                raise AssertionError("Video thumbnail did not load")
-                            assert await evaluate(
-                                "document.querySelector('#results .play-icon').getAttribute('aria-hidden') === 'true' && "
-                                "getComputedStyle(document.querySelector('#results .play-icon')).position === 'absolute'"
-                            )
-                            await evaluate(
-                                "document.querySelector('#results .video-thumbnail').click()"
-                            )
-                            for _ in range(100):
-                                if await evaluate(
-                                    "document.querySelector('#detail video')?.getAttribute('src').includes('playback=true')"
-                                ):
-                                    break
-                                await asyncio.sleep(0.1)
-                            else:
-                                raise AssertionError(
-                                    "Video player did not request compatible playback"
+                            if shutil.which("ffmpeg"):
+                                video = tmp_path / "sample.mkv"
+                                subprocess.run(
+                                    [
+                                        "ffmpeg",
+                                        "-nostdin",
+                                        "-v",
+                                        "error",
+                                        "-f",
+                                        "lavfi",
+                                        "-i",
+                                        "color=c=blue:s=64x64:d=0.2",
+                                        "-c:v",
+                                        "mpeg4",
+                                        "-threads",
+                                        "1",
+                                        str(video),
+                                    ],
+                                    check=True,
                                 )
+                                video_bytes = video.read_bytes()
+                                digest = hashlib.sha256(video_bytes).hexdigest()
+                                video_blob = tmp_path / "blobs" / digest[:2] / digest
+                                video_blob.parent.mkdir(parents=True, exist_ok=True)
+                                video_blob.write_bytes(video_bytes)
+                                item["name"] = "sample.mkv"
+                                await evaluate(
+                                    "document.querySelector('[data-panel=\"browse\"]').click(); "
+                                    "document.querySelector('#search-form').requestSubmit()"
+                                )
+                                for _ in range(100):
+                                    if await evaluate(
+                                        "document.querySelector('#results .video-thumbnail img')?.naturalWidth > 0"
+                                    ):
+                                        break
+                                    await asyncio.sleep(0.1)
+                                else:
+                                    raise AssertionError("Video thumbnail did not load")
+                                assert await evaluate(
+                                    "document.querySelector('#results .play-icon').getAttribute('aria-hidden') === 'true' && "
+                                    "getComputedStyle(document.querySelector('#results .play-icon')).position === 'absolute'"
+                                )
+                                await evaluate(
+                                    "document.querySelector('#results .video-thumbnail').click()"
+                                )
+                                for _ in range(100):
+                                    if await evaluate(
+                                        "document.querySelector('#detail video')?.getAttribute('src').includes('playback=true')"
+                                    ):
+                                        break
+                                    await asyncio.sleep(0.1)
+                                else:
+                                    raise AssertionError(
+                                        "Video player did not request compatible playback"
+                                    )
                 finally:
                     browser.terminate()
                     try:

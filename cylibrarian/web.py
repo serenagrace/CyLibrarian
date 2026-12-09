@@ -548,17 +548,19 @@ def create_router(context):
                 raise HTTPException(
                     416, headers={"Content-Range": f"bytes */{info.st_size}"}
                 )
-        media_type = (
-            derived_type
-            or (
-                video_type
-                if Path(item["name"]).suffix.lower()
-                in {".mp4", ".m4v", ".mov", ".webm", ".mkv"}
-                else None
+        inline_video_names = {".mp4", ".m4v", ".mov", ".webm", ".mkv"}
+        if is_video_name and (
+            video_type is None
+            or Path(item["name"]).suffix.lower() not in inline_video_names
+        ):
+            media_type = "application/octet-stream"
+        else:
+            media_type = (
+                derived_type
+                or video_type
+                or mimetypes.guess_type(item["name"])[0]
+                or "application/octet-stream"
             )
-            or mimetypes.guess_type(item["name"])[0]
-            or "application/octet-stream"
-        )
         inline = media_type in INLINE_TYPES
         if not inline:
             media_type = "application/octet-stream"
