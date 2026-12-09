@@ -22,6 +22,8 @@ from PIL import Image
 
 from .media import MediaError, VideoCache
 from .portal_auth import load_credentials, verify_password
+from .remote_auth import load_token
+from .remote_worker import MAX_IMAGE_BYTES
 from .tagger import image_preview
 
 PRIVATE_NETWORKS = tuple(
@@ -147,7 +149,7 @@ def video_container_type(data):
     return None
 
 
-async def json_body(request):
+async def json_body(request, limit=8192):
     if (
         request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         != "application/json"
@@ -156,7 +158,7 @@ async def json_body(request):
     body = bytearray()
     async for chunk in request.stream():
         body.extend(chunk)
-        if len(body) > 8192:
+        if len(body) > limit:
             raise HTTPException(413)
     try:
         value = json.loads(body)
@@ -174,8 +176,11 @@ def create_router(context):
         "canalave.portal_password_bypass",
         "canalave.portal_origin",
         "canalave.portal_networks",
+        "canalave.remote_worker_enabled",
     )
     if not context.config.get("canalave.portal_enabled", False):
+        if context.config.get("canalave.remote_worker_enabled", False):
+            raise ValueError("Remote workers require the private Canalave portal")
         return router
     origin = context.config.get("canalave.portal_origin", "")
     try:
@@ -207,6 +212,10 @@ def create_router(context):
         ):
             raise ValueError
         salt, expected, proxy_key = load_credentials(Path.cwd())
+        remote_enabled = context.config.get("canalave.remote_worker_enabled", False)
+        if type(remote_enabled) is not bool:
+            raise ValueError
+        worker_token = load_token(Path.cwd()) if remote_enabled else None
     except (TypeError, ValueError, KeyError, OSError) as error:
         raise ValueError(
             "Invalid or missing private portal configuration or credentials"
@@ -252,11 +261,87 @@ def create_router(context):
             return await context.request(
                 "LibrarianDaemon",
                 operation,
-                timeout=120 if operation == "trash_empty" else 15,
+                timeout=(
+                    120
+                    if operation in {"trash_empty", "worker_claim", "worker_complete"}
+                    else 15
+                ),
                 **arguments,
             )
         except (IPCError, TimeoutError):
             raise HTTPException(503, "Canalave is unavailable") from None
+
+    if remote_enabled:
+
+        async def worker_check(request: Request, peer=Depends(proxy_check)):
+            supplied = request.headers.get("authorization", "")
+            expected_token = f"Bearer {worker_token}"
+            if not hmac.compare_digest(
+                supplied.encode("utf-8"), expected_token.encode("ascii")
+            ):
+                raise HTTPException(401)
+
+        worker_operations = {
+            "claim": ("worker_claim", {"client"}),
+            "heartbeat": ("worker_heartbeat", {"client", "lease"}),
+            "guidance": ("worker_guidance", {"client", "lease", "first", "second"}),
+            "complete": (
+                "worker_complete",
+                {"client", "lease", "visual", "refined_first", "refined_second"},
+            ),
+            "release": ("worker_release", {"client", "lease"}),
+        }
+
+        @router.post(
+            "/canalave/worker/{operation}", dependencies=[Depends(worker_check)]
+        )
+        async def worker_operation(operation: str, request: Request):
+            if operation == "image":
+                body = await json_body(request)
+                if set(body) != {"client", "lease"}:
+                    raise HTTPException(400)
+                result = await call("worker_image", **body)
+                digest = result.get("sha256")
+                if not isinstance(digest, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", digest
+                ):
+                    raise HTTPException(404)
+                path = root / "blobs" / digest[:2] / digest
+                try:
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_IMAGE_BYTES:
+                        os.close(fd)
+                        raise HTTPException(404)
+                except OSError:
+                    raise HTTPException(404) from None
+
+                async def stream():
+                    try:
+                        while chunk := await asyncio.to_thread(
+                            os.read, fd, 1024 * 1024
+                        ):
+                            yield chunk
+                    finally:
+                        os.close(fd)
+
+                return StreamingResponse(
+                    stream(),
+                    media_type="application/octet-stream",
+                    headers=SECURITY_HEADERS,
+                )
+            if operation not in worker_operations:
+                raise HTTPException(404)
+            name, allowed = worker_operations[operation]
+            body = await json_body(request, limit=3 * 1024 * 1024)
+            if set(body) - allowed:
+                raise HTTPException(400)
+            result = await call(name, **body)
+            return Response(
+                json.dumps(result, ensure_ascii=False),
+                media_type="application/json",
+                headers=SECURITY_HEADERS,
+            )
 
     @router.get("/canalave/", dependencies=[Depends(proxy_check)])
     async def index():
@@ -400,6 +485,8 @@ def create_router(context):
         "finish": ("review_finish", ("item_id", "review_ids", "include_nsfw")),
         "confirm-all": ("review_confirm_all", ("item_id", "include_nsfw")),
         "item-trash": ("review_trash", ("item_id", "include_nsfw")),
+        "pending-images": ("pending_images", ("offset", "include_nsfw", "nsfw_only")),
+        "pending-trash": ("pending_trash", ("item_ids", "include_nsfw", "nsfw_only")),
         "trash": ("trash_list", ("include_nsfw",)),
         "trash-restore": ("trash_restore", ("item_id", "include_nsfw")),
         "trash-empty": (

@@ -32,6 +32,7 @@
         <button data-panel="browse">Browse</button>
         <button data-panel="tag-page">Tags</button>
         <button data-panel="reviews">Tag review</button>
+        <button data-panel="pending-review">Pending images</button>
         <button data-panel="faces">Face review</button>
         <button data-panel="trash">Trash</button>
         <button data-panel="ingest">Ingest</button>
@@ -62,6 +63,14 @@
         <h2>Tag and safety review</h2>
         <button id="load-review">Load next item</button>
         <div id="review"></div>
+      </section>
+      <section id="pending-review" hidden>
+        <h2>Pending image review</h2>
+        <p>These images have not been analyzed and may contain explicit content. Moving them to Trash removes them from the queue; they can be restored.</p>
+        <div class="row"><button id="pending-select-all">Select page</button><button id="pending-clear">Clear selection</button><button id="pending-trash-selected">Move selected to Trash</button></div>
+        <p id="pending-count"></p>
+        <div id="pending-images" class="grid"></div>
+        <div class="row"><button id="pending-previous" hidden>Previous</button><button id="pending-next" hidden>Next</button></div>
       </section>
       <section id="faces" hidden>
         <h2>Face review</h2>

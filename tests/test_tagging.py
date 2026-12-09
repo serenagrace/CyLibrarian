@@ -34,6 +34,13 @@ def test_response_validation_and_confidence():
         "safety": "uncertain",
         "tags": [{"name": "blue_sky", "confidence": "high"}],
     }
+    filtered = parse_response(
+        '{"safety":"safe","tags":['
+        '{"name":"Contact Sheet","confidence":"high"},'
+        '{"name":"contact-sheet","confidence":"medium"},'
+        '{"name":"portrait","confidence":"high"}]}'
+    )
+    assert filtered["tags"] == [{"name": "portrait", "confidence": "high"}]
     with pytest.raises(AnalysisUnavailable):
         parse_response('{"safety":"safe","tags":[{"name":"x","confidence":"99%"}]}')
     scored = parse_response(
@@ -112,6 +119,65 @@ def test_normalized_existing_and_manual_tags(daemon):
                     "SELECT count(*) AS n FROM tags WHERE name='nsfw'"
                 )
                 assert (await result.fetchone())["n"] == 0
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_dash_separator_normalization_merges_existing_tags(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "Example", "Example", False, {})
+            await daemon.store.process_next()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "INSERT INTO tags (name) VALUES ('blue_-_sky'), ('blue-sky')"
+                )
+                await conn.execute(
+                    """INSERT INTO item_tags (item_id,tag_id,source)
+                       SELECT %s,id,CASE name WHEN 'blue_-_sky' THEN 'user'
+                             ELSE 'model' END FROM tags
+                       WHERE name IN ('blue_-_sky','blue-sky')""",
+                    (item["item_id"],),
+                )
+                await conn.execute(
+                    """INSERT INTO review_queue (item_id,kind,suggestion,source,status)
+                       VALUES (%s,'tag','blue_-_sky','model','rejected'),
+                              (%s,'tag','blue-sky','model','accepted')""",
+                    (item["item_id"], item["item_id"]),
+                )
+            await daemon.store.initialize()
+            await daemon.store.initialize()
+            assert (await daemon.store.portal_item(item["item_id"]))["tags"] == [
+                "blue-sky"
+            ]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    """SELECT t.name,it.source FROM item_tags it JOIN tags t ON t.id=it.tag_id
+                       WHERE it.item_id=%s ORDER BY it.source""",
+                    (item["item_id"],),
+                )
+                assert await cursor.fetchall() == [
+                    {"name": "blue-sky", "source": "model"},
+                    {"name": "blue-sky", "source": "user"},
+                ]
+                cursor = await conn.execute(
+                    """SELECT suggestion,status FROM review_queue WHERE item_id=%s
+                       AND kind='tag' AND source='model'""",
+                    (item["item_id"],),
+                )
+                assert await cursor.fetchall() == [
+                    {"suggestion": "blue-sky", "status": "accepted"}
+                ]
+            assert (await daemon.review_add_tag(item["item_id"], "red - flower"))[
+                "found"
+            ]
+            assert (
+                "red-flower"
+                in (await daemon.store.portal_item(item["item_id"]))["tags"]
+            )
         finally:
             await daemon.shutdown()
 
@@ -223,11 +289,17 @@ def test_local_runtime_respects_gpu_opt_in(tmp_path, monkeypatch):
         monkeypatch.setattr("cylibrarian.tagger.aiohttp.ClientSession", Session)
         await LocalRuntime(tmp_path).start()
         await LocalRuntime(tmp_path, gpu=True).start()
+        private_runtime = LocalRuntime(tmp_path, gpu=True)
+        private_runtime.gpu_reserve_mib = 10240
+        private_runtime.no_prune = True
+        await private_runtime.start()
         assert envs[0]["CUDA_VISIBLE_DEVICES"] == "-1"
         assert "CUDA_VISIBLE_DEVICES" not in envs[1]
         assert all(env["OLLAMA_NO_CLOUD"] == "1" for env in envs)
         assert envs[1]["OLLAMA_GPU_OVERHEAD"] == str(4096 * 1024 * 1024)
         assert envs[1]["OLLAMA_KEEP_ALIVE"] == "5m"
+        assert envs[2]["OLLAMA_GPU_OVERHEAD"] == str(10240 * 1024 * 1024)
+        assert envs[2]["OLLAMA_NOPRUNE"] == "1"
 
     asyncio.run(run())
 
@@ -590,6 +662,11 @@ def test_ensemble_retains_single_model_tags_and_conservative_safety():
             {"name": "tulip", "confidence": "medium"},
         ]
         assert set(result["model_results"]) == {"one", "two"}
+        first.analyze.return_value[1]["tags"].append(
+            {"name": "contact_sheet", "confidence": "high"}
+        )
+        _, result = await EnsembleTagger(first, second).analyze("video", None, "image")
+        assert all(tag["name"] != "contact_sheet" for tag in result["tags"])
         second.analyze.side_effect = AnalysisUnavailable()
         with pytest.raises(AnalysisUnavailable):
             await EnsembleTagger(first, second).analyze("image", None, "image")

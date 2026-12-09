@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cylibrarian"
-version = "1.4.0"
+version = "1.5.0"
 description = "All purpose archivist plugin for Cynthia."
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -24,8 +24,8 @@ daemons = ["cylibrarian.daemon:LibrarianDaemon"]
 cogs = ["cylibrarian.cog"]
 applications = ["cylibrarian.applications"]
 web = ["cylibrarian.web:create_router"]
-config_defaults = '{"canalave": {"path": "/raidarchive/canalave", "postgres_user": "", "text_model": "llama3.2:3b", "image_model": "qwen2.5vl:7b", "second_image_model": "gemma3:4b", "analysis_threads": 2, "analysis_idle_threads": 4, "analysis_batch_size": 64, "gpu_reserve_mib": 4096, "analysis_gpu": false, "coordinate_llm_ingest": false, "portal_enabled": false, "portal_password_bypass": false, "portal_origin": "", "portal_networks": []}}'
-config_schema = '{"canalave.path": "string", "canalave.postgres_user": "string", "canalave.text_model": "string", "canalave.image_model": "string", "canalave.second_image_model": "string", "canalave.analysis_threads": "integer", "canalave.analysis_idle_threads": "integer", "canalave.analysis_batch_size": "integer", "canalave.gpu_reserve_mib": "integer", "canalave.analysis_gpu": "boolean", "canalave.coordinate_llm_ingest": "boolean", "canalave.portal_enabled": "boolean", "canalave.portal_password_bypass": "boolean", "canalave.portal_origin": "string", "canalave.portal_networks": "array"}'
+config_defaults = '{"canalave": {"path": "/raidarchive/canalave", "postgres_user": "", "text_model": "llama3.2:3b", "image_model": "qwen2.5vl:7b", "second_image_model": "gemma3:4b", "analysis_threads": 2, "analysis_idle_threads": 4, "analysis_batch_size": 64, "gpu_reserve_mib": 4096, "analysis_gpu": false, "remote_worker_enabled": false, "coordinate_llm_ingest": false, "portal_enabled": false, "portal_password_bypass": false, "portal_origin": "", "portal_networks": []}}'
+config_schema = '{"canalave.path": "string", "canalave.postgres_user": "string", "canalave.text_model": "string", "canalave.image_model": "string", "canalave.second_image_model": "string", "canalave.analysis_threads": "integer", "canalave.analysis_idle_threads": "integer", "canalave.analysis_batch_size": "integer", "canalave.gpu_reserve_mib": "integer", "canalave.analysis_gpu": "boolean", "canalave.remote_worker_enabled": "boolean", "canalave.coordinate_llm_ingest": "boolean", "canalave.portal_enabled": "boolean", "canalave.portal_password_bypass": "boolean", "canalave.portal_origin": "string", "canalave.portal_networks": "array"}'
 
 [tool.setuptools.packages.find]
 include = ["cylibrarian*"]

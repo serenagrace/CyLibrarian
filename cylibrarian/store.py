@@ -194,6 +194,8 @@ CREATE TABLE IF NOT EXISTS analysis_jobs (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS batch_checkpoint jsonb;
+ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS remote_lease uuid;
+ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS remote_lease_until timestamptz;
 CREATE INDEX IF NOT EXISTS analysis_jobs_ready_idx
     ON analysis_jobs (status, next_attempt_at);
 CREATE TABLE IF NOT EXISTS review_queue (
@@ -475,6 +477,65 @@ class Store:
 
     async def review_trash(self, item_id, include_nsfw=False):
         return await self._change_trash(item_id, True, include_nsfw)
+
+    async def pending_images(self, offset=0, include_nsfw=False, nsfw_only=False):
+        if (
+            type(offset) is not int
+            or not 0 <= offset <= 1000000
+            or type(include_nsfw) is not bool
+            or type(nsfw_only) is not bool
+            or (nsfw_only and not include_nsfw)
+        ):
+            raise ValueError("Invalid pending image request")
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT i.id,i.name FROM items i JOIN analysis_jobs a ON a.item_id=i.id
+                   WHERE a.status='queued' AND i.kind='file' AND i.archived_at IS NOT NULL
+                     AND i.trashed_at IS NULL AND (i.classification!='nsfw' OR %s)
+                     AND (NOT %s OR i.classification='nsfw')
+                     AND i.name ~* '\\.(jpg|jpeg|png|gif|webp|bmp|tif|tiff|heic|heif|avif)$'
+                   ORDER BY i.created_at,i.id LIMIT 31 OFFSET %s""",
+                (include_nsfw, nsfw_only, offset),
+            )
+            rows = await cursor.fetchall()
+        return {
+            "items": [{"id": str(row["id"]), "name": row["name"]} for row in rows[:30]],
+            "more": len(rows) > 30,
+        }
+
+    async def pending_trash(self, item_ids, include_nsfw=False, nsfw_only=False):
+        if (
+            not isinstance(item_ids, list)
+            or not 1 <= len(item_ids) <= 30
+            or type(include_nsfw) is not bool
+            or type(nsfw_only) is not bool
+            or (nsfw_only and not include_nsfw)
+        ):
+            raise ValueError("Invalid pending image request")
+        try:
+            ids = list({uuid.UUID(value) for value in item_ids})
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid pending image request") from None
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT a.item_id FROM analysis_jobs a JOIN items i ON i.id=a.item_id
+                   WHERE a.item_id=ANY(%s::uuid[]) AND a.status='queued'
+                     AND i.kind='file' AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL
+                     AND (i.classification!='nsfw' OR %s)
+                     AND (NOT %s OR i.classification='nsfw')
+                     AND i.name ~* '\\.(jpg|jpeg|png|gif|webp|bmp|tif|tiff|heic|heif|avif)$'
+                   ORDER BY a.item_id FOR UPDATE OF a SKIP LOCKED""",
+                (ids, include_nsfw, nsfw_only),
+            )
+            eligible = [row["item_id"] for row in await cursor.fetchall()]
+            cursor = await conn.execute(
+                """UPDATE items SET trashed_at=now() WHERE id=ANY(%s::uuid[])
+                   AND trashed_at IS NULL AND (classification!='nsfw' OR %s)
+                   AND (NOT %s OR classification='nsfw') RETURNING id""",
+                (eligible, include_nsfw, nsfw_only),
+            )
+            moved = len(await cursor.fetchall())
+        return {"moved": moved, "skipped": len(ids) - moved}
 
     async def trash_restore(self, item_id, include_nsfw=False):
         return await self._change_trash(item_id, False, include_nsfw)
@@ -1468,6 +1529,7 @@ class Store:
             cursor = await conn.execute(
                 """SELECT a.item_id FROM analysis_jobs a JOIN items i ON i.id=a.item_id
                    WHERE a.status='queued' AND a.next_attempt_at <= now()
+                     AND (a.remote_lease_until IS NULL OR a.remote_lease_until <= clock_timestamp())
                      AND i.trashed_at IS NULL AND i.archived_at IS NOT NULL
                      AND i.kind IN ('text','file')
                    ORDER BY a.next_attempt_at, i.created_at LIMIT %s""",
@@ -1483,6 +1545,7 @@ class Store:
                           i.kind, i.name, i.content, i.sha256
                    FROM analysis_jobs a JOIN items i ON i.id=a.item_id
                    WHERE a.item_id=%s AND a.status='queued' AND a.next_attempt_at <= now()
+                     AND (a.remote_lease_until IS NULL OR a.remote_lease_until <= clock_timestamp())
                      AND i.trashed_at IS NULL AND i.archived_at IS NOT NULL
                      AND i.kind='file' FOR UPDATE OF a SKIP LOCKED""",
                 (item_id,),
@@ -1592,7 +1655,17 @@ class Store:
                 (json.dumps(checkpoint), item_id),
             )
 
-    async def analyze_next(self, tagger, vision=None, faces=None, item_id=None):
+    async def analyze_next(
+        self,
+        tagger,
+        vision=None,
+        faces=None,
+        item_id=None,
+        *,
+        remote_lease=None,
+        remote_checkpoint=None,
+        remote_visual=None,
+    ):
         started = time.monotonic()
         async with await self.connect() as conn:
             cursor = await conn.execute(
@@ -1601,12 +1674,16 @@ class Store:
                           a.reviewed_nsfw
                    FROM analysis_jobs a JOIN items i ON i.id = a.item_id
                    WHERE a.status = 'queued' AND a.next_attempt_at <= now()
+                     AND ((%s::uuid IS NULL AND (a.remote_lease_until IS NULL
+                           OR a.remote_lease_until <= clock_timestamp()))
+                          OR (a.remote_lease=%s::uuid
+                              AND a.remote_lease_until > clock_timestamp()))
                      AND i.trashed_at IS NULL
                      AND i.archived_at IS NOT NULL AND i.kind IN ('text', 'file')
                      AND (%s::uuid IS NULL OR a.item_id=%s)
                    ORDER BY a.next_attempt_at, i.created_at
                    FOR UPDATE OF a SKIP LOCKED LIMIT 1""",
-                (item_id, item_id),
+                (remote_lease, remote_lease, item_id, item_id),
             )
             item = await cursor.fetchone()
             if item is None:
@@ -1614,7 +1691,7 @@ class Store:
             preview = None
             visual = None
             kind = item["kind"]
-            checkpoint = item["batch_checkpoint"]
+            checkpoint = remote_checkpoint if remote_lease else item["batch_checkpoint"]
             if (
                 not isinstance(tagger, EnsembleTagger)
                 or not isinstance(checkpoint, dict)
@@ -1622,6 +1699,8 @@ class Store:
                 or "first" not in checkpoint
                 or "second" not in checkpoint
             ):
+                if remote_lease:
+                    return False
                 checkpoint = None
             if kind == "file":
                 path = self.root / "blobs" / item["sha256"][:2] / item["sha256"]
@@ -1636,7 +1715,9 @@ class Store:
                     if media is None:
                         return False
                     kind, details, preview = media
-                if vision is not None:
+                if remote_lease:
+                    visual = remote_visual
+                elif vision is not None:
                     try:
                         visual = await asyncio.to_thread(
                             vision.analyze, path if kind == "image" else None, preview
@@ -1828,7 +1909,8 @@ class Store:
                 )
             await conn.execute(
                 """UPDATE analysis_jobs SET status='complete', model=%s, safety=%s,
-                   error=NULL, batch_checkpoint=NULL, updated_at=now() WHERE item_id=%s""",
+                   error=NULL, batch_checkpoint=NULL, remote_lease=NULL,
+                   remote_lease_until=NULL, updated_at=now() WHERE item_id=%s""",
                 (model, result["safety"], item["item_id"]),
             )
             await conn.execute(

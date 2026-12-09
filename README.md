@@ -230,10 +230,18 @@ consecutive blank lines, including from existing records on startup. The
 portal also normalizes whitespace in its display.
 Item details allow adding and removing tags, accepting pending or low-confidence
 suggestions, and browsing exact tags with counts filtered by the current NSFW
-setting. Removing a tag rejects all of its sources and prevents analysis from
+setting. On startup, `_-_` in existing tags is normalized to `-`; matching
+tags and review decisions are merged. Back up the archive before upgrading.
+New tags receive the same normalization. Removing a tag rejects all of its
+sources and prevents analysis from
 re-adding it until it is manually added again. Draw a box on an image to add a
 missed face and optionally name it. Manual face boxes do not produce embeddings,
 so they cannot train automatic face matching.
+
+The Pending images page shows archived images still waiting for analysis.
+Select images on each page to move them to recoverable Trash. Images already
+analyzed or busy when submitted are skipped. The NSFW toggle shows only
+known NSFW items when enabled; unclassified images may still be explicit.
 
 While Cynthia is stopped, run the following from **Cynthia's application
 working directory** with its Python environment. Enter a new password at the
@@ -286,6 +294,23 @@ server {
     ssl_certificate /path/to/lan-certificate.pem;
     ssl_certificate_key /path/to/lan-private-key.pem;
 
+    # Only needed when remote workers are enabled.
+    location ^~ /canalave/worker/ {
+        allow 192.168.10.0/24;
+        deny all;
+        access_log off;
+        client_max_body_size 3m;
+        include /path/to/cynthia-working-directory/canalave-portal-proxy.conf;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Authorization $http_authorization;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 180s;
+        proxy_pass http://127.0.0.1:8000;
+    }
+
     location ^~ /canalave/ {
         allow 192.168.10.0/24;
         deny all;
@@ -311,6 +336,113 @@ firewalls; verify IPv6, VPNs, UPnP, and router rules as well as IPv4 forwarding.
 For example, public Nginx can listen on internal port 1443 with external 443
 forwarded to it, while the separate private LAN listener uses port 443. Do not
 forward the private port. No example configuration is installed automatically.
+
+## Desktop analysis worker
+
+The optional worker sends archive image previews, full-resolution images for
+OCR, and video contact sheets to the desktop over the private HTTPS portal.
+The desktop runs both configured image models, OpenCV face/classification
+analysis, and Tesseract OCR. Videos remain on Canalave. Local analysis continues
+in parallel. Canalave prepares video contact sheets; OpenCV and Tesseract run
+on the desktop CPU. The worker is disabled by default; it requires the portal's
+private-network and HTTPS configuration above.
+
+While Cynthia is stopped, add `/canalave-worker-token` to the application
+working directory's local Git exclusions, then run:
+
+```bash
+python -m cylibrarian.remote_auth
+```
+
+The command creates a new 0600 credential file without displaying the token.
+Keep it in the application working directory and transfer a copy securely to
+the desktop worker's working directory. Never commit it, put it in shared
+storage or command arguments, or copy it to documentation or logs. Restrict
+the desktop copy to the worker's Windows account using NTFS permissions.
+Delete and regenerate the credential during maintenance to revoke all workers.
+Restart Cynthia afterward to load the new credential.
+
+Set `canalave.remote_worker_enabled: true` in Cynthia's config. The private
+Nginx host also needs a more specific worker location with the same allow/deny,
+proxy credential, forwarding, and no-cache settings as `/canalave/`, as shown
+above. Keep the portal's 16k limit.
+Do not expose either location publicly. Check the proxy configuration and
+reload it and restart Cynthia only during an authorized maintenance window.
+
+### Install on Windows
+
+1. Install [Python 3.11](https://www.python.org/downloads/),
+   [Git for Windows](https://git-scm.com/download/win),
+   [Ollama](https://ollama.com/download/windows), an NVIDIA GPU driver, and
+   [Tesseract for Windows](https://github.com/UB-Mannheim/tesseract/wiki).
+   Put Tesseract on `PATH` and reopen PowerShell. For a VRAM target, also
+   ensure `nvidia-smi` is on `PATH`.
+2. Clone this repository onto a local NTFS drive. Check out the exact
+   CyLibrarian commit or release installed on Cynthia before continuing:
+
+   ```powershell
+   git clone https://github.com/serenagrace/CyLibrarian.git
+   cd CyLibrarian
+   git checkout --detach "COMMIT_OR_RELEASE_TAG"
+   ```
+
+   Replace `COMMIT_OR_RELEASE_TAG` with the installed version's commit or tag.
+3. Start Ollama and install the two vision models configured on Canalave. For
+   the default model names:
+
+   ```powershell
+   ollama pull qwen2.5vl:7b
+   ollama pull gemma3:4b
+   ```
+
+   Use the configured model names and matching model versions if they differ.
+4. Create the Python environment and download checksum-verified vision assets:
+
+   ```powershell
+   py -3.11 -m venv env
+   .\env\Scripts\python -m pip install aiohttp pillow pillow-heif opencv-python-headless numpy
+   .\env\Scripts\python bin\setup_vision_models.py .\vision-models
+   ```
+
+5. Transfer the worker credential securely into this directory. Restrict its
+   NTFS permissions to the worker's Windows account, and do not use a shared
+   directory. Use the actual private portal origin, then start the worker:
+
+   ```powershell
+   .\env\Scripts\python -m cylibrarian.remote_client --url https://canalave.home.arpa --token-file .\canalave-worker-token --vision-models .\vision-models --threads 4 --gpu-memory-gib 8
+   ```
+
+   Leave PowerShell open while the worker is running. Stop it with Ctrl+C.
+   The portal's ingest status shows connected workers.
+
+The HTTPS certificate must validate for the configured portal hostname. For a
+private CA, provide its certificate with `--ca-file PATH`; verification cannot be
+disabled. The worker connects only to a local Ollama server, uses the model
+names configured on Canalave, and requests GPU inference. Install the
+same model versions on both machines. `--threads` sets the CPU thread count for
+Ollama, OpenCV, and Tesseract (1-256; default 4). This is not a CPU affinity or
+hard core limit.
+
+Optionally add `--gpu-memory-gib 8` to target 8 GiB of VRAM for this worker.
+This requires exactly one NVIDIA GPU and `nvidia-smi` on `PATH`. The worker
+starts its own local Ollama process using the usual model directory, or the
+directory specified by `OLLAMA_MODELS`. It stops that process on exit and does
+not restart the existing Ollama server. The target uses Ollama's VRAM reserve;
+it is **not a hard cap** and actual usage may temporarily exceed it. Other
+GPU applications, including an existing Ollama server, use VRAM independently.
+Without this option, the worker uses the existing local Ollama server and does
+not set a VRAM budget. Change the budget by restarting the worker with a new
+value.
+
+Status shows workers seen within the last 45 seconds. Work is leased for five
+minutes and renewed while processing; a disconnected worker's unfinished job
+becomes available again after its lease expires. Original images larger than
+128 MiB remain on Canalave for local processing. Active ingest time includes
+remote work, including a disconnected worker's lease until expiry.
+Pausing ingest stops new remote jobs and cancels existing leases at the next
+worker heartbeat. The database lease columns are additive; rolling back to an
+older plugin leaves them unused. After restarting the new plugin, unfinished
+leases expire before those files can be reassigned.
 
 ## Inbox and retention
 

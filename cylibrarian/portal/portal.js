@@ -10,6 +10,9 @@ let passwordBypass = false;
 let activeTag = "";
 let excludedItem = null;
 let tagOffset = 0;
+let pendingOffset = 0;
+let pendingSelected = new Set();
+let pendingRequest = 0;
 let messageTimer = null;
 
 function message(text) {
@@ -46,6 +49,9 @@ function showLogin() {
   $("results").replaceChildren();
   $("detail").replaceChildren();
   $("review").replaceChildren();
+  $("pending-images").replaceChildren();
+  pendingSelected.clear();
+  pendingRequest++;
   $("face").replaceChildren();
   $("status").textContent = "";
   $("archive-stats").textContent = "";
@@ -90,7 +96,7 @@ function videoType(name) {
   return ["mp4", "m4v", "mov", "webm", "mkv", "avi", "mpg", "mpeg", "3gp", "mts", "m2ts"].includes(name.toLowerCase().split(".").pop());
 }
 function panel(name) {
-  for (const id of ["browse", "item-page", "tag-page", "reviews", "faces", "ingest", "trash"]) $(id).hidden = id !== name;
+  for (const id of ["browse", "item-page", "tag-page", "reviews", "pending-review", "faces", "ingest", "trash"]) $(id).hidden = id !== name;
 }
 document.querySelectorAll("[data-panel]").forEach((entry) => {
   entry.addEventListener("click", () => {
@@ -99,6 +105,7 @@ document.querySelectorAll("[data-panel]").forEach((entry) => {
     if (entry.dataset.panel === "ingest") run(status);
     if (entry.dataset.panel === "tag-page") run(loadTags);
     if (entry.dataset.panel === "trash") run(loadTrash);
+    if (entry.dataset.panel === "pending-review") run(loadPending);
   });
 });
 $("login-form").addEventListener("submit", (event) => {
@@ -161,8 +168,14 @@ $("back-to-browse").addEventListener("click", () => run(async () => {
 }));
 $("nsfw").addEventListener("change", () => run(async () => {
   const tagsOpen = !$("tag-page").hidden;
+  const pendingOpen = !$("pending-review").hidden;
   offset = 0;
   tagOffset = 0;
+  pendingOffset = 0;
+  pendingSelected.clear();
+  pendingRequest++;
+  $("pending-images").replaceChildren();
+  pendingCount();
   reviewSeen = [];
   faceSeen = [];
   $("detail").replaceChildren();
@@ -170,9 +183,75 @@ $("nsfw").addEventListener("change", () => run(async () => {
   $("face").replaceChildren();
   await browse();
   history.pushState({}, "", browsePath());
-  panel(tagsOpen ? "tag-page" : "browse");
+  panel(tagsOpen ? "tag-page" : pendingOpen ? "pending-review" : "browse");
   if (tagsOpen) await loadTags();
+  if (pendingOpen) await loadPending();
 }));
+function pendingCount() {
+  $("pending-count").textContent = `${pendingSelected.size} selected on this page.`;
+  $("pending-trash-selected").disabled = pendingSelected.size === 0;
+}
+async function loadPending() {
+  const request = ++pendingRequest;
+  pendingSelected.clear();
+  pendingCount();
+  $("pending-images").replaceChildren(node("p", "Loading pending images."));
+  const data = await api("pending-images", {offset: pendingOffset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
+  if (request !== pendingRequest) return;
+  if (!data.items.length && pendingOffset > 0) {
+    pendingOffset = Math.max(0, pendingOffset - 30);
+    return loadPending();
+  }
+  const target = $("pending-images");
+  target.replaceChildren();
+  if (!data.items.length) target.append(node("p", "No pending images."));
+  for (const item of data.items) {
+    const label = node("label");
+    label.className = "pending-choice";
+    const checkbox = node("input");
+    checkbox.type = "checkbox";
+    checkbox.value = item.id;
+    checkbox.setAttribute("aria-label", `Select ${item.name}`);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) pendingSelected.add(item.id);
+      else pendingSelected.delete(item.id);
+      label.classList.toggle("selected", checkbox.checked);
+      pendingCount();
+    });
+    const image = node("img");
+    image.alt = "Pending image";
+    image.loading = "lazy";
+    image.src = mediaUrl(item.id, true);
+    label.append(checkbox, image);
+    target.append(label);
+  }
+  $("pending-previous").hidden = pendingOffset === 0;
+  $("pending-next").hidden = !data.more;
+  pendingCount();
+}
+$("pending-select-all").addEventListener("click", () => {
+  $("pending-images").querySelectorAll('input[type="checkbox"]').forEach((entry) => {
+    entry.checked = true;
+    entry.dispatchEvent(new Event("change"));
+  });
+});
+$("pending-clear").addEventListener("click", () => {
+  $("pending-images").querySelectorAll('input[type="checkbox"]').forEach((entry) => {
+    entry.checked = false;
+    entry.dispatchEvent(new Event("change"));
+  });
+});
+$("pending-trash-selected").addEventListener("click", () => run(async () => {
+  if (!pendingSelected.size || !window.confirm(`Move ${pendingSelected.size} selected images to Trash?`)) return;
+  const result = await api("pending-trash", {
+    item_ids: [...pendingSelected], include_nsfw: includeNsfw(), nsfw_only: includeNsfw()
+  });
+  await loadPending();
+  await status();
+  message(`Moved ${result.moved} to Trash; ${result.skipped} no longer eligible or currently busy.`);
+}));
+$("pending-previous").addEventListener("click", () => run(async () => { pendingOffset = Math.max(0, pendingOffset - 30); await loadPending(); }));
+$("pending-next").addEventListener("click", () => run(async () => { pendingOffset += 30; await loadPending(); }));
 async function loadTags() {
   const data = await api("tags", {offset: tagOffset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), sort: $("tag-order").value});
   const list = $("tag-list");
@@ -239,7 +318,7 @@ async function browse() {
       image.loading = "lazy";
       image.src = mediaUrl(item.id, true);
       open.append(image);
-      if (videoType(item.name)) {
+      if (item.kind === "file" && videoType(item.name)) {
         open.classList.add("video-thumbnail");
         const play = node("span", "\u25b6");
         play.className = "play-icon";
@@ -536,7 +615,15 @@ async function loadReview(id = null) {
   metadata.append(node("summary", "Metadata"), node("p", item.name), node("p", `ID: ${item.item_id} · ${item.classification}`));
   target.append(metadata);
   if (item.excerpt) target.append(node("pre", item.excerpt));
-  preview(target, item.preview);
+  if (videoType(item.name)) {
+    const video = node("video");
+    video.controls = true;
+    video.preload = "metadata";
+    video.src = mediaUrl(item.item_id, false, true);
+    target.append(video);
+  } else {
+    preview(target, item.preview);
+  }
   const tagSection = node("details");
   tagSection.className = "tag-section";
   tagSection.open = true;
@@ -688,6 +775,7 @@ async function status() {
   const recentSubmissions = (data.recent_submissions || []).map((job) => `${job.id} ${job.name}: ${job.status}${job.error ? `: ${job.error}` : ""}`);
   $("status").textContent = [
     `State: ${data.state}`,
+    `Connected desktop workers: ${data.connected_workers ?? 0}`,
     `Inbox jobs: ${jobs}`,
     `Submission jobs: ${submissions}`,
     `Files queued for analysis: ${data.queued_files ?? "Unavailable"}`,

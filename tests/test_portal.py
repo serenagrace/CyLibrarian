@@ -76,6 +76,88 @@ def test_browse_page_totals(daemon):
     asyncio.run(run())
 
 
+def test_pending_images_trash_only_eligible_unlocked_images(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = []
+            for name, explicit in (
+                ("one.png", False),
+                ("two.JPG", False),
+                ("private.png", True),
+                ("movie.mp4", False),
+                ("done.png", False),
+            ):
+                stage = await daemon.prepare_upload()
+                Path(stage["path"]).write_bytes(name.encode())
+                item = await daemon.submit("file", stage["token"], name, explicit, {})
+                ids.append(item["item_id"])
+                await daemon.store.process_next()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE analysis_jobs SET status='complete' WHERE item_id=%s",
+                    (uuid.UUID(ids[4]),),
+                )
+            listed = await daemon.store.pending_images()
+            assert {item["id"] for item in listed["items"]} == set(ids[:2])
+            assert [
+                item["id"]
+                for item in (await daemon.store.pending_images(0, True, True))["items"]
+            ] == [ids[2]]
+            async with await daemon.store.connect() as lock:
+                await lock.execute(
+                    "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
+                    (uuid.UUID(ids[0]),),
+                )
+                result = await daemon.store.pending_trash(ids)
+                assert result == {"moved": 1, "skipped": 4}
+            result = await daemon.store.pending_trash([ids[0], ids[2]], True, True)
+            assert result == {"moved": 1, "skipped": 1}
+            result = await daemon.store.pending_trash([ids[0], ids[4]])
+            assert result == {"moved": 1, "skipped": 1}
+            assert (await daemon.store.pending_images())["items"] == []
+            assert (await daemon.store.trash_restore(ids[0]))["found"]
+            assert [
+                item["id"] for item in (await daemon.store.pending_images())["items"]
+            ] == [ids[0]]
+            assert (await daemon.store.portal_item(ids[4]))["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_pending_images_pagination_and_batch_limit(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4() for _ in range(31)]
+            async with await daemon.store.connect() as conn:
+                for item_id in ids:
+                    await conn.execute(
+                        """INSERT INTO items (id,kind,name,classification,archived_at)
+                           VALUES (%s,'file','sample.png','unknown',now())""",
+                        (item_id,),
+                    )
+                    await conn.execute(
+                        "INSERT INTO analysis_jobs (item_id,status) VALUES (%s,'queued')",
+                        (item_id,),
+                    )
+            first = await daemon.store.pending_images()
+            second = await daemon.store.pending_images(30)
+            assert len(first["items"]) == 30 and first["more"]
+            assert len(second["items"]) == 1 and not second["more"]
+            assert {item["id"] for item in first["items"] + second["items"]} == {
+                str(item_id) for item_id in ids
+            }
+            with pytest.raises(ValueError):
+                await daemon.store.pending_trash([str(item_id) for item_id in ids])
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_review_confirm_all_and_trash_lifecycle(daemon):
     async def run():
         await daemon.initialize()
@@ -1138,6 +1220,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             "processed_files": 11,
             "disk_usage_bytes": 2048,
             "active_seconds": 65,
+            "connected_workers": 2,
             "average_analysis_seconds": 10,
             "average_ingest_uptime_seconds": 13,
             "analysis_eta_seconds": 10,
@@ -1147,11 +1230,12 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
         review_deleted = False
         item_trashed = False
         capture_page_trash = False
+        pending_removed = False
         trash_items = []
         calls = []
 
         async def request(daemon, operation, **kwargs):
-            nonlocal review_deleted, item_trashed, capture_page_trash
+            nonlocal review_deleted, item_trashed, capture_page_trash, pending_removed
             calls.append((operation, kwargs))
             if operation == "portal_list":
                 return {
@@ -1181,12 +1265,26 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 }
             if operation == "ingest_status":
                 return progress
+            if operation == "pending_images":
+                return {
+                    "items": (
+                        []
+                        if pending_removed
+                        else [{"id": item["id"], "name": item["name"]}]
+                    ),
+                    "more": False,
+                }
+            if operation == "pending_trash":
+                pending_removed = True
+                assert kwargs["item_ids"] == [item["id"]]
+                return {"moved": 1, "skipped": 0}
             if operation == "review_item":
                 if review_deleted:
                     return {"found": False}
                 return {
                     "found": True,
                     "name": item["name"],
+                    "kind": item["kind"],
                     "item_id": item["id"],
                     "classification": "unknown",
                     "preview": b"synthetic",
@@ -1398,6 +1496,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "document.querySelector('#archive-stats').textContent.includes('2.0 KiB') && "
                                     "document.querySelector('#analysis-eta').textContent.includes('10s') && "
                                     "document.querySelector('#status').textContent.includes('analysis this uptime: 13s') && "
+                                    "document.querySelector('#status').textContent.includes('Connected desktop workers: 2') && "
                                     "document.querySelector('#progress-label').textContent.includes('0/1')"
                                 ):
                                     break
@@ -1416,6 +1515,39 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "!document.querySelector('#message').hidden && "
                                 "document.querySelector('#message').textContent === 'Synthetic error' && "
                                 "getComputedStyle(document.querySelector('#message')).position === 'fixed'"
+                            )
+                            await evaluate(
+                                "document.querySelector('[data-panel=\"pending-review\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#pending-images input') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Pending images did not load")
+                            await evaluate(
+                                "document.querySelector('#pending-select-all').click()"
+                            )
+                            assert await evaluate(
+                                "document.querySelector('#pending-count').textContent.includes('1 selected') && "
+                                "!document.querySelector('#pending-trash-selected').disabled"
+                            )
+                            await evaluate(
+                                "window.confirm = () => true; "
+                                "document.querySelector('#pending-trash-selected').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#message').textContent.includes('Moved 1 to Trash')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Pending Trash submission failed")
+                            assert await evaluate(
+                                "document.querySelector('#pending-images').textContent.includes('No pending images')"
                             )
                             await evaluate(
                                 "document.querySelector('[data-panel=\"tag-page\"]').click()"
@@ -1919,6 +2051,21 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 else:
                                     raise AssertionError(
                                         "Video player did not request compatible playback"
+                                    )
+                                review_deleted = False
+                                await evaluate(
+                                    "document.querySelector('[data-panel=\"reviews\"]').click(); "
+                                    "document.querySelector('#load-review').click()"
+                                )
+                                for _ in range(100):
+                                    if await evaluate(
+                                        "document.querySelector('#review video')?.getAttribute('src').includes('playback=true')"
+                                    ):
+                                        break
+                                    await asyncio.sleep(0.1)
+                                else:
+                                    raise AssertionError(
+                                        "Review did not request video playback"
                                     )
                             item["name"] = "sample.png"
                             await evaluate(

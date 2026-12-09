@@ -229,6 +229,7 @@ class LibrarianCog(commands.Cog):
         )
         lines = [
             f"State: {result['state']}",
+            f"Connected desktop workers: {result.get('connected_workers', 0)}",
             f"Inbox jobs: {jobs}",
             f"Submission jobs: {submissions}",
             f"Archived files (including Trash): {result['archived_files']}",

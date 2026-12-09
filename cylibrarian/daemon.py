@@ -21,6 +21,7 @@ from cynthia.utils.ipc import IPCError
 
 from .faces import Faces
 from .inbox import IMAGE_SUFFIXES, VIDEO_SUFFIXES, Inbox
+from .remote_worker import RemoteWorker
 from .store import Store, sync_directory
 from .tagger import EnsembleTagger, LocalRuntime, Tagger
 from .vision import VisualAnalyzer
@@ -201,6 +202,11 @@ class LibrarianDaemon(ServiceDaemon):
             self.analysis_idle_threads = idle_threads
             self.analysis_batch_size = batch_size
             self.gpu_reserve_mib = gpu_reserve
+            remote_enabled = self.context.config.get(
+                "canalave.remote_worker_enabled", False
+            )
+            if type(remote_enabled) is not bool:
+                raise ValueError("canalave.remote_worker_enabled must be a boolean")
             gpu = self.context.config.get("canalave.analysis_gpu", False)
             if type(gpu) is not bool:
                 raise ValueError("canalave.analysis_gpu must be a boolean")
@@ -239,6 +245,8 @@ class LibrarianDaemon(ServiceDaemon):
                 self.ingest_permit.set()
             self.ingest_active = 0
             self.analysis_active = False
+            self.local_batch = set()
+            self.remote_worker = RemoteWorker(self, remote_enabled)
             self.work_active = 0
             self.started_at = datetime.now(timezone.utc)
             self.work_started = None
@@ -392,7 +400,7 @@ class LibrarianDaemon(ServiceDaemon):
 
     @property
     def operations(self):
-        return {
+        operations = {
             "prepare_upload": self.prepare_upload,
             "submit": self.submit,
             "search": self.search,
@@ -409,6 +417,8 @@ class LibrarianDaemon(ServiceDaemon):
             "review_accept_tag": self.review_accept_tag,
             "review_confirm_all": self.store.review_confirm_all,
             "review_trash": self.store.review_trash,
+            "pending_images": self.store.pending_images,
+            "pending_trash": self.store.pending_trash,
             "trash_list": self.store.trash_list,
             "trash_restore": self.store.trash_restore,
             "trash_empty": self.store.trash_empty,
@@ -432,6 +442,16 @@ class LibrarianDaemon(ServiceDaemon):
             "portal_collection_create": self.store.portal_collection_create,
             "portal_collection_change": self.store.portal_collection_change,
         }
+        if self.remote_worker.enabled:
+            operations.update(
+                worker_claim=self.remote_worker.claim,
+                worker_heartbeat=self.remote_worker.heartbeat,
+                worker_image=self.remote_worker.image,
+                worker_guidance=self.remote_worker.guidance,
+                worker_complete=self.remote_worker.complete,
+                worker_release=self.remote_worker.release,
+            )
+        return operations
 
     async def prepare_upload(self):
         token = uuid.uuid4().hex
@@ -488,6 +508,7 @@ class LibrarianDaemon(ServiceDaemon):
 
     async def ingest_status(self):
         result = await self.inbox.status()
+        result["connected_workers"] = self.remote_worker.connected()
         async with await self.store.connect() as conn:
             cursor = await conn.execute(
                 "SELECT count(*) AS count FROM analysis_metrics WHERE completed_at >= %s",
@@ -678,6 +699,7 @@ class LibrarianDaemon(ServiceDaemon):
             cur = await conn.execute("""SELECT EXISTS (
                      SELECT 1 FROM analysis_jobs a JOIN items i ON i.id=a.item_id
                      WHERE a.status='queued' AND a.next_attempt_at <= now()
+                       AND (a.remote_lease_until IS NULL OR a.remote_lease_until <= clock_timestamp())
                        AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL
                        AND i.kind IN ('text','file')
                    ) AS pending""")
@@ -929,6 +951,7 @@ class LibrarianDaemon(ServiceDaemon):
     async def _gpu_guard_loop(self):
         while self.ns.run:
             try:
+                self.remote_worker.expire()
                 await self._check_gpu_memory()
             except Exception:
                 logger.exception("Canalave GPU memory guard failed")
@@ -1031,23 +1054,27 @@ class LibrarianDaemon(ServiceDaemon):
     async def _analyze_batch(self):
         items = await self.store.analysis_batch_items(limit=self.analysis_batch_size)
         notify = False
-        for stage in ("first", "second", "refine_first", "refine_second", "finish"):
-            for item_id in items:
-                if (
-                    not self.ns.run
-                    or not self.ingest_permit.is_set()
-                    or await self.inbox.state() != "running"
-                    or not self.ingest_permit.is_set()
-                ):
-                    return notify
-                if stage == "finish":
-                    notify |= await self.store.analyze_next(
-                        self.tagger, self.vision, self.faces, item_id=item_id
-                    )
-                else:
-                    await self.store.prepare_analysis_pass(
-                        item_id, self.tagger, self.vision, stage
-                    )
+        self.local_batch = set(items)
+        try:
+            for stage in ("first", "second", "refine_first", "refine_second", "finish"):
+                for item_id in items:
+                    if (
+                        not self.ns.run
+                        or not self.ingest_permit.is_set()
+                        or await self.inbox.state() != "running"
+                        or not self.ingest_permit.is_set()
+                    ):
+                        return notify
+                    if stage == "finish":
+                        notify |= await self.store.analyze_next(
+                            self.tagger, self.vision, self.faces, item_id=item_id
+                        )
+                    else:
+                        await self.store.prepare_analysis_pass(
+                            item_id, self.tagger, self.vision, stage
+                        )
+        finally:
+            self.local_batch.clear()
         return notify
 
     async def _inbox_loop(self):
@@ -1080,6 +1107,7 @@ class LibrarianDaemon(ServiceDaemon):
 
     async def shutdown(self):
         try:
+            await self.remote_worker.close()
             await self.runtime.close()
             await self._command(
                 "pg_ctl", "-D", str(self.data), "-m", "fast", "-w", "stop"

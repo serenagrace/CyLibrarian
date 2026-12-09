@@ -21,6 +21,10 @@ label { display: inline-block; margin: .4rem; }
 #page-numbers [aria-current="page"] { border-color: #e8b44b; font-weight: bold; }
 .play-icon { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); border-radius: 50%; background: #101923cc; padding: .5rem .7rem; color: #fff; pointer-events: none; }
 .pending { position: absolute; bottom: .4rem; left: .4rem; background: #101923; padding: .2rem .4rem; border-radius: .2rem; }
+.pending-choice { display: block; position: relative; margin: 0; border: 2px solid transparent; cursor: pointer; }
+.pending-choice.selected { border-color: #e8b44b; }
+.pending-choice input { position: absolute; top: .3rem; left: .3rem; z-index: 1; }
+.pending-choice img { width: 100%; aspect-ratio: 1; object-fit: cover; margin: 0; }
 .tags { display: flex; flex-wrap: wrap; gap: .4rem; margin: .6rem 0; }
 .tag { display: inline-flex; align-items: center; border: 1px solid #66809d; border-radius: 2rem; overflow: hidden; }
 .tag button { border: 0; border-radius: 0; }

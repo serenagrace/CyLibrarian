@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import os
@@ -48,6 +49,15 @@ FORMAT = {
     },
     "required": ["tags", "safety"],
 }
+VIDEO_INSTRUCTION = (
+    " The image is a contact sheet of sampled video frames, not a single scene."
+    " Do not use contact sheet as a tag."
+)
+
+
+def analysis_protocol():
+    payload = json.dumps([1, PROMPT, VIDEO_INSTRUCTION, FORMAT], sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class AnalysisUnavailable(Exception):
@@ -56,7 +66,12 @@ class AnalysisUnavailable(Exception):
 
 def normalize_tag(name):
     name = " ".join(name.casefold().split())
-    return re.sub(r"^(?:#\s*)+", "", name).replace(" ", "_")
+    name = re.sub(r"^(?:#\s*)+", "", name).replace(" ", "_")
+    return re.sub(r"_(?:-_)+", "-", name)
+
+
+def is_contact_sheet_tag(name):
+    return normalize_tag(name).replace("-", "_") == "contact_sheet"
 
 
 class LocalRuntime:
@@ -64,6 +79,7 @@ class LocalRuntime:
         self.models = str(models)
         self.gpu = gpu
         self.gpu_reserve_mib = 4096
+        self.no_prune = False
         self.on_gpu_oom = None
         self.process = None
         self.endpoint = None
@@ -93,6 +109,8 @@ class LocalRuntime:
                 OLLAMA_GPU_OVERHEAD=str(self.gpu_reserve_mib * 1024 * 1024),
                 OLLAMA_KEEP_ALIVE="5m",
             )
+            if self.no_prune:
+                env["OLLAMA_NOPRUNE"] = "1"
             if not self.gpu:
                 env["CUDA_VISIBLE_DEVICES"] = "-1"
             nice = shutil.which("nice")
@@ -193,6 +211,7 @@ def parse_response(response):
             name = normalize_tag(name)
             if (
                 1 <= len(name) <= 64
+                and not is_contact_sheet_tag(name)
                 and all(character.isalnum() or character in " -_" for character in name)
                 and (
                     name not in clean
@@ -252,7 +271,7 @@ class Tagger:
             raise AnalysisUnavailable("A local model is required")
         prompt = PROMPT
         if kind == "video":
-            prompt += " The image is a contact sheet of sampled video frames, not a single scene."
+            prompt += VIDEO_INSTRUCTION
         if feedback:
             prompt += (
                 "\n\nThe following are owner decisions on other, potentially related "
@@ -355,10 +374,14 @@ class EnsembleTagger:
             for tag in result["tags"]:
                 if tag["confidence"] != "low":
                     name = normalize_tag(tag["name"])
-                    if name and (
-                        name not in confidence
-                        or rank[tag["confidence"]]
-                        > rank[confidence[name]["confidence"]]
+                    if (
+                        name
+                        and not is_contact_sheet_tag(name)
+                        and (
+                            name not in confidence
+                            or rank[tag["confidence"]]
+                            > rank[confidence[name]["confidence"]]
+                        )
                     ):
                         confidence[name] = {
                             "name": name,

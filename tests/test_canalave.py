@@ -498,6 +498,7 @@ def test_status_command_displays_summary():
         "processed_files": 2,
         "disk_usage_bytes": 2048,
         "active_seconds": 65,
+        "connected_workers": 2,
         "average_analysis_seconds": 10,
         "average_ingest_uptime_seconds": 13,
         "analysis_eta_seconds": 30,
@@ -509,6 +510,7 @@ def test_status_command_displays_summary():
     embed = event.followup.send.await_args.kwargs["embed"]
     for expected in (
         "job-1",
+        "Connected desktop workers: 2",
         "job-2",
         "Archived files (including Trash): 5",
         "Files queued for analysis: 3",
