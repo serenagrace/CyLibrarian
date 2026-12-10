@@ -292,6 +292,7 @@ def test_local_runtime_respects_gpu_opt_in(tmp_path, monkeypatch):
         private_runtime = LocalRuntime(tmp_path, gpu=True)
         private_runtime.gpu_reserve_mib = 10240
         private_runtime.no_prune = True
+        private_runtime.max_loaded_models = 2
         await private_runtime.start()
         assert envs[0]["CUDA_VISIBLE_DEVICES"] == "-1"
         assert "CUDA_VISIBLE_DEVICES" not in envs[1]
@@ -300,6 +301,8 @@ def test_local_runtime_respects_gpu_opt_in(tmp_path, monkeypatch):
         assert envs[1]["OLLAMA_KEEP_ALIVE"] == "5m"
         assert envs[2]["OLLAMA_GPU_OVERHEAD"] == str(10240 * 1024 * 1024)
         assert envs[2]["OLLAMA_NOPRUNE"] == "1"
+        assert envs[0]["OLLAMA_MAX_LOADED_MODELS"] == "1"
+        assert envs[2]["OLLAMA_MAX_LOADED_MODELS"] == "2"
 
     asyncio.run(run())
 

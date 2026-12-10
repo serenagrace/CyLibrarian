@@ -282,14 +282,16 @@ def create_router(context):
                 raise HTTPException(401)
 
         worker_operations = {
-            "claim": ("worker_claim", {"client"}),
+            "claim": ("worker_claim", {"client", "max_leases"}),
             "heartbeat": ("worker_heartbeat", {"client", "lease"}),
+            "heartbeat_many": ("worker_heartbeat_many", {"client", "leases"}),
             "guidance": ("worker_guidance", {"client", "lease", "first", "second"}),
             "complete": (
                 "worker_complete",
                 {"client", "lease", "visual", "refined_first", "refined_second"},
             ),
             "release": ("worker_release", {"client", "lease"}),
+            "release_many": ("worker_release_many", {"client", "leases"}),
         }
 
         @router.post(

@@ -15,8 +15,13 @@ from test_canalave import daemon
 
 from cylibrarian.portal_auth import create_credentials, load_credentials
 from cylibrarian.remote_auth import create_token, load_token
-from cylibrarian.remote_client import DesktopWorker, gpu_reserve_mib
-from cylibrarian.tagger import LocalRuntime
+from cylibrarian.remote_client import (
+    BatchWorker,
+    DesktopWorker,
+    WorkerDisplay,
+    gpu_reserve_mib,
+)
+from cylibrarian.tagger import AnalysisUnavailable, LocalRuntime, analysis_protocol
 from cylibrarian.web import create_router
 
 
@@ -108,6 +113,7 @@ def test_desktop_budget_configures_private_runtime(tmp_path, monkeypatch):
     assert runtime.models == str(tmp_path / "models")
     assert runtime.gpu_reserve_mib == 10240
     assert runtime.no_prune
+    assert runtime.max_loaded_models == 2
 
 
 def test_desktop_closes_owned_runtime_on_failure():
@@ -120,6 +126,370 @@ def test_desktop_closes_owned_runtime_on_failure():
         with pytest.raises(RuntimeError, match="failed"):
             await worker.run()
         runtime.close.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_worker_display_tracks_model_residency_without_scrollback():
+    async def run():
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        class Response:
+            def __init__(self, models):
+                self.models = models
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            def raise_for_status(self):
+                pass
+
+            async def json(self):
+                return {"models": self.models}
+
+        class Session:
+            def __init__(self):
+                self.models = [
+                    {"name": "first:latest", "size": 100, "size_vram": 100},
+                    {"name": "second:4b", "size": 100, "size_vram": 50},
+                ]
+
+            def get(self, url):
+                assert url == "http://127.0.0.1:11434/api/ps"
+                if self.models is None:
+                    raise TimeoutError()
+                return Response(self.models)
+
+        worker = BatchWorker(
+            "https://canalave.test", "a" * 64, None, 4, None, None, 32, 1024**3
+        )
+        stream = Terminal()
+        display = WorkerDisplay(worker, stream)
+        display.start()
+        display.set_models({"first_model": "first", "second_model": "second:4b"})
+        session = Session()
+        await display.poll_models(session)
+        display.render()
+        screen = stream.getvalue().split("\x1b[H\x1b[2J")[-1]
+        assert "Batch size: 32" in screen
+        assert "first: loaded, GPU 100%" in screen
+        assert "second:4b: loaded, GPU 50%" in screen
+        assert "Both loaded: yes  Both fully on GPU: no" in screen
+
+        session.models[1]["size_vram"] = 100
+        await display.poll_models(session)
+        display.render()
+        assert "Both loaded: yes  Both fully on GPU: yes" in stream.getvalue()
+        del session.models[1]["size_vram"]
+        await display.poll_models(session)
+        display.render()
+        assert (
+            "Both loaded: yes  Both fully on GPU: unknown"
+            in stream.getvalue().split("\x1b[H\x1b[2J")[-1]
+        )
+        session.models = None
+        await display.poll_models(session)
+        display.render()
+        assert (
+            "Models: status unavailable" in stream.getvalue().split("\x1b[H\x1b[2J")[-1]
+        )
+        display.close()
+        assert stream.getvalue().startswith("\x1b[?1049h\x1b[?25l")
+        assert stream.getvalue().endswith("\x1b[?25h\x1b[?1049l")
+
+    asyncio.run(run())
+
+
+def test_worker_display_noninteractive_deduplicates_warnings():
+    worker = DesktopWorker("https://canalave.test", "a" * 64, None, 4, None)
+    stream = io.StringIO()
+    display = WorkerDisplay(worker, stream)
+    display.start()
+    display.warn("Retrying.")
+    display.warn("Retrying.")
+    display.close()
+    assert stream.getvalue().count("Retrying.") == 1
+    assert "\x1b" not in stream.getvalue()
+
+
+def test_batch_worker_respects_memory_limit_and_groups_model_passes(monkeypatch):
+    async def run():
+        calls = []
+
+        class Model:
+            def __init__(self, first, *args, **kwargs):
+                self.model = first
+
+            async def analyze(self, kind, content, preview, **kwargs):
+                calls.append((self.model, preview))
+                return self.model, {"safety": "safe", "tags": []}
+
+        monkeypatch.setattr("cylibrarian.remote_client.Tagger", Model)
+        worker = BatchWorker(
+            "https://canalave.test",
+            "a" * 64,
+            SimpleNamespace(
+                analyze=lambda image, preview: {
+                    "tags": [],
+                    "ocr": "",
+                    "faces": [],
+                    "similarity_hash": None,
+                }
+            ),
+            4,
+            None,
+            None,
+            2,
+            8,
+        )
+        jobs = [
+            {
+                "lease": str(uuid.uuid4()),
+                "protocol": analysis_protocol(),
+                "kind": "image",
+                "preview": str(index),
+                "size_bytes": 3,
+                "first_model": "one",
+                "second_model": "two",
+            }
+            for index in range(3)
+        ]
+        queue = iter(jobs)
+
+        async def call(session, operation, **kwargs):
+            if operation == "claim":
+                return {"job": next(queue)}
+            if operation == "guidance":
+                return {}
+            return {"complete": True, "released": 1}
+
+        worker.call = call
+        worker.image = AsyncMock(side_effect=lambda *args: io.BytesIO(b"abc"))
+        batch = await worker.prefetch(None)
+        assert len(batch) == 2 and worker.cached_bytes == 8
+        assert await worker.prefetch(None) == []
+        assert worker.cached_bytes == 8
+        await worker.analyze_batch(None, batch)
+        assert calls == [("one", "0"), ("one", "1"), ("two", "0"), ("two", "1")]
+        assert worker.cached_bytes == 0 and not worker.leases
+
+    asyncio.run(run())
+
+
+def test_batch_discards_download_if_lease_is_revoked():
+    async def run():
+        worker = BatchWorker(
+            "https://canalave.test", "a" * 64, None, 4, None, None, 2, 8
+        )
+        lease = str(uuid.uuid4())
+        job = {
+            "lease": lease,
+            "protocol": analysis_protocol(),
+            "kind": "image",
+            "preview": "a",
+            "size_bytes": 3,
+            "first_model": "one",
+            "second_model": "two",
+        }
+        jobs = iter([job, None])
+        downloading = asyncio.Event()
+        proceed = asyncio.Event()
+        worker.call = AsyncMock(side_effect=lambda *args, **kwargs: {"job": next(jobs)})
+
+        async def image(*args):
+            downloading.set()
+            await proceed.wait()
+            return io.BytesIO(b"abc")
+
+        worker.image = image
+        task = asyncio.create_task(worker.prefetch(None))
+        await downloading.wait()
+        worker.discard(lease)
+        proceed.set()
+        assert await task == []
+        assert worker.cached_bytes == 0 and not worker.leases
+
+    asyncio.run(run())
+
+
+def test_batch_cli_configures_two_models_and_bounds(tmp_path, monkeypatch):
+    from cylibrarian import remote_client
+
+    token_file = tmp_path / "token"
+    token_file.write_text("a" * 64)
+    monkeypatch.setattr(remote_client, "gpu_reserve_mib", lambda budget: 6144)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "remote_client",
+            "--url",
+            "https://canalave.test",
+            "--token-file",
+            str(token_file),
+            "--vision-models",
+            str(tmp_path),
+            "--gpu-memory-gib",
+            "10",
+            "--batch-size",
+            "1024",
+            "--prefetch-memory-gib",
+            "8",
+        ],
+    )
+    workers = []
+
+    class Worker:
+        def __init__(self, *args):
+            workers.append(args)
+
+        async def run(self):
+            pass
+
+    monkeypatch.setattr(remote_client, "BatchWorker", Worker)
+    monkeypatch.setattr(
+        remote_client.asyncio, "run", lambda coroutine: coroutine.close()
+    )
+    remote_client.main()
+    runtime, batch_size, memory = workers[0][-3:]
+    assert runtime.max_loaded_models == 2
+    assert runtime.gpu_reserve_mib == 6144
+    assert runtime.keep_alive == "1h"
+    assert batch_size == 1024 and memory == 8 * 1024**3
+
+
+@pytest.mark.parametrize("size", ["0", "1025"])
+def test_batch_cli_rejects_out_of_range_size(tmp_path, monkeypatch, size):
+    from cylibrarian import remote_client
+
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "remote_client",
+            "--url",
+            "https://canalave.test",
+            "--token-file",
+            str(tmp_path / "token"),
+            "--vision-models",
+            str(tmp_path),
+            "--batch-size",
+            size,
+        ],
+    )
+    with pytest.raises(SystemExit):
+        remote_client.main()
+
+
+def test_batch_prefetch_runs_while_model_pass_is_active(monkeypatch):
+    async def run():
+        class Session:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+        monkeypatch.setattr("cylibrarian.remote_client.aiohttp.ClientSession", Session)
+        monkeypatch.setattr(
+            "cylibrarian.remote_client.aiohttp.TCPConnector", lambda **kwargs: None
+        )
+        worker = BatchWorker(
+            "https://canalave.test", "a" * 64, None, 4, None, None, 2, 8
+        )
+        model_running = asyncio.Event()
+        prefetch_running = asyncio.Event()
+        finished = asyncio.Event()
+        calls = 0
+
+        async def prefetch(session):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return [{"job": {"lease": "first"}}]
+            assert model_running.is_set()
+            prefetch_running.set()
+            return []
+
+        async def analyze(session, batch):
+            model_running.set()
+            await asyncio.wait_for(prefetch_running.wait(), 1)
+            finished.set()
+
+        worker.prefetch = prefetch
+        worker.analyze_batch = analyze
+        worker.release = AsyncMock()
+        task = asyncio.create_task(worker._run())
+        await asyncio.wait_for(finished.wait(), 1)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        worker.release.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_batch_refinement_failure_keeps_baseline_and_other_items(monkeypatch):
+    async def run():
+        class Model:
+            def __init__(self, first, *args, **kwargs):
+                self.model = first
+
+            async def analyze(self, kind, content, preview, **kwargs):
+                if preview == "0" and kwargs:
+                    raise AnalysisUnavailable("refinement unavailable")
+                return self.model, {"model": self.model, "refined": bool(kwargs)}
+
+        monkeypatch.setattr("cylibrarian.remote_client.Tagger", Model)
+        worker = BatchWorker(
+            "https://canalave.test",
+            "a" * 64,
+            SimpleNamespace(analyze=lambda image, preview: {}),
+            4,
+            None,
+            None,
+            2,
+            8,
+        )
+        batch = []
+        for preview in ("0", "1"):
+            lease = str(uuid.uuid4())
+            entry = {
+                "job": {
+                    "lease": lease,
+                    "kind": "image",
+                    "preview": preview,
+                    "first_model": "one",
+                    "second_model": "two",
+                },
+                "image": None,
+                "bytes": 1,
+            }
+            batch.append(entry)
+            worker.leases[lease] = entry
+            worker.cached_bytes += 1
+        completed = []
+
+        async def call(session, operation, **kwargs):
+            if operation == "guidance":
+                return {"feedback": ["example"]}
+            if operation == "complete":
+                completed.append(kwargs)
+            return {}
+
+        worker.call = call
+        await worker.analyze_batch(None, batch)
+        assert len(completed) == 2
+        assert completed[0]["refined_first"] is None
+        assert completed[0]["refined_second"] is None
+        assert completed[1]["refined_first"]["refined"]
+        assert completed[1]["refined_second"]["refined"]
+        assert not worker.leases and worker.cached_bytes == 0
 
     asyncio.run(run())
 
@@ -215,6 +585,62 @@ def test_remote_worker_leases_and_completes_without_local_duplication(daemon):
             )
             assert data
             assert second
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_batch_leases_are_fair_renewable_and_releasable(daemon):
+    async def run():
+        await daemon.initialize()
+        daemon.remote_worker.enabled = True
+        try:
+            await daemon.inbox.set_state("running")
+            for color in ("red", "green", "blue", "yellow"):
+                await add_image(daemon, color)
+            first, second = str(uuid.uuid4()), str(uuid.uuid4())
+            claimed = [
+                (await daemon.remote_worker.claim(first, max_leases=8))["job"]
+                for _ in range(3)
+            ]
+            assert claimed[0] and claimed[1] and claimed[2] is None
+            other = (await daemon.remote_worker.claim(second, max_leases=8))["job"]
+            assert other
+            leases = [job["lease"] for job in claimed[:2]]
+            result = await daemon.remote_worker.heartbeat_many(first, leases)
+            assert result["active"] and set(result["leases"]) == set(leases)
+            with pytest.raises(ValueError):
+                await daemon.remote_worker.release_many(first, [other["lease"]])
+            assert (await daemon.remote_worker.release_many(first, leases)) == {
+                "released": 2
+            }
+            assert len(await daemon.store.analysis_batch_items()) == 3
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_batch_heartbeat_revokes_trashed_and_paused_leases(daemon):
+    async def run():
+        await daemon.initialize()
+        daemon.remote_worker.enabled = True
+        try:
+            await daemon.inbox.set_state("running")
+            item, _ = await add_image(daemon, "blue")
+            client = str(uuid.uuid4())
+            job = (await daemon.remote_worker.claim(client, max_leases=4))["job"]
+            await daemon.store.pending_trash([item["item_id"]])
+            result = await daemon.remote_worker.heartbeat_many(client, [job["lease"]])
+            assert result == {"active": True, "leases": []}
+            assert not daemon.remote_worker.jobs
+            await daemon.store.trash_restore(item["item_id"])
+            job = (await daemon.remote_worker.claim(client, max_leases=4))["job"]
+            await daemon.inbox.set_state("paused")
+            result = await daemon.remote_worker.heartbeat_many(client, [job["lease"]])
+            assert result == {"active": False, "leases": []}
+            assert daemon.work_active == 0
         finally:
             await daemon.shutdown()
 
@@ -451,7 +877,10 @@ def test_worker_api_requires_proxy_and_dedicated_token(daemon, tmp_path, monkeyp
     asyncio.run(run())
 
 
-def test_desktop_worker_executes_full_remote_flow(daemon, tmp_path, monkeypatch):
+@pytest.mark.parametrize("batched", [False, True])
+def test_desktop_worker_executes_full_remote_flow(
+    daemon, tmp_path, monkeypatch, batched
+):
     class Model:
         def __init__(self, *args, **kwargs):
             pass
@@ -516,6 +945,9 @@ def test_desktop_worker_executes_full_remote_flow(daemon, tmp_path, monkeypatch)
         try:
             await daemon.inbox.set_state("running")
             item, _ = await add_image(daemon, "blue")
+            if batched:
+                for color in ("red", "green", "yellow"):
+                    await add_image(daemon, color)
 
             async def request(peer, operation, timeout, **kwargs):
                 return await daemon.operations[operation](**kwargs)
@@ -543,11 +975,28 @@ def test_desktop_worker_executes_full_remote_flow(daemon, tmp_path, monkeypatch)
                 session = SimpleNamespace(
                     post=lambda url, **kwargs: Request(http, url, kwargs, proxy_key)
                 )
-                worker = DesktopWorker(
-                    "https://canalave.test", token, Vision(), 4, None
-                )
-                job = (await worker.call(session, "claim"))["job"]
-                await worker.process(session, job)
+                if batched:
+                    worker = BatchWorker(
+                        "https://canalave.test",
+                        token,
+                        Vision(),
+                        4,
+                        None,
+                        None,
+                        2,
+                        1024**3,
+                    )
+                    batch = await worker.prefetch(session)
+                    assert len(batch) == 2
+                    await worker.analyze_batch(session, batch)
+                    assert not worker.leases
+                    assert daemon.remote_worker.completed == 2
+                else:
+                    worker = DesktopWorker(
+                        "https://canalave.test", token, Vision(), 4, None
+                    )
+                    job = (await worker.call(session, "claim"))["job"]
+                    await worker.process(session, job)
                 detail = await daemon.store.portal_item(item["item_id"])
                 assert set(detail["tags"]) >= {"garden", "flower"}
                 assert daemon.remote_worker.connected() == 1

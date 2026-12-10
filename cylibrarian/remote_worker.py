@@ -13,6 +13,7 @@ from .tagger import analysis_protocol, normalize_tag, parse_response
 LEASE_SECONDS = 300
 MAX_IMAGE_BYTES = 128 * 1024 * 1024
 MAX_WORKER_STATS = 128
+MAX_WORKER_LEASES = 2048
 logger = logging.getLogger(__name__)
 
 
@@ -170,8 +171,10 @@ class RemoteWorker:
             raise ValueError("Unknown worker lease")
         return lease, job
 
-    async def claim(self, client):
+    async def claim(self, client, max_leases=1):
         client = self._client(client)
+        if type(max_leases) is not int or not 1 <= max_leases <= MAX_WORKER_LEASES:
+            raise ValueError("Invalid worker lease limit")
         daemon = self.daemon
         if not daemon.ingest_permit.is_set() or await daemon.inbox.state() != "running":
             return {"job": None}
@@ -180,10 +183,24 @@ class RemoteWorker:
                 if time.monotonic() - job["seen"] >= LEASE_SECONDS:
                     self.jobs.pop(lease)
                     job["work"].__exit__(None, None, None)
-            if any(job["client"] == client for job in self.jobs.values()):
+            owned = sum(job["client"] == client for job in self.jobs.values())
+            if owned >= max_leases:
                 return {"job": None}
             excluded = list(daemon.local_batch | self.local_only)
             async with await daemon.store.connect() as conn:
+                if max_leases > 1:
+                    cursor = await conn.execute(
+                        """SELECT count(*) AS total
+                           FROM analysis_jobs a JOIN items i ON i.id=a.item_id
+                           WHERE a.status='queued' AND a.next_attempt_at <= now()
+                             AND i.trashed_at IS NULL AND i.archived_at IS NOT NULL
+                             AND i.kind='file' AND NOT (a.item_id=ANY(%s::uuid[]))""",
+                        (list(self.local_only),),
+                    )
+                    total = (await cursor.fetchone())["total"]
+                    share = max(1, total // (len(self.clients) + 1))
+                    if owned >= share:
+                        return {"job": None}
                 cursor = await conn.execute(
                     """SELECT a.item_id, a.updated_at, i.kind, i.name, i.content,
                               i.sha256, i.size_bytes
@@ -251,6 +268,7 @@ class RemoteWorker:
                     "kind": kind,
                     "preview": preview,
                     "sha256": item["sha256"] if kind == "image" else None,
+                    "size_bytes": size if kind == "image" else 0,
                     "first_model": daemon.tagger.first.image_model,
                     "second_model": daemon.tagger.second.image_model,
                 }
@@ -292,6 +310,76 @@ class RemoteWorker:
                 raise ValueError("Worker lease expired")
             job["seen"] = time.monotonic()
             return {"active": True}
+
+    async def heartbeat_many(self, client, leases):
+        client = self._client(client)
+        if not isinstance(leases, list) or len(leases) > MAX_WORKER_LEASES:
+            raise ValueError("Invalid worker leases")
+        leases = list(dict.fromkeys(_uuid(lease) for lease in leases))
+        async with self.lock:
+            owned = []
+            for lease in leases:
+                job = self.jobs.get(lease)
+                if job and job["client"] != client:
+                    raise ValueError("Unknown worker lease")
+                if job:
+                    owned.append(lease)
+            active = self.daemon.ingest_permit.is_set() and (
+                await self.daemon.inbox.state() == "running"
+            )
+            renewed = set()
+            async with await self.daemon.store.connect() as conn:
+                if active and owned:
+                    cursor = await conn.execute(
+                        """UPDATE analysis_jobs
+                           SET remote_lease_until=clock_timestamp()+interval '5 minutes'
+                           WHERE remote_lease=ANY(%s::uuid[]) AND status='queued'
+                             AND remote_lease_until > clock_timestamp()
+                             AND EXISTS (SELECT 1 FROM items i
+                                         WHERE i.id=analysis_jobs.item_id
+                                           AND i.trashed_at IS NULL)
+                           RETURNING remote_lease""",
+                        (owned,),
+                    )
+                    renewed = {row["remote_lease"] for row in await cursor.fetchall()}
+                removed = [lease for lease in owned if lease not in renewed]
+                if removed:
+                    await conn.execute(
+                        """UPDATE analysis_jobs SET remote_lease=NULL, remote_lease_until=NULL
+                           WHERE remote_lease=ANY(%s::uuid[])""",
+                        (removed,),
+                    )
+            now = time.monotonic()
+            for lease in owned:
+                if lease in renewed:
+                    self.jobs[lease]["seen"] = now
+                else:
+                    self.jobs.pop(lease)["work"].__exit__(None, None, None)
+            return {"active": active, "leases": [str(lease) for lease in renewed]}
+
+    async def release_many(self, client, leases):
+        client = self._client(client)
+        if not isinstance(leases, list) or len(leases) > MAX_WORKER_LEASES:
+            raise ValueError("Invalid worker leases")
+        leases = list(dict.fromkeys(_uuid(lease) for lease in leases))
+        async with self.lock:
+            owned = []
+            for lease in leases:
+                job = self.jobs.get(lease)
+                if job and job["client"] != client:
+                    raise ValueError("Unknown worker lease")
+                if job:
+                    owned.append(lease)
+            if owned:
+                async with await self.daemon.store.connect() as conn:
+                    await conn.execute(
+                        """UPDATE analysis_jobs SET remote_lease=NULL, remote_lease_until=NULL
+                           WHERE remote_lease=ANY(%s::uuid[])""",
+                        (owned,),
+                    )
+                for lease in owned:
+                    self.jobs.pop(lease)["work"].__exit__(None, None, None)
+            return {"released": len(owned)}
 
     async def image(self, client, lease):
         lease, job = self._job(client, lease)

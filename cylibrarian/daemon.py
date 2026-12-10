@@ -447,10 +447,12 @@ class LibrarianDaemon(ServiceDaemon):
             operations.update(
                 worker_claim=self.remote_worker.claim,
                 worker_heartbeat=self.remote_worker.heartbeat,
+                worker_heartbeat_many=self.remote_worker.heartbeat_many,
                 worker_image=self.remote_worker.image,
                 worker_guidance=self.remote_worker.guidance,
                 worker_complete=self.remote_worker.complete,
                 worker_release=self.remote_worker.release,
+                worker_release_many=self.remote_worker.release_many,
             )
         return operations
 

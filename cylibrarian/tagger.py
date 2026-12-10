@@ -79,6 +79,8 @@ class LocalRuntime:
         self.models = str(models)
         self.gpu = gpu
         self.gpu_reserve_mib = 4096
+        self.max_loaded_models = 1
+        self.keep_alive = "5m"
         self.no_prune = False
         self.on_gpu_oom = None
         self.process = None
@@ -103,7 +105,7 @@ class LocalRuntime:
                 OLLAMA_NO_CLOUD="1",
                 OLLAMA_VULKAN="0",
                 OLLAMA_NUM_PARALLEL="1",
-                OLLAMA_MAX_LOADED_MODELS="1",
+                OLLAMA_MAX_LOADED_MODELS=str(self.max_loaded_models),
                 ROCR_VISIBLE_DEVICES="-1",
                 HIP_VISIBLE_DEVICES="-1",
                 OLLAMA_GPU_OVERHEAD=str(self.gpu_reserve_mib * 1024 * 1024),
@@ -294,7 +296,9 @@ class Tagger:
             + (f"\n\nContent:\n{content[:4000]}" if kind == "text" else ""),
             "format": FORMAT,
             "stream": False,
-            "keep_alive": "5m" if self.runtime else 0,
+            "keep_alive": (
+                getattr(self.runtime, "keep_alive", "5m") if self.runtime else 0
+            ),
             "options": {
                 "temperature": 0,
                 "num_predict": 768,

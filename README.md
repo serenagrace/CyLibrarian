@@ -487,7 +487,13 @@ reload it and restart Cynthia only during an authorized maintenance window.
    OpenCV's `Targets are not supported by the new graph engine for now` is a
    backend warning about target selection, not an analysis failure by itself.
    The OpenCV classifiers and OCR are CPU-only; the warning does not describe
-   Ollama's GPU use.
+   Ollama's GPU use. In an interactive terminal, the worker displays a live
+   status screen instead of logging each completed item. It shows batch size,
+   progress, and whether both models are loaded and fully on the GPU. Model
+   residency comes from Ollama and can change over time. Outside an interactive
+   terminal, it prints startup and distinct warnings without a live screen.
+   The interactive screen suppresses OpenCV warning-level console messages;
+   analysis failures still appear in the status.
 
 The HTTPS certificate must validate for the configured portal hostname. For a
 private CA, provide its certificate with `--ca-file PATH`; verification cannot be
@@ -507,7 +513,28 @@ it is **not a hard cap** and actual usage may temporarily exceed it. Other
 GPU applications, including an existing Ollama server, use VRAM independently.
 Without this option, the worker uses the existing local Ollama server and does
 not set a VRAM budget. Change the budget by restarting the worker with a new
-value.
+value. The private server permits both configured models to remain loaded.
+Ollama decides whether they fit based on available VRAM and unloads idle models
+when necessary; residency is not guaranteed. An existing Ollama server manages
+its own model limits and memory.
+
+Add `--batch-size 32` to group model passes and fetch the next batch during
+analysis. The default is 1; valid values are 1-1024. Batches require a Canalave
+server that supports remote batching. The server reserves work fairly between
+connected workers and local analysis, so batches can be smaller than requested.
+The worker holds at most two batches and releases unfinished leases on exit
+when possible; interrupted or disconnected leases eventually expire.
+
+`--prefetch-memory-gib 8` sets the default 8 GiB limit for cached original image
+bytes and encoded previews across both batches (minimum 0.25 GiB). This is not
+a process RAM limit: decoding, inference, networking, and runtime overhead use
+additional memory. No prefetched archive content is written to disk. Start with
+32 files and measure throughput and memory before increasing the batch size.
+The default `qwen2.5vl:7b` and `gemma3:4b` model files total about 9.4 GB;
+roughly 12-14 GiB of available VRAM is a starting estimate for both with
+inference overhead, not a guarantee. A 10 GiB budget may force model eviction
+or CPU offload. Quantization, context size, Ollama version, and other GPU
+applications affect actual use.
 
 Status shows workers seen within the last 45 seconds. Work is leased for five
 minutes and renewed while processing; a disconnected worker's unfinished job
