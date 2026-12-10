@@ -361,15 +361,14 @@ class DesktopWorker:
 
     async def run(self):
         self.display.start()
-        opencv_level = cv2.getLogLevel()
-        if self.display.interactive:
-            cv2.setLogLevel(2)
-        monitor = (
-            asyncio.create_task(self.display.refresh())
-            if self.display.interactive
-            else None
-        )
+        opencv_set_level = getattr(cv2, "setLogLevel", None)
+        opencv_level = None
+        monitor = None
         try:
+            if self.display.interactive and callable(opencv_set_level):
+                opencv_level = opencv_set_level(2)
+            if self.display.interactive:
+                monitor = asyncio.create_task(self.display.refresh())
             await self._run()
         finally:
             self.display.message = "Stopping"
@@ -379,8 +378,11 @@ class DesktopWorker:
                 if monitor is not None:
                     monitor.cancel()
                     await asyncio.gather(monitor, return_exceptions=True)
-                cv2.setLogLevel(opencv_level)
-                self.display.close()
+                try:
+                    if opencv_level is not None:
+                        opencv_set_level(opencv_level)
+                finally:
+                    self.display.close()
 
     async def _run(self):
         timeout = aiohttp.ClientTimeout(total=180)

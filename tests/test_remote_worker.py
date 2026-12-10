@@ -130,6 +130,63 @@ def test_desktop_closes_owned_runtime_on_failure():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("has_setter", [True, False])
+def test_worker_runs_without_opencv_get_log_level(monkeypatch, has_setter):
+    async def run():
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        levels = []
+
+        def set_level(level):
+            levels.append(level)
+            return 3
+
+        cv2 = SimpleNamespace(**({"setLogLevel": set_level} if has_setter else {}))
+        monkeypatch.setattr("cylibrarian.remote_client.cv2", cv2)
+        runtime = SimpleNamespace(close=AsyncMock())
+        worker = DesktopWorker(
+            "https://canalave.test", "a" * 64, None, 4, None, runtime
+        )
+        stream = Terminal()
+        worker.display = WorkerDisplay(worker, stream)
+        worker._run = AsyncMock()
+        await worker.run()
+        worker._run.assert_awaited_once()
+        runtime.close.assert_awaited_once()
+        assert levels == ([2, 3] if has_setter else [])
+        assert stream.getvalue().endswith("\x1b[?25h\x1b[?1049l")
+
+    asyncio.run(run())
+
+
+def test_worker_restores_display_when_opencv_setup_fails(monkeypatch):
+    async def run():
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        def fail(level):
+            raise RuntimeError("OpenCV setup failed")
+
+        monkeypatch.setattr(
+            "cylibrarian.remote_client.cv2", SimpleNamespace(setLogLevel=fail)
+        )
+        runtime = SimpleNamespace(close=AsyncMock())
+        worker = DesktopWorker(
+            "https://canalave.test", "a" * 64, None, 4, None, runtime
+        )
+        stream = Terminal()
+        worker.display = WorkerDisplay(worker, stream)
+        with pytest.raises(RuntimeError, match="OpenCV setup failed"):
+            await worker.run()
+        runtime.close.assert_awaited_once()
+        assert stream.getvalue().endswith("\x1b[?25h\x1b[?1049l")
+
+    asyncio.run(run())
+
+
 def test_worker_display_tracks_model_residency_without_scrollback():
     async def run():
         class Terminal(io.StringIO):

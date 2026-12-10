@@ -492,8 +492,9 @@ reload it and restart Cynthia only during an authorized maintenance window.
    progress, and whether both models are loaded and fully on the GPU. Model
    residency comes from Ollama and can change over time. Outside an interactive
    terminal, it prints startup and distinct warnings without a live screen.
-   The interactive screen suppresses OpenCV warning-level console messages;
-   analysis failures still appear in the status.
+   The interactive screen suppresses OpenCV warning-level console messages
+   when the installed OpenCV exposes its logging API; analysis failures still
+   appear in the status.
 
 The HTTPS certificate must validate for the configured portal hostname. For a
 private CA, provide its certificate with `--ca-file PATH`; verification cannot be
