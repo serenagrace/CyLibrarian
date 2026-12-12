@@ -46,6 +46,20 @@
         <form id="collection-create"><label>New collection <input id="collection-name" maxlength="100" required></label><button>Create</button></form>
         <label>Collection <select id="collection-filter"><option value="">All collections</option></select></label>
         <div id="tag-filter"></div>
+        <div class="row">
+          <button type="button" id="browse-select-all">Select images on page</button>
+          <button type="button" id="browse-clear">Clear selection</button>
+          <button type="button" id="browse-trash-selected">Move selected to Trash</button>
+        </div>
+        <p id="browse-count" aria-live="polite">0 images selected on this page.</p>
+        <form id="browse-tag-form" class="row">
+          <label>Tags <input id="browse-tag-input" maxlength="1024" placeholder="Tags separated by commas" required></label>
+          <button type="submit" id="browse-tag-selected">Add tags to selected</button>
+        </form>
+        <form id="browse-collection-form" class="row">
+          <label>Collection <select id="browse-collection"><option value="">Choose collection</option></select></label>
+          <button type="submit" id="browse-collection-selected">Add selected to collection</button>
+        </form>
         <div id="results"></div>
         <nav class="row" aria-label="Browse pages"><button id="previous" hidden>Previous</button><span id="page-numbers" class="row"></span><button id="next" hidden>Next</button></nav>
       </section>

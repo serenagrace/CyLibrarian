@@ -366,6 +366,38 @@ def test_comma_delimited_manual_tags(daemon):
     asyncio.run(run())
 
 
+def test_review_nsfw_classification_round_trip(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "Example", "Example", False, {})
+            await daemon.store.process_next()
+            item_id = item["item_id"]
+            async with await daemon.store.connect() as conn:
+                await daemon.store._add_review(conn, item_id, "safety", "", "model")
+            assert (await daemon.review_classify(item_id, True))["found"]
+            assert not (await daemon.store.review_item(item_id))["found"]
+            flagged = await daemon.store.review_item(item_id, include_nsfw=True)
+            assert flagged["classification"] == "nsfw"
+            assert not flagged["safety_pending"]
+            assert "nsfw" not in flagged["tags"]
+            assert not (await daemon.review_classify(item_id, False))["found"]
+            assert (await daemon.review_classify(item_id, False, True))["found"]
+            cleared = await daemon.store.review_item(item_id)
+            assert cleared["classification"] == "unknown"
+            assert "nsfw" not in cleared["tags"]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT reviewed_nsfw FROM analysis_jobs WHERE item_id=%s",
+                    (uuid.UUID(item_id),),
+                )
+                assert (await cursor.fetchone())["reviewed_nsfw"] is False
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_separate_browse_collections_and_nsfw_tag(daemon):
     async def run():
         await daemon.initialize()
@@ -1250,16 +1282,32 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
         pagination = {"enabled": False, "total": 60}
         review_suggestions = [{"id": 101, "suggestion": "garden"}]
         review_deleted = False
+        review_classification = "unknown"
         item_trashed = False
         capture_page_trash = False
         pending_removed = False
         trash_items = []
         calls = []
+        bulk = {"enabled": False, "trashed": set(), "skip": None, "block": False}
+        bulk_gate = asyncio.Event()
+        second = {
+            **item,
+            "id": "00000000-0000-0000-0000-000000000003",
+            "name": "second.png",
+        }
+        collection_id = "00000000-0000-0000-0000-000000000004"
 
         async def request(daemon, operation, **kwargs):
-            nonlocal review_deleted, item_trashed, capture_page_trash, pending_removed
+            nonlocal review_deleted, review_classification, item_trashed, capture_page_trash, pending_removed
             calls.append((operation, kwargs))
             if operation == "portal_list":
+                if bulk["enabled"]:
+                    items = [
+                        entry
+                        for entry in (item, second)
+                        if entry["id"] not in bulk["trashed"]
+                    ]
+                    return {"items": items, "more": False, "total": len(items)}
                 return {
                     "items": [] if item_trashed else [item],
                     "more": pagination["enabled"]
@@ -1271,7 +1319,15 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                     ),
                 }
             if operation == "portal_collections":
-                return {"collections": []}
+                return {
+                    "collections": (
+                        [{"id": collection_id, "name": "Favorites", "item_count": 0}]
+                        if bulk["enabled"]
+                        else []
+                    )
+                }
+            if operation == "portal_collection_change":
+                return {"found": kwargs["item_id"] != bulk["skip"]}
             if operation == "portal_collection_create":
                 return {"id": "00000000-0000-0000-0000-000000000002"}
             if operation == "portal_tags":
@@ -1301,14 +1357,24 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 assert kwargs["item_ids"] == [item["id"]]
                 return {"moved": 1, "skipped": 0}
             if operation == "review_item":
-                if review_deleted:
+                if (
+                    review_deleted
+                    or (
+                        review_classification == "nsfw"
+                        and not kwargs.get("include_nsfw")
+                    )
+                    or (
+                        kwargs.get("item_id") is None
+                        and item["id"] in kwargs.get("excluded", [])
+                    )
+                ):
                     return {"found": False}
                 return {
                     "found": True,
                     "name": item["name"],
                     "kind": item["kind"],
                     "item_id": item["id"],
-                    "classification": "unknown",
+                    "classification": review_classification,
                     "preview": b"synthetic",
                     "tags": list(item["tags"]),
                     "suggestions": list(review_suggestions),
@@ -1318,6 +1384,11 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 review_suggestions.clear()
                 return {"found": True}
             if operation == "review_trash":
+                if bulk["enabled"]:
+                    if kwargs["item_id"] == bulk["skip"]:
+                        return {"found": False}
+                    bulk["trashed"].add(kwargs["item_id"])
+                    return {"found": True}
                 review_deleted = True
                 if capture_page_trash:
                     item_trashed = True
@@ -1354,11 +1425,21 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 item["pending_tags"].remove(kwargs["tag_name"])
                 return {"found": True}
             if operation == "review_add_tag":
+                if bulk["enabled"]:
+                    if bulk["block"]:
+                        await bulk_gate.wait()
+                    return {"found": kwargs["item_id"] != bulk["skip"]}
                 for tag in kwargs["tag_name"].split(","):
                     tag = tag.strip()
+                    if tag.lower() == "nsfw":
+                        review_classification = "nsfw"
+                        continue
                     item["tags"].append(tag)
                     if tag in item["suggested_tags"]:
                         item["suggested_tags"].remove(tag)
+                return {"found": True}
+            if operation == "review_classify":
+                review_classification = "nsfw" if kwargs["nsfw"] else "unknown"
                 return {"found": True}
             if operation == "review_remove_tag":
                 for names in (item["tags"], item["suggested_tags"]):
@@ -1529,6 +1610,164 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 )
                                 raise AssertionError(
                                     f"Browser did not render archive: {state}"
+                                )
+                            bulk["enabled"] = True
+                            await evaluate(
+                                "document.querySelector('#search-form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelectorAll('#results input[type=checkbox]').length === 2"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Browse selection did not load")
+                            await evaluate(
+                                "document.querySelector('#browse-select-all').click()"
+                            )
+                            assert await evaluate(
+                                "document.querySelector('#browse-count').textContent.includes('2 images selected') && "
+                                "document.querySelectorAll('#results .selected').length === 2 && "
+                                "!document.querySelector('#browse-trash-selected').disabled"
+                            )
+                            bulk["block"] = True
+                            await evaluate(
+                                "document.querySelector('#browse-tag-input').value = 'cancel_me'; "
+                                "document.querySelector('#browse-tag-form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if any(
+                                    op == "review_add_tag"
+                                    and args["tag_name"] == "cancel_me"
+                                    for op, args in calls
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Bulk tagging did not start")
+                            await evaluate(
+                                "document.querySelector('#search-form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#browse-count').textContent.includes('0 images selected') && "
+                                    "document.querySelectorAll('#results input[type=checkbox]').length === 2"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Selection did not clear on browse refresh"
+                                )
+                            bulk_gate.set()
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#message').textContent.includes('Tagged 1 image. 1 not confirmed') && "
+                                    "!document.querySelector('#browse-select-all').disabled"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Interrupted bulk action did not stop"
+                                )
+                            assert (
+                                sum(
+                                    op == "review_add_tag"
+                                    and args["tag_name"] == "cancel_me"
+                                    for op, args in calls
+                                )
+                                == 1
+                            )
+                            bulk["block"] = False
+                            await evaluate(
+                                "document.querySelector('#browse-select-all').click()"
+                            )
+                            await evaluate(
+                                "document.querySelector('#browse-tag-input').value = 'batch one, batch two'; "
+                                "document.querySelector('#browse-tag-form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#message').textContent.includes('Tagged 2 images')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Bulk tagging did not complete")
+                            assert {
+                                args["item_id"]
+                                for op, args in calls
+                                if op == "review_add_tag"
+                                and args["tag_name"] == "batch one, batch two"
+                            } == {item["id"], second["id"]}
+                            assert await evaluate(
+                                "document.querySelector('#browse-count').textContent.includes('2 images selected')"
+                            )
+                            bulk["skip"] = second["id"]
+                            await evaluate(
+                                "document.querySelector('#browse-collection').value = "
+                                + json.dumps(collection_id)
+                                + "; "
+                                "document.querySelector('#browse-collection').dispatchEvent(new Event('change')); "
+                                "document.querySelector('#browse-collection-form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#message').textContent.includes('Added 1 image. 1 not confirmed')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Partial collection result was not reported"
+                                )
+                            assert {
+                                args["item_id"]
+                                for op, args in calls
+                                if op == "portal_collection_change"
+                                and args["collection_id"] == collection_id
+                            } == {item["id"], second["id"]}
+                            await evaluate(
+                                "window.confirm = () => false; document.querySelector('#browse-trash-selected').click()"
+                            )
+                            assert not bulk["trashed"]
+                            await evaluate(
+                                "window.confirm = () => true; document.querySelector('#browse-trash-selected').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#message').textContent.includes('Moved to Trash: 1 image. 1 not confirmed') && "
+                                    "document.querySelector('#browse-count').textContent.includes('1 image selected')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Partial Trash result was not reported"
+                                )
+                            assert bulk["trashed"] == {item["id"]}
+                            await evaluate(
+                                "document.querySelector('#browse-clear').click()"
+                            )
+                            assert await evaluate(
+                                "document.querySelector('#browse-count').textContent.includes('0 images selected') && "
+                                "document.querySelector('#browse-trash-selected').disabled"
+                            )
+                            bulk["enabled"] = False
+                            await evaluate(
+                                "document.querySelector('#search-form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelectorAll('#results input[type=checkbox]').length === 1"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Browse did not refresh after selection"
                                 )
                             await evaluate(
                                 "run(async () => { throw new Error('Synthetic error'); })"
@@ -1891,6 +2130,120 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 raise AssertionError(
                                     "Review preview was not displayed automatically"
                                 )
+                            await evaluate(
+                                "document.querySelector('#nsfw').checked = true; "
+                                "document.querySelector('#review [aria-label=\"Add NSFW classification\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#review .tag.nsfw [aria-label=\"Remove NSFW classification\"]') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("NSFW pseudo-tag was not added")
+                            assert any(
+                                op == "review_classify"
+                                and args["nsfw"] is True
+                                and args["include_nsfw"] is True
+                                for op, args in calls
+                            )
+                            await evaluate(
+                                "document.querySelector('#review [aria-label=\"Remove NSFW classification\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#review [aria-label=\"Add NSFW classification\"]') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("NSFW pseudo-tag was not removed")
+                            assert any(
+                                op == "review_classify"
+                                and args["nsfw"] is False
+                                and args["include_nsfw"] is True
+                                for op, args in calls
+                            )
+                            await evaluate(
+                                "window.prompt = () => 'nsfw'; "
+                                "Array.from(document.querySelectorAll('#review button')).find(b => b.textContent === 'Add tag').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#review [aria-label=\"Remove NSFW classification\"]') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Adding the NSFW tag did not update review"
+                                )
+                            await evaluate(
+                                "document.querySelector('#review [aria-label=\"Remove NSFW classification\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#review [aria-label=\"Add NSFW classification\"]') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("NSFW pseudo-tag was not removed")
+                            await evaluate(
+                                "document.querySelector('#nsfw').checked = false; "
+                                "document.querySelector('#review [aria-label=\"Add NSFW classification\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#review').textContent.includes('No more items') && "
+                                    "document.querySelector('#message').textContent.includes('hidden in this view')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "NSFW item stayed visible in SFW review"
+                                )
+                            review_classification = "unknown"
+                            await evaluate(
+                                "reviewSeen = []; document.querySelector('#load-review').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#review [aria-label=\"Add NSFW classification\"]') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Review did not resume")
+                            await evaluate(
+                                "window.prompt = () => 'nsfw'; "
+                                "Array.from(document.querySelectorAll('#review button')).find(b => b.textContent === 'Add tag').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#review').textContent.includes('No more items') && "
+                                    "document.querySelector('#message').textContent.includes('no longer visible in this view')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "NSFW tag did not leave SFW review"
+                                )
+                            review_classification = "unknown"
+                            await evaluate(
+                                "reviewSeen = []; document.querySelector('#load-review').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#review [aria-label=\"Add NSFW classification\"]') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Review did not resume")
                             assert await evaluate(
                                 "Array.from(document.querySelectorAll('#review button')).some(b => b.textContent === 'Reject displayed suggestions and next')"
                             )
@@ -2076,6 +2429,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     )
                                 review_deleted = False
                                 await evaluate(
+                                    "reviewSeen = []; "
                                     "document.querySelector('[data-panel=\"reviews\"]').click(); "
                                     "document.querySelector('#load-review').click()"
                                 )

@@ -16,6 +16,9 @@ label { display: inline-block; margin: .4rem; }
 .item { position: relative; margin: 0; min-width: 0; }
 .item button { display: block; width: 100%; aspect-ratio: 1; padding: 0; overflow-wrap: anywhere; }
 .item img { width: 100%; height: 100%; object-fit: cover; margin: 0; }
+.item.selected { outline: 2px solid #e8b44b; outline-offset: -2px; }
+.browse-choice { position: absolute; top: .25rem; right: .25rem; z-index: 1; margin: 0; padding: .25rem; background: #101923e8; border-radius: .2rem; cursor: pointer; }
+.browse-choice input { margin: 0; }
 .video-thumbnail { position: relative; }
 #page-numbers { margin: 0; align-items: center; }
 #page-numbers [aria-current="page"] { border-color: #e8b44b; font-weight: bold; }

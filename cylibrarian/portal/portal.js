@@ -13,6 +13,9 @@ let tagOffset = 0;
 let pendingOffset = 0;
 let pendingSelected = new Set();
 let pendingRequest = 0;
+let browseSelected = new Set();
+let browseRequest = 0;
+let browseBusy = false;
 let messageTimer = null;
 
 function message(text) {
@@ -47,6 +50,9 @@ function showLogin() {
   $("logout").hidden = true;
   $("login").hidden = false;
   $("results").replaceChildren();
+  browseSelected.clear();
+  browseRequest++;
+  browseCount();
   $("detail").replaceChildren();
   $("review").replaceChildren();
   $("pending-images").replaceChildren();
@@ -280,17 +286,39 @@ $("search-form").addEventListener("submit", (event) => {
   offset = 0;
   run(browse);
 });
-async function browse() {
+function browseCount() {
+  const checkboxes = $("results").querySelectorAll('input[type="checkbox"]');
+  checkboxes.forEach((entry) => { entry.disabled = browseBusy; });
+  $("browse-count").textContent = `${browseSelected.size} image${browseSelected.size === 1 ? "" : "s"} selected on this page.`;
+  $("browse-select-all").disabled = browseBusy || !checkboxes.length;
+  $("browse-clear").disabled = browseBusy || !browseSelected.size;
+  $("browse-trash-selected").disabled = browseBusy || !browseSelected.size;
+  $("browse-tag-input").disabled = browseBusy || !browseSelected.size;
+  $("browse-tag-selected").disabled = browseBusy || !browseSelected.size;
+  $("browse-collection").disabled = browseBusy || !browseSelected.size || $("browse-collection").options.length <= 1;
+  $("browse-collection-selected").disabled = browseBusy || !browseSelected.size || !$("browse-collection").value;
+}
+async function browse(preserveSelection = false) {
+  const request = ++browseRequest;
+  if (!preserveSelection) browseSelected.clear();
+  $("results").replaceChildren(node("p", "Loading images."));
+  browseCount();
   const collections = await api("collections", {include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
+  if (request !== browseRequest) return;
   const selection = $("collection-filter").value;
+  const bulkCollection = $("browse-collection").value;
   $("collection-filter").replaceChildren(new Option("All collections", ""));
+  $("browse-collection").replaceChildren(new Option("Choose collection", ""));
   for (const collection of collections.collections) {
     $("collection-filter").append(new Option(`${collection.name} (${collection.item_count})`, collection.id));
+    $("browse-collection").append(new Option(collection.name, collection.id));
   }
   $("collection-filter").value = selection;
+  $("browse-collection").value = bulkCollection || "";
   const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), collection_id: selection || null, tag: activeTag, exclude_item: excludedItem});
+  if (request !== browseRequest) return;
   const lastOffset = Math.max(0, (Math.ceil(data.total / 30) - 1) * 30);
-  if (offset > lastOffset) { offset = lastOffset; await browse(); return; }
+  if (offset > lastOffset) { offset = lastOffset; await browse(preserveSelection); return; }
   const filter = $("tag-filter");
   filter.replaceChildren();
   if (activeTag) {
@@ -307,6 +335,7 @@ async function browse() {
   const grid = node("div");
   grid.className = "grid";
   if (data.items.length) target.append(grid);
+  const visibleImages = new Set();
   for (const item of data.items) {
     const card = node("article");
     card.className = "item";
@@ -328,6 +357,25 @@ async function browse() {
       }
     } else open.textContent = item.kind === "file" ? "Open file" : item.name;
     card.append(open);
+    if (item.kind === "file" && item.archived_at && imageType(item.name)) {
+      visibleImages.add(item.id);
+      const label = node("label");
+      label.className = "browse-choice";
+      const checkbox = node("input");
+      checkbox.type = "checkbox";
+      checkbox.value = item.id;
+      checkbox.checked = browseSelected.has(item.id);
+      checkbox.setAttribute("aria-label", `Select ${item.name}`);
+      card.classList.toggle("selected", checkbox.checked);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) browseSelected.add(item.id);
+        else browseSelected.delete(item.id);
+        card.classList.toggle("selected", checkbox.checked);
+        browseCount();
+      });
+      label.append(checkbox, node("span", " Select"));
+      card.append(label);
+    }
     if (item.analysis_status === "queued") {
       const badge = node("span", item.retry_pending ? "Pending (retry)" : "Pending");
       badge.className = "pending";
@@ -335,6 +383,8 @@ async function browse() {
     }
     grid.append(card);
   }
+  for (const id of browseSelected) if (!visibleImages.has(id)) browseSelected.delete(id);
+  browseCount();
   $("previous").hidden = offset === 0;
   $("next").hidden = !data.more;
   const pages = $("page-numbers");
@@ -351,6 +401,69 @@ async function browse() {
     pages.append(control);
   }
 }
+$("browse-select-all").addEventListener("click", () => {
+  $("results").querySelectorAll('input[type="checkbox"]').forEach((entry) => {
+    entry.checked = true;
+    entry.dispatchEvent(new Event("change"));
+  });
+});
+$("browse-clear").addEventListener("click", () => {
+  $("results").querySelectorAll('input[type="checkbox"]').forEach((entry) => {
+    entry.checked = false;
+    entry.dispatchEvent(new Event("change"));
+  });
+});
+$("browse-collection").addEventListener("change", browseCount);
+async function browseApply(path, payload, verb) {
+  if (browseBusy || !browseSelected.size) return;
+  const ids = [...browseSelected];
+  const request = browseRequest;
+  const includeNsfwValue = includeNsfw();
+  let confirmed = 0;
+  let error = null;
+  browseBusy = true;
+  browseCount();
+  try {
+    for (const item_id of ids) {
+      if (request !== browseRequest) break;
+      try {
+        const result = await api(path, {item_id, include_nsfw: includeNsfwValue, ...payload});
+        if (result.found) {
+          confirmed++;
+          if (path === "item-trash") browseSelected.delete(item_id);
+        }
+      } catch (failure) {
+        error = failure;
+        if (failure.status === 401) showLogin();
+        break;
+      }
+    }
+    if (request === browseRequest) {
+      try { await browse(true); }
+      catch (failure) { error = failure; if (failure.status === 401) showLogin(); }
+    }
+    const remaining = ids.length - confirmed;
+    message(`${verb} ${confirmed} image${confirmed === 1 ? "" : "s"}.${remaining ? ` ${remaining} not confirmed; check before retrying.` : ""}${error ? ` ${error.message}` : ""}`);
+  } finally {
+    browseBusy = false;
+    browseCount();
+  }
+}
+$("browse-tag-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const tag = $("browse-tag-input").value;
+  if (!tag.trim()) { message("Enter at least one tag."); return; }
+  run(() => browseApply("tag", {tag_name: tag}, "Tagged"));
+});
+$("browse-collection-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const collection = $("browse-collection").value;
+  if (collection) run(() => browseApply("collection-change", {collection_id: collection, add: true}, "Added"));
+});
+$("browse-trash-selected").addEventListener("click", () => {
+  if (!browseSelected.size || !window.confirm(`Move ${browseSelected.size} selected images to Trash?`)) return;
+  run(() => browseApply("item-trash", {}, "Moved to Trash:"));
+});
 function browsePages(current, last) {
   if (last < 1) return [];
   const numbers = new Set([1, last]);
@@ -610,7 +723,7 @@ async function loadReview(id = null) {
   const item = await api("review", {item_id: id, excluded: reviewSeen, include_nsfw: includeNsfw()});
   const target = $("review");
   target.replaceChildren();
-  if (!item.found) { target.append(node("p", "No more items in this session.")); return; }
+  if (!item.found) { target.append(node("p", "No more items in this session.")); return false; }
   const metadata = node("details");
   metadata.append(node("summary", "Metadata"), node("p", item.name), node("p", `ID: ${item.item_id} · ${item.classification}`));
   target.append(metadata);
@@ -630,6 +743,28 @@ async function loadReview(id = null) {
   tagSection.append(node("summary", "Tags"));
   const tags = node("div");
   tags.className = "tags";
+  async function setReviewSafety(nsfw) {
+    const result = await api("classify", {item_id: item.item_id, nsfw, include_nsfw: includeNsfw()});
+    if (!result.found) throw new Error("NSFW classification could not be updated.");
+    if (nsfw && !includeNsfw()) {
+      reviewSeen.push(item.item_id);
+      await loadReview();
+      message("Marked NSFW; the item is hidden in this view.");
+    } else await loadReview(item.item_id);
+    await browse();
+  }
+  const safetyTag = node("span");
+  safetyTag.className = "tag nsfw";
+  if (item.classification === "nsfw") {
+    const remove = button("×", () => setReviewSafety(false));
+    remove.setAttribute("aria-label", "Remove NSFW classification");
+    safetyTag.append(node("span", "nsfw"), remove);
+  } else {
+    const add = button("+ nsfw", () => setReviewSafety(true));
+    add.setAttribute("aria-label", "Add NSFW classification");
+    safetyTag.append(add);
+  }
+  tags.append(safetyTag);
   for (const tag of item.tags) {
     const bubble = node("span");
     bubble.className = "tag";
@@ -652,8 +787,14 @@ async function loadReview(id = null) {
   tagSection.append(button("Add tag", async () => {
     const tag = window.prompt("Tags, separated by commas:");
     if (!tag) return;
-    await api("tag", {item_id: item.item_id, tag_name: tag, include_nsfw: includeNsfw()});
-    await loadReview(item.item_id);
+    const result = await api("tag", {item_id: item.item_id, tag_name: tag, include_nsfw: includeNsfw()});
+    if (!result.found) throw new Error("Tag could not be added.");
+    if (!(await loadReview(item.item_id)) && !includeNsfw()) {
+      reviewSeen.push(item.item_id);
+      await loadReview();
+      await browse();
+      message("The item is no longer visible in this view.");
+    }
   }));
   if (item.suggestions.length) {
     tagSection.append(button("Confirm all tags", async () => {
@@ -665,8 +806,7 @@ async function loadReview(id = null) {
   if (item.safety_pending) {
     for (const [label, nsfw] of [["Mark NSFW", true], ["Mark not NSFW", false]]) {
       target.append(button(label, async () => {
-        await api("classify", {item_id: item.item_id, nsfw, include_nsfw: includeNsfw()});
-        await loadReview(item.item_id);
+        await setReviewSafety(nsfw);
       }));
     }
   }
@@ -682,6 +822,7 @@ async function loadReview(id = null) {
     await loadReview();
     await browse();
   }));
+  return true;
 }
 
 async function loadTrash() {

@@ -203,6 +203,8 @@ interrupted import does not immediately recreate them. Reimporting an original
 archive as a new job can restore a permanently deleted image.
 
 The portal also supports tag, safety, and face review and ingest controls.
+Tag review shows an `nsfw` control for adding or removing that classification.
+Marking an item NSFW hides it from review when NSFW browsing is off.
 Video cards show thumbnails with a play indicator. Video playback uses cached
 browser-compatible copies; original downloads remain unchanged. Playback copies
 and thumbnails use extra disk space and are removed with the last referencing
@@ -220,6 +222,10 @@ may not be capture dates. Filenames, dates, and extended metadata appear only
 inside each item's collapsed Metadata section, not as Browse headings.
 Numbered navigation keeps the first and last pages, nearby pages, and
 Previous/Next controls available for the current search and filters.
+On Browse, select images on the current page to add tags, add them to an
+existing collection, or move them to Trash. Selection clears when the page or
+filters change. Bulk actions report items whose changes could not be confirmed;
+check those items before retrying.
 Google Photos and file timestamps
 use UTC dates; EXIF dates use the camera's recorded date. Items without a
 usable date use their ingest date and appear last.
