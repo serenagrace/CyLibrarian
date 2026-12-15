@@ -483,10 +483,13 @@ def test_file_command_stages_attachment(monkeypatch, tmp_path):
         size=11,
         filename="photo.jpg",
     )
-    asyncio.run(LibrarianCog.file.callback(LibrarianCog(), event, attachment, True))
+    asyncio.run(
+        LibrarianCog.file.callback(LibrarianCog(), event, attachment, True, "Mom")
+    )
     assert stage.read_bytes() == b"photo bytes"
     assert request.await_args.kwargs["value"] == "token"
     assert request.await_args.kwargs["nsfw"] is True
+    assert request.await_args.kwargs["contributor"] == "Mom"
 
 
 def test_disk_usage_counts_allocated_blocks_once_and_does_not_follow_links(tmp_path):

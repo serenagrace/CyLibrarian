@@ -16,6 +16,10 @@ let pendingRequest = 0;
 let browseSelected = new Set();
 let browseRequest = 0;
 let browseBusy = false;
+let trashOffset = 0;
+let trashRequest = 0;
+let contributorSelection = ["Serena"];
+let inboxSignature = null;
 let messageTimer = null;
 
 function message(text) {
@@ -85,8 +89,8 @@ async function api(path, body = {}) {
   return response.status === 204 ? null : response.json();
 }
 function includeNsfw() { return $("nsfw").checked; }
-function mediaUrl(id, preview = false, playback = false) {
-  return `/canalave/media/${encodeURIComponent(id)}?include_nsfw=${includeNsfw()}&preview=${preview}&playback=${playback}`;
+function mediaUrl(id, preview = false, playback = false, trash = false) {
+  return `/canalave/media/${encodeURIComponent(id)}?include_nsfw=${includeNsfw()}&preview=${preview}&playback=${playback}&trash=${trash}`;
 }
 function preview(container, base64) {
   if (!base64) return;
@@ -303,8 +307,27 @@ async function browse(preserveSelection = false) {
   if (!preserveSelection) browseSelected.clear();
   $("results").replaceChildren(node("p", "Loading images."));
   browseCount();
-  const collections = await api("collections", {include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
+  const [collections, contributors] = await Promise.all([
+    api("collections", {include_nsfw: includeNsfw(), nsfw_only: includeNsfw()}),
+    api("contributors", {include_nsfw: includeNsfw(), nsfw_only: includeNsfw()})
+  ]);
   if (request !== browseRequest) return;
+  const contributorOptions = $("contributors");
+  contributorOptions.replaceChildren();
+  for (const name of [...new Set(["Serena", ...contributors.contributors])]) {
+    const label = node("label");
+    const checkbox = node("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = contributorSelection.some((selected) => selected.toLowerCase() === name.toLowerCase());
+    checkbox.addEventListener("change", () => {
+      contributorSelection = contributorSelection.filter((selected) => selected.toLowerCase() !== name.toLowerCase());
+      if (checkbox.checked) contributorSelection.push(name);
+      offset = 0;
+      run(() => browse());
+    });
+    label.append(checkbox, document.createTextNode(` ${name}`));
+    contributorOptions.append(label);
+  }
   const selection = $("collection-filter").value;
   const bulkCollection = $("browse-collection").value;
   $("collection-filter").replaceChildren(new Option("All collections", ""));
@@ -315,7 +338,7 @@ async function browse(preserveSelection = false) {
   }
   $("collection-filter").value = selection;
   $("browse-collection").value = bulkCollection || "";
-  const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), collection_id: selection || null, tag: activeTag, exclude_item: excludedItem});
+  const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), collection_id: selection || null, tag: activeTag, exclude_item: excludedItem, contributors: contributorSelection});
   if (request !== browseRequest) return;
   const lastOffset = Math.max(0, (Math.ceil(data.total / 30) - 1) * 30);
   if (offset > lastOffset) { offset = lastOffset; await browse(preserveSelection); return; }
@@ -488,6 +511,11 @@ $("collection-create").addEventListener("submit", (event) => {
     await browse();
   });
 });
+$("contributors-all").addEventListener("click", () => {
+  contributorSelection = [];
+  offset = 0;
+  run(() => browse());
+});
 $("previous").addEventListener("click", () => run(async () => { offset = Math.max(0, offset - 30); await browse(); }));
 $("next").addEventListener("click", () => run(async () => { offset += 30; await browse(); }));
 async function showItem(id) {
@@ -501,6 +529,7 @@ async function showItem(id) {
   const identity = node("details");
   identity.append(node("summary", "Metadata"), node("p", item.name), node("code", item.id));
   if (item.date) identity.append(node("p", `Date: ${item.date}`));
+  if (item.contributors?.length) identity.append(node("p", `From: ${item.contributors.join(", ")}`));
   target.append(identity);
   if (item.kind === "file") {
     target.append(button("Move to trash", async () => {
@@ -651,6 +680,33 @@ async function showItem(id) {
         frame.className = "face-image";
         frame.append(media);
         target.append(frame);
+        const similarResults = node("div");
+        similarResults.className = "similar-results";
+        similarResults.append(node("p", "Loading possible matches…"));
+        target.append(similarResults);
+        api("similar", {item_id: item.id, include_nsfw: includeNsfw()}).then((similar) => {
+          if (!similarResults.isConnected) return;
+          similarResults.replaceChildren(node("p", "Possible matches; these are not confirmed groups."));
+          const grid = node("div");
+          grid.className = "grid";
+          for (const match of similar.items) {
+            const card = node("article");
+            card.className = "item";
+            const open = button("", () => openItem(match.id));
+            open.setAttribute("aria-label", `Open ${match.name}`);
+            const image = node("img");
+            image.alt = match.name;
+            image.loading = "lazy";
+            image.src = mediaUrl(match.id, true);
+            open.append(image);
+            card.append(open);
+            grid.append(card);
+          }
+          if (similar.items.length) similarResults.append(grid);
+          else similarResults.append(node("p", "No matches found."));
+        }).catch(() => {
+          if (similarResults.isConnected) similarResults.replaceChildren(node("p", "Could not load possible matches."));
+        });
         target.append(button("Add face", async () => {
           frame.classList.add("selecting");
           message("Drag a box around the face.");
@@ -706,14 +762,6 @@ async function showItem(id) {
     const download = node("p");
     download.append(link);
     target.append(download);
-    target.append(button("Find similar photos", async () => {
-      const similar = await api("similar", {item_id: item.id, include_nsfw: includeNsfw()});
-      const results = node("div");
-      results.append(node("p", "Possible matches; these are not confirmed groups."));
-      for (const match of similar.items) results.append(button(match.name, () => openItem(match.id)));
-      if (!similar.items.length) results.append(node("p", "No matches found."));
-      target.append(results);
-    }));
   }
   target.scrollIntoView({behavior: "smooth", block: "start"});
 }
@@ -826,40 +874,61 @@ async function loadReview(id = null) {
 }
 
 async function loadTrash() {
-  const data = await api("trash", {include_nsfw: includeNsfw()});
+  const request = ++trashRequest;
+  const data = await api("trash", {include_nsfw: includeNsfw(), query: $("trash-query").value, offset: trashOffset});
+  if (request !== trashRequest) return;
+  if (!data.items.length && trashOffset) { trashOffset = Math.max(0, trashOffset - 30); return loadTrash(); }
   const target = $("trash-items");
   target.replaceChildren();
-  if (!data.items.length) target.append(node("p", "Trash is empty."));
+  if (!data.items.length) target.append(node("p", $("trash-query").value.trim() ? "No items found." : "Trash is empty."));
   for (const item of data.items) {
-    const row = node("p", item.name);
-    row.append(button("Restore", async () => {
-      await api("trash-restore", {item_id: item.id, include_nsfw: includeNsfw()});
+    const card = node("article");
+    card.className = "trash-card";
+    if (item.kind === "file" && item.archived && (imageType(item.name) || videoType(item.name))) {
+      const image = node("img");
+      image.alt = item.name;
+      image.loading = "lazy";
+      image.src = mediaUrl(item.id, true, false, true);
+      card.append(image);
+    }
+    card.append(node("p", item.name), button("Restore", async () => {
+      const restored = await api("trash-restore", {item_id: item.id, include_nsfw: includeNsfw()});
+      if (!restored.found) throw new Error("This item could not be restored; it may already have been deleted.");
       reviewSeen = reviewSeen.filter((id) => id !== item.id);
       await loadTrash();
-      await browse();
+      await browse(true);
     }));
-    target.append(row);
+    target.append(card);
   }
+  $("trash-previous").hidden = trashOffset === 0;
+  $("trash-next").hidden = !data.more;
+  await loadPurgeStatus();
 }
+async function loadPurgeStatus() {
+  const status = await api("trash-purge-status");
+  $("trash-status").textContent = status.pending
+    ? `Deleting ${status.pending} queued item${status.pending === 1 ? "" : "s"} in the background.${status.failed ? ` ${status.failed} failed; retrying automatically.` : ""}`
+    : status.pending_blobs ? "Removing stored files in the background; failures retry automatically." : "";
+}
+$("trash-search").addEventListener("submit", (event) => {
+  event.preventDefault();
+  trashOffset = 0;
+  run(loadTrash);
+});
+$("trash-previous").addEventListener("click", () => { trashOffset = Math.max(0, trashOffset - 30); run(loadTrash); });
+$("trash-next").addEventListener("click", () => { trashOffset += 30; run(loadTrash); });
 $("empty-trash").addEventListener("click", () => run(async () => {
   const scope = includeNsfw() ? "all items" : "all non-NSFW items";
   if (!window.confirm(`Permanently delete ${scope} in Trash and their stored files, including any not listed? This cannot be undone. Original Takeout archives remain untouched.`)) return;
-  const includeNsfwAtStart = includeNsfw();
-  let before = null, deleted = 0, remaining;
   $("empty-trash").disabled = true;
   try {
-    do {
-      const result = await api("trash-empty", {confirmed: true, include_nsfw: includeNsfwAtStart, max_items: 1, before});
-      before = result.before;
-      deleted += result.deleted;
-      remaining = result.remaining;
-      if (remaining) message(`Deleted ${deleted} item${deleted === 1 ? "" : "s"}; continuing…`);
-    } while (remaining);
+    const result = await api("trash-queue-purge", {confirmed: true, include_nsfw: includeNsfw()});
+    trashOffset = 0;
     await loadTrash();
-    message(`Permanently deleted ${deleted} item${deleted === 1 ? "" : "s"}.`);
+    message(`Queued ${result.queued} item${result.queued === 1 ? "" : "s"} for permanent deletion.`);
   } catch (error) {
     try { await loadTrash(); } catch (_) {}
-    throw new Error(`Trash emptying stopped after ${deleted} confirmed deletions. The last deletion may have completed; refresh and retry. ${error.message}`);
+    throw new Error(`Could not confirm trash deletion was queued. Refresh before retrying. ${error.message}`);
   } finally {
     $("empty-trash").disabled = false;
   }
@@ -954,8 +1023,45 @@ async function status() {
     $("progress-label").textContent = `No files queued (${data.state}).`;
   }
   const current = `${data.files_processed}:${done}:${total}`;
-  if (lastProgress !== null && current !== lastProgress && !$("browse").hidden) await browse();
+  if (lastProgress !== null && current !== lastProgress && !$("browse").hidden && !browseSelected.size && !browseBusy) await browse(true);
   lastProgress = current;
+  if (!$("trash").hidden) await loadPurgeStatus();
+  if (!$("ingest").hidden) await loadInboxPending();
+}
+async function loadInboxPending(force = false) {
+  const data = await api("inbox-pending");
+  const target = $("inbox-pending");
+  const signature = JSON.stringify(data);
+  if (!force && (signature === inboxSignature || target.contains(document.activeElement))) return;
+  inboxSignature = signature;
+  target.replaceChildren();
+  if (!data.jobs.length) target.append(node("p", "No files awaiting approval."));
+  for (const job of data.jobs) {
+    const form = node("form");
+    const label = node("label", `${job.name} (${diskSize(job.size_bytes)}) — Contributor `);
+    const input = node("input");
+    input.value = "Serena";
+    input.maxLength = 100;
+    input.required = true;
+    label.append(input);
+    const approve = node("button", "Approve ingest");
+    form.append(label, approve);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      run(async () => {
+        approve.disabled = true;
+        try {
+          const result = await api("inbox-approve", {job_id: job.id, contributor: input.value});
+          message(result.approved ? "Ingest approved." : "File changed or is still in use; wait for it to be rediscovered.");
+          inboxSignature = null;
+          await loadInboxPending(true);
+          await status();
+        } finally { approve.disabled = false; }
+      });
+    });
+    target.append(form);
+  }
+  if (data.more) target.append(node("p", "More files are awaiting approval."));
 }
 $("refresh-status").addEventListener("click", () => run(status));
 document.querySelectorAll("[data-ingest]").forEach((entry) => {
@@ -968,7 +1074,7 @@ $("retry-form").addEventListener("submit", (event) => {
   event.preventDefault();
   run(async () => {
     const result = await api("retry", {job_id: $("job-id").value});
-    message(result.found ? "Job queued." : "Failed job not found.");
+    message(result.found ? (result.approval_required ? "Job awaits approval." : "Job queued.") : "Failed job not found.");
     await status();
   });
 });

@@ -469,11 +469,13 @@ def create_router(context):
                 "exclude_item",
                 "nsfw_only",
                 "collection_id",
+                "contributors",
             ),
         ),
         "item": ("portal_item", ("item_id", "include_nsfw", "nsfw_only")),
         "collections": ("portal_collections", ("include_nsfw", "nsfw_only", "item_id")),
         "tags": ("portal_tags", ("offset", "include_nsfw", "nsfw_only", "sort")),
+        "contributors": ("portal_contributors", ("include_nsfw", "nsfw_only")),
         "collection-create": ("portal_collection_create", ("name",)),
         "collection-change": (
             "portal_collection_change",
@@ -482,6 +484,8 @@ def create_router(context):
         "status": ("ingest_status", ()),
         "ingest": ("ingest_state", ("state",)),
         "retry": ("ingest_retry", ("job_id",)),
+        "inbox-pending": ("inbox_pending", ()),
+        "inbox-approve": ("inbox_approve", ("job_id", "contributor")),
         "review": ("review_item", ("item_id", "excluded", "include_nsfw")),
         "accept": ("review_accept", ("item_id", "review_id", "include_nsfw")),
         "finish": ("review_finish", ("item_id", "review_ids", "include_nsfw")),
@@ -489,8 +493,10 @@ def create_router(context):
         "item-trash": ("review_trash", ("item_id", "include_nsfw")),
         "pending-images": ("pending_images", ("offset", "include_nsfw", "nsfw_only")),
         "pending-trash": ("pending_trash", ("item_ids", "include_nsfw", "nsfw_only")),
-        "trash": ("trash_list", ("include_nsfw",)),
+        "trash": ("trash_list", ("include_nsfw", "query", "offset")),
         "trash-restore": ("trash_restore", ("item_id", "include_nsfw")),
+        "trash-queue-purge": ("trash_queue_purge", ("confirmed", "include_nsfw")),
+        "trash-purge-status": ("trash_purge_status", ()),
         "trash-empty": (
             "trash_empty",
             ("confirmed", "include_nsfw", "max_items", "before"),
@@ -523,11 +529,16 @@ def create_router(context):
         include_nsfw: bool = False,
         preview: bool = False,
         playback: bool = False,
+        trash: bool = False,
         token=Depends(session_check),
     ):
         if not re.fullmatch(r"[0-9a-fA-F-]{36}", item_id):
             raise HTTPException(404)
-        item = await call("portal_blob", item_id=item_id, include_nsfw=include_nsfw)
+        if trash and (not preview or playback):
+            raise HTTPException(404)
+        item = await call(
+            "portal_blob", item_id=item_id, include_nsfw=include_nsfw, trash=trash
+        )
         digest = item.get("sha256")
         if (
             not item.get("found")
@@ -577,7 +588,10 @@ def create_router(context):
 
             async def validate():
                 current = await call(
-                    "portal_blob", item_id=item_id, include_nsfw=include_nsfw
+                    "portal_blob",
+                    item_id=item_id,
+                    include_nsfw=include_nsfw,
+                    trash=trash,
                 )
                 return (
                     current.get("found")

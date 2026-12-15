@@ -423,10 +423,14 @@ class LibrarianDaemon(ServiceDaemon):
             "trash_list": self.store.trash_list,
             "trash_restore": self.store.trash_restore,
             "trash_empty": self.store.trash_empty,
+            "trash_queue_purge": self.store.trash_queue_purge,
+            "trash_purge_status": self.store.trash_purge_status,
             "review_classify": self.review_classify,
             "ingest_state": self.ingest_state,
             "ingest_status": self.ingest_status,
             "ingest_retry": self.ingest_retry,
+            "inbox_pending": self.inbox.pending,
+            "inbox_approve": self.inbox.approve,
             "ingest_gpu_enable": self.ingest_gpu_enable,
             "ingest_cpu_enable": self.ingest_cpu_enable,
             "prepare_gpu_workload": self.prepare_gpu_workload,
@@ -440,6 +444,7 @@ class LibrarianDaemon(ServiceDaemon):
             "portal_blob": self.portal_blob,
             "portal_collections": self.store.portal_collections,
             "portal_tags": self.store.portal_tags,
+            "portal_contributors": self.store.portal_contributors,
             "portal_collection_create": self.store.portal_collection_create,
             "portal_collection_change": self.store.portal_collection_change,
         }
@@ -464,8 +469,12 @@ class LibrarianDaemon(ServiceDaemon):
         sync_directory(path.parent)
         return {"token": token, "path": str(path)}
 
-    async def submit(self, kind, value, item_name, nsfw, provenance):
-        return await self.store.submit(kind, value, item_name, nsfw, provenance)
+    async def submit(
+        self, kind, value, item_name, nsfw, provenance, contributor="Serena"
+    ):
+        return await self.store.submit(
+            kind, value, item_name, nsfw, provenance, contributor
+        )
 
     async def search(self, query, include_nsfw=False):
         return await self.store.search(query, include_nsfw)
@@ -656,16 +665,24 @@ class LibrarianDaemon(ServiceDaemon):
         exclude_item=None,
         nsfw_only=False,
         collection_id=None,
+        contributors=None,
     ):
         return await self.store.portal_list(
-            query, offset, include_nsfw, tag, exclude_item, nsfw_only, collection_id
+            query,
+            offset,
+            include_nsfw,
+            tag,
+            exclude_item,
+            nsfw_only,
+            collection_id,
+            contributors,
         )
 
     async def portal_item(self, item_id, include_nsfw=False, nsfw_only=False):
         return await self.store.portal_item(item_id, include_nsfw, nsfw_only)
 
-    async def portal_blob(self, item_id, include_nsfw=False):
-        return await self.store.portal_blob(item_id, include_nsfw)
+    async def portal_blob(self, item_id, include_nsfw=False, trash=False):
+        return await self.store.portal_blob(item_id, include_nsfw, trash)
 
     async def run(self):
         await asyncio.gather(
@@ -675,7 +692,17 @@ class LibrarianDaemon(ServiceDaemon):
             self._analysis_loop(),
             self._inbox_loop(),
             self._date_loop(),
+            self._trash_purge_loop(),
         )
+
+    async def _trash_purge_loop(self):
+        while self.ns.run:
+            try:
+                if not await self.store.trash_purge_next():
+                    await asyncio.sleep(2)
+            except Exception:
+                logger.exception("Canalave trash deletion failed; will retry")
+                await asyncio.sleep(5)
 
     async def _has_ingest_work(self):
         async with await self.store.connect() as conn:
@@ -685,7 +712,7 @@ class LibrarianDaemon(ServiceDaemon):
                      UNION ALL SELECT 1 FROM analysis_jobs a JOIN items i ON i.id=a.item_id
                        WHERE a.status='queued' AND i.trashed_at IS NULL
                      UNION ALL SELECT 1 FROM inbox_jobs
-                       WHERE status IN ('queued', 'processing')
+                       WHERE status='processing' OR (status='queued' AND approved)
                    ) AS pending""")
             if (await cur.fetchone())["pending"]:
                 return True
@@ -1132,8 +1159,9 @@ class LibrarianDaemon(ServiceDaemon):
         last_cleanup = 0.0
         while self.ns.run:
             try:
-                if await self.inbox.state() == "running":
-                    await self.inbox.scan()
+                running = await self.inbox.state() == "running"
+                await self.inbox.scan(cleanup=running)
+                if running:
                     if self.ingest_permit.is_set():
                         self.ingest_active += 1
                         try:

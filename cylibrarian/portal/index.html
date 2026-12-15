@@ -27,7 +27,7 @@
         <p id="archive-stats">Loading archive statistics…</p>
         <p id="analysis-eta">Loading analysis ETA…</p>
       </section>
-      <label><input id="nsfw" type="checkbox"> Browse NSFW only</label>
+      <label title="Browse NSFW only"><input id="nsfw" type="checkbox" aria-label="Browse NSFW only"> ⚠</label>
       <nav aria-label="Portal sections">
         <button data-panel="browse">Browse</button>
         <button data-panel="tag-page">Tags</button>
@@ -45,6 +45,10 @@
         </form>
         <form id="collection-create"><label>New collection <input id="collection-name" maxlength="100" required></label><button>Create</button></form>
         <label>Collection <select id="collection-filter"><option value="">All collections</option></select></label>
+        <details><summary>Contributors</summary>
+          <button type="button" id="contributors-all">Show everyone</button>
+          <div id="contributors"></div>
+        </details>
         <div id="tag-filter"></div>
         <div class="row">
           <button type="button" id="browse-select-all">Select images on page</button>
@@ -94,9 +98,12 @@
       </section>
       <section id="trash" hidden>
         <h2>Trash</h2>
-        <p>Trashed items stay hidden until restored. Up to 100 are listed. Emptying trash permanently removes all matching trashed items, their records, and unshared stored files, including items not listed. Original Takeout archives remain untouched.</p>
+        <p>Trashed items stay hidden until restored. Emptying trash permanently removes all matching trashed items, their records, and unshared stored files, including items not listed. Original Takeout archives remain untouched.</p>
+        <form id="trash-search"><label>Search Trash <input id="trash-query" maxlength="200"></label><button>Search</button></form>
         <button id="empty-trash">Empty trash permanently</button>
-        <div id="trash-items"></div>
+        <p id="trash-status" aria-live="polite"></p>
+        <div id="trash-items" class="grid"></div>
+        <div class="row"><button id="trash-previous" hidden>Previous</button><button id="trash-next" hidden>Next</button></div>
       </section>
       <section id="ingest" hidden>
         <h2>Ingest</h2>
@@ -107,6 +114,9 @@
           <button data-ingest="running">Resume</button>
         </div>
         <pre id="status"></pre>
+        <h3>Inbox awaiting approval</h3>
+        <p>Only approve files after their transfer is complete. Changed files require approval again.</p>
+        <div id="inbox-pending"></div>
         <form id="retry-form"><label>Failed job ID <input id="job-id" required></label><button>Retry</button></form>
       </section>
     </div>

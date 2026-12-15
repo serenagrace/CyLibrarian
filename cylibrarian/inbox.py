@@ -13,7 +13,7 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath
 
-from .store import sync_directory
+from .store import contributor_name, sync_directory
 
 IMAGE_SUFFIXES = {
     ".jpg",
@@ -69,7 +69,7 @@ class Inbox:
         self.sources = store.root / "ingest-sources"
         self.seen = {}
 
-    async def scan(self):
+    async def scan(self, cleanup=True):
         now = time.monotonic()
         present = set()
         for path in self.inbox.iterdir():
@@ -93,6 +93,13 @@ class Inbox:
                 self.seen.pop(path.name, None)
                 continue
             async with await self.store.connect() as conn:
+                await conn.execute(
+                    """UPDATE inbox_jobs SET status='failed',
+                           error='Source changed; approve the new file.'
+                       WHERE name=%s AND status='queued' AND NOT approved
+                         AND (device,inode,size_bytes,mtime_ns)<>(%s,%s,%s,%s)""",
+                    (path.name, *identity),
+                )
                 cur = await conn.execute(
                     """INSERT INTO inbox_jobs (id, name, device, inode, size_bytes, mtime_ns, status)
                        VALUES (%s, %s, %s, %s, %s, %s, 'queued') ON CONFLICT DO NOTHING
@@ -107,7 +114,7 @@ class Inbox:
                         (path.name, *identity),
                     )
                     job = await cur.fetchone()
-            if job and job["status"] == "stored":
+            if cleanup and job and job["status"] == "stored":
                 retained = self.sources / str(job["id"])
                 try:
                     if (
@@ -123,6 +130,51 @@ class Inbox:
         self.seen = {
             name: value for name, value in self.seen.items() if name in present
         }
+
+    async def pending(self):
+        async with await self.store.connect() as conn:
+            cursor = await conn.execute("""SELECT id,name,size_bytes FROM inbox_jobs
+                   WHERE status='queued' AND NOT approved
+                   ORDER BY created_at,id LIMIT 101""")
+            rows = await cursor.fetchall()
+            return {
+                "jobs": [{**row, "id": str(row["id"])} for row in rows[:100]],
+                "more": len(rows) > 100,
+            }
+
+    async def approve(self, job_id, contributor="Serena"):
+        try:
+            job_id = uuid.UUID(job_id)
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("Invalid ingest job ID") from error
+        contributor = contributor_name(contributor)
+        async with await self.store.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT * FROM inbox_jobs WHERE id=%s AND status='queued'
+                   AND NOT approved FOR UPDATE""",
+                (job_id,),
+            )
+            job = await cursor.fetchone()
+            if not job:
+                return {"approved": False}
+            path = self.inbox / job["name"]
+            expected = (job["device"], job["inode"], job["size_bytes"], job["mtime_ns"])
+            try:
+                info = path.lstat()
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or fingerprint(info) != expected
+                    or await asyncio.to_thread(in_use, path)
+                    or fingerprint(path.lstat()) != expected
+                ):
+                    return {"approved": False}
+            except OSError:
+                return {"approved": False}
+            await conn.execute(
+                "UPDATE inbox_jobs SET approved=true,contributor=%s WHERE id=%s",
+                (contributor, job_id),
+            )
+            return {"approved": True}
 
     async def state(self):
         async with await self.store.connect() as conn:
@@ -143,10 +195,14 @@ class Inbox:
             cur = await conn.execute("SELECT state FROM inbox_control WHERE singleton")
             state = (await cur.fetchone())["state"]
             cur = await conn.execute(
-                "SELECT status, count(*) AS count FROM inbox_jobs GROUP BY status"
+                """SELECT CASE WHEN status='queued' AND NOT approved THEN 'pending approval'
+                          ELSE status END AS status, count(*) AS count
+                   FROM inbox_jobs GROUP BY 1"""
             )
             jobs = {row["status"]: row["count"] for row in await cur.fetchall()}
-            cur = await conn.execute("""SELECT j.id, j.name, j.status, j.error,
+            cur = await conn.execute("""SELECT j.id, j.name,
+                          CASE WHEN j.status='queued' AND NOT j.approved THEN 'pending approval'
+                               ELSE j.status END AS status, j.error,
                           ((SELECT count(*) FROM inbox_entries e WHERE e.job_id=j.id)
                            + (SELECT count(*) FROM inbox_metadata m WHERE m.job_id=j.id)
                            + (SELECT count(*) FROM inbox_removed_entries r WHERE r.job_id=j.id)) AS processed
@@ -241,18 +297,20 @@ class Inbox:
             raise ValueError("Invalid ingest job ID") from error
         async with await self.store.connect() as conn:
             cur = await conn.execute(
-                """UPDATE inbox_jobs SET status='queued', error=NULL
+                """UPDATE inbox_jobs SET status='queued', approved=false, error=NULL
                    WHERE id=%s AND status='failed' RETURNING id""",
                 (job_id,),
             )
-            return {"found": bool(await cur.fetchone())}
+            found = bool(await cur.fetchone())
+            return {"found": found, "approval_required": found}
 
     async def process_next(self, running=lambda: True, on_start=None):
         if await self.state() != "running":
             return
         async with await self.store.connect() as conn:
             cur = await conn.execute(
-                """SELECT * FROM inbox_jobs WHERE status IN ('queued', 'processing')
+                """SELECT * FROM inbox_jobs WHERE status='processing'
+                   OR (status='queued' AND approved)
                    ORDER BY created_at LIMIT 1"""
             )
             job = await cur.fetchone()
@@ -451,6 +509,12 @@ class Inbox:
                 (item_id, path.name, digest, size),
             )
             item_id = await self.store._deduplicate_file(conn, item_id)
+            contributor = contributor_name(job["contributor"])
+            await conn.execute(
+                """INSERT INTO item_contributors (item_id,contributor,contributor_key)
+                   VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
+                (item_id, contributor, contributor.casefold()),
+            )
             await conn.execute(
                 """INSERT INTO sources (id,item_id,kind,reference,metadata)
                    VALUES (%s,%s,'inbox',%s,%s::jsonb)""",

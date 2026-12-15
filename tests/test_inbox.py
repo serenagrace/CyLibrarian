@@ -21,13 +21,77 @@ def archive(path, files):
             tar.addfile(member, io.BytesIO(data))
 
 
-async def discover(inbox):
+async def discover(inbox, approve=True):
     await inbox.scan()
     inbox.seen = {
         name: (identity, time.monotonic() - 61)
         for name, (identity, _) in inbox.seen.items()
     }
     await inbox.scan()
+    if approve:
+        for job in (await inbox.pending())["jobs"]:
+            assert (await inbox.approve(job["id"]))["approved"]
+
+
+def test_inbox_requires_approval_and_rechecks_changed_files(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            path = daemon.root / "ingest-inbox" / "photo.jpg"
+            path.write_bytes(b"first")
+            await discover(daemon.inbox, approve=False)
+            job = (await daemon.inbox.pending())["jobs"][0]
+            await daemon.inbox.process_next()
+            assert not (await daemon.store.portal_list())["items"]
+            path.write_bytes(b"changed")
+            assert not (await daemon.inbox.approve(job["id"], "Mom"))["approved"]
+            await discover(daemon.inbox, approve=False)
+            pending = (await daemon.inbox.pending())["jobs"]
+            assert len(pending) == 1 and pending[0]["id"] != job["id"]
+            assert (await daemon.inbox.approve(pending[0]["id"], "Mom"))["approved"]
+            await daemon.inbox.process_next()
+            assert (
+                len((await daemon.store.portal_list(contributors=["Mom"]))["items"])
+                == 1
+            )
+            assert not (await daemon.store.portal_list(contributors=["Serena"]))[
+                "items"
+            ]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_contributors_survive_duplicate_archives(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            folder = daemon.root / "ingest-inbox"
+            for name, contributor in (("one.tgz", "Serena"), ("two.tgz", "Mom")):
+                archive(folder / name, [("photo.jpg", b"same photo")])
+                await discover(daemon.inbox, approve=False)
+                job = (await daemon.inbox.pending())["jobs"][0]
+                assert (await daemon.inbox.approve(job["id"], contributor))["approved"]
+                await daemon.inbox.process_next()
+            serena = (await daemon.store.portal_list(contributors=["Serena"]))["items"]
+            mom = (await daemon.store.portal_list(contributors=["Mom"]))["items"]
+            both = (await daemon.store.portal_list(contributors=["Serena", "Mom"]))[
+                "items"
+            ]
+            assert len(serena) == len(mom) == len(both) == 1
+            assert serena[0]["id"] == mom[0]["id"] == both[0]["id"]
+            assert set(
+                (await daemon.store.portal_item(serena[0]["id"]))["contributors"]
+            ) == {"Serena", "Mom"}
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
 
 
 def test_deleted_image_checkpoint_survives_resume(daemon, monkeypatch):
@@ -641,6 +705,7 @@ def test_interrupted_and_corrupt_archives_keep_sources(daemon, monkeypatch):
                 if job["name"] == "bad.tgz"
             )
             assert (await daemon.inbox.retry(failed["id"]))["found"]
+            assert (await daemon.inbox.approve(failed["id"]))["approved"]
             await daemon.inbox.process_next()
             assert bad.exists()
             assert (await daemon.inbox.status())["jobs"]["failed"] == 1

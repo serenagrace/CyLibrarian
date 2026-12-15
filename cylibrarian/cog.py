@@ -80,7 +80,7 @@ class LibrarianCog(commands.Cog):
         name="library", description="Review and manage Canalave."
     )
 
-    async def submit(self, interaction, kind, value, name, nsfw):
+    async def submit(self, interaction, kind, value, name, nsfw, contributor="Serena"):
         result = await request(
             interaction,
             "submit",
@@ -89,6 +89,7 @@ class LibrarianCog(commands.Cog):
             item_name=name,
             nsfw=nsfw,
             provenance=provenance(interaction),
+            contributor=contributor,
         )
         message = f"Job `{result['job_id']}` queued."
         if (
@@ -108,9 +109,12 @@ class LibrarianCog(commands.Cog):
         interaction: discord.Interaction,
         text: app_commands.Range[str, 1, 2000],
         nsfw: bool = False,
+        contributor: app_commands.Range[str, 1, 100] = "Serena",
     ):
         await interaction.response.defer(thinking=True, ephemeral=True)
-        await self.submit(interaction, "text", text, "Text submission", nsfw)
+        await self.submit(
+            interaction, "text", text, "Text submission", nsfw, contributor
+        )
 
     @app_commands.command(
         name="canalave_url", description="Queue a supported URL or record it for later."
@@ -121,6 +125,7 @@ class LibrarianCog(commands.Cog):
         interaction: discord.Interaction,
         url: app_commands.Range[str, 1, 2000],
         nsfw: bool = False,
+        contributor: app_commands.Range[str, 1, 100] = "Serena",
     ):
         try:
             parsed = urlsplit(url)
@@ -135,7 +140,7 @@ class LibrarianCog(commands.Cog):
                 "Provide an HTTP(S) URL without credentials."
             )
         await interaction.response.defer(thinking=True, ephemeral=True)
-        await self.submit(interaction, "url", url, url, nsfw)
+        await self.submit(interaction, "url", url, url, nsfw, contributor)
 
     @app_commands.command(
         name="canalave_file", description="Queue a file for Canalave."
@@ -146,6 +151,7 @@ class LibrarianCog(commands.Cog):
         interaction: discord.Interaction,
         file: discord.Attachment,
         nsfw: bool = False,
+        contributor: app_commands.Range[str, 1, 100] = "Serena",
     ):
         await interaction.response.defer(thinking=True, ephemeral=True)
         url = urlsplit(file.url)
@@ -185,7 +191,9 @@ class LibrarianCog(commands.Cog):
             raise app_commands.CheckFailure(
                 "Could not save the Discord attachment."
             ) from error
-        await self.submit(interaction, "file", stage["token"], file.filename, nsfw)
+        await self.submit(
+            interaction, "file", stage["token"], file.filename, nsfw, contributor
+        )
 
     @app_commands.command(name="canalave_search", description="Search Canalave.")
     @is_owner()
@@ -410,7 +418,15 @@ class LibrarianCog(commands.Cog):
         await respond(
             interaction,
             "Canalave ingest",
-            "Job queued." if result["found"] else "Failed job not found.",
+            (
+                (
+                    "Job awaits approval in Canalave."
+                    if result.get("approval_required")
+                    else "Job queued."
+                )
+                if result["found"]
+                else "Failed job not found."
+            ),
         )
 
     @library.command(name="review", description="Review suggestions with previews.")

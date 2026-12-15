@@ -98,6 +98,244 @@ def test_browse_page_totals(daemon):
     asyncio.run(run())
 
 
+def test_search_matches_tag_components_and_close_spelling(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4() for _ in range(3)]
+            async with await daemon.store.connect() as conn:
+                for item_id, tag in zip(ids, ("red_shirt", "blue_shirt", "shorts")):
+                    await conn.execute(
+                        """INSERT INTO items (id,kind,name,classification)
+                           VALUES (%s,'text','sample','unknown')""",
+                        (item_id,),
+                    )
+                    await daemon.store._add_tags(conn, item_id, [tag], "user")
+            result = await daemon.store.portal_list(query="shirt")
+            assert {item["id"] for item in result["items"]} == {
+                str(ids[0]),
+                str(ids[1]),
+                str(ids[2]),
+            }
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_fuzzy_search_across_fields_and_views(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4() for _ in range(9)]
+            person = uuid.uuid4()
+            async with await daemon.store.connect() as conn:
+                for index, item_id in enumerate(ids):
+                    await conn.execute(
+                        """INSERT INTO items
+                           (id,kind,name,content,classification,trashed_at)
+                           VALUES (%s,'text',%s,%s,%s,
+                                   CASE WHEN %s THEN now() END)""",
+                        (
+                            item_id,
+                            "VacationSunset.jpg" if index in (0, 7, 8) else "record",
+                            (
+                                "waterfall memories"
+                                if index == 1
+                                else "https://example.com/album" if index == 5 else None
+                            ),
+                            "nsfw" if index == 7 else "unknown",
+                            index == 8,
+                        ),
+                    )
+                await daemon.store._add_tags(conn, ids[1], ["red_shirt"], "user")
+                await daemon.store._add_tags(conn, ids[2], ["red_shirt"], "user")
+                for item_id, namespace, value in (
+                    (ids[3], "ocr", "butterfly"),
+                    (ids[4], "google_photos", {"description": "evergreen"}),
+                    (ids[5], "web", {"title": "lighthouse"}),
+                ):
+                    await conn.execute(
+                        """INSERT INTO metadata (item_id,namespace,key,value,source)
+                           VALUES (%s,%s,'text',%s::jsonb,'test')""",
+                        (item_id, namespace, json.dumps(value)),
+                    )
+                await conn.execute(
+                    "INSERT INTO people (id,name) VALUES (%s,'Penelope')", (person,)
+                )
+                await conn.execute(
+                    """INSERT INTO faces (id,item_id,ordinal,box,embedding,person_id,status)
+                       VALUES (%s,%s,0,'{0,0,1,1}','{1}',%s,'confirmed')""",
+                    (uuid.uuid4(), ids[6], person),
+                )
+            for query, expected in (
+                ("tionsun", {ids[0]}),
+                ("tionsut", {ids[0]}),
+                ("vacationsunset.jgp", {ids[0]}),
+                ("waterfll", {ids[1]}),
+                ("RED_SHIRT", {ids[1], ids[2]}),
+                ("shrit", {ids[1], ids[2]}),
+                ("burtterfly", {ids[3]}),
+                ("evergren", {ids[4]}),
+                ("lighthouze", {ids[5]}),
+                ("example.cmo", {ids[5]}),
+                ("peneolpe", {ids[6]}),
+                ("waterfll shrit", {ids[1]}),
+            ):
+                expected = {str(item_id) for item_id in expected}
+                assert {
+                    item["id"]
+                    for item in (await daemon.store.portal_list(query=query))["items"]
+                } == expected
+                assert {
+                    item["id"] for item in (await daemon.store.search(query))["items"]
+                } == expected
+            assert (await daemon.store.portal_list(query="wat"))["total"] == 1
+            assert (await daemon.store.portal_list(query="wxt"))["total"] == 0
+            assert (await daemon.store.portal_list(query="!!!"))["total"] == 0
+            assert not (await daemon.store.search("z" * 200))["items"]
+            assert not (await daemon.store.search("z" * 255))["items"]
+            assert not (await daemon.store.search("z" * 256))["items"]
+            assert (await daemon.store.portal_list(query="tionsun", include_nsfw=True))[
+                "total"
+            ] == 2
+            assert {
+                item["id"]
+                for item in (await daemon.store.trash_list(query="tionsun"))["items"]
+            } == {str(ids[8])}
+            assert (await daemon.store.portal_list(tag="red_shirt"))["total"] == 2
+            assert (await daemon.store.portal_list(tag="red_shrit"))["total"] == 0
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_existing_contributor_migration_preserves_existing_labels(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            older, newer = uuid.uuid4(), uuid.uuid4()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "INSERT INTO items (id,kind,name,classification) VALUES (%s,'text','old','unknown')",
+                    (older,),
+                )
+            await daemon.store.initialize()
+            assert (await daemon.store.portal_item(str(older)))["contributors"] == [
+                "Serena"
+            ]
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "INSERT INTO items (id,kind,name,classification) VALUES (%s,'text','new','unknown')",
+                    (newer,),
+                )
+                await conn.execute(
+                    "INSERT INTO item_contributors VALUES (%s,'Mom','mom')", (newer,)
+                )
+            await daemon.store.initialize()
+            assert (await daemon.store.portal_item(str(newer)))["contributors"] == [
+                "Mom"
+            ]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_trash_queue_search_and_recovery(daemon, monkeypatch):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4() for _ in range(4)]
+            async with await daemon.store.connect() as conn:
+                for index, item_id in enumerate(ids):
+                    await conn.execute(
+                        """INSERT INTO items (id,kind,name,classification,trashed_at)
+                           VALUES (%s,'text',%s,%s,now() + %s * interval '1 second')""",
+                        (
+                            item_id,
+                            f"sample {index}",
+                            "nsfw" if index == 2 else "unknown",
+                            index,
+                        ),
+                    )
+                await daemon.store._add_tags(conn, ids[1], ["red_shirt"], "user")
+            listing = await daemon.store.trash_list()
+            assert [item["id"] for item in listing["items"]] == [
+                str(ids[3]),
+                str(ids[1]),
+                str(ids[0]),
+            ]
+            assert [
+                item["id"]
+                for item in (await daemon.store.trash_list(query="shirt"))["items"]
+            ] == [str(ids[1])]
+            assert (await daemon.store.trash_queue_purge(True))["queued"] == 3
+            assert not (await daemon.store.trash_list())["items"]
+            assert (await daemon.store.trash_purge_status())["pending"] == 3
+            assert (await daemon.store.trash_restore(str(ids[1])))["found"]
+            later = uuid.uuid4()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO items (id,kind,name,classification,trashed_at)
+                       VALUES (%s,'text','later','unknown',now())""",
+                    (later,),
+                )
+            delete = daemon.store.review_delete
+
+            async def fail(*args):
+                raise OSError("synthetic deletion failure")
+
+            monkeypatch.setattr(daemon.store, "review_delete", fail)
+            with pytest.raises(OSError, match="synthetic"):
+                await daemon.store.trash_purge_next()
+            assert (await daemon.store.trash_purge_status())["failed"] == 1
+            monkeypatch.setattr(daemon.store, "review_delete", delete)
+            await daemon.store.initialize()
+            async with await daemon.store.connect() as conn:
+                await conn.execute("UPDATE trash_purge_items SET retry_at=NULL")
+            while await daemon.store.trash_purge_next():
+                pass
+            assert (await daemon.store.portal_item(str(ids[1])))["found"]
+            assert not (await daemon.store.portal_item(str(ids[0])))["found"]
+            assert {
+                item["id"] for item in (await daemon.store.trash_list(True))["items"]
+            } == {str(ids[2]), str(later)}
+            assert (await daemon.store.trash_purge_status())["pending"] == 0
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_trash_purge_resumes_after_daemon_restart(daemon):
+    async def run():
+        daemon.ns = SimpleNamespace(run=True)
+        await daemon.initialize()
+        item = await daemon.submit("text", "queued", "queued", False, {})
+        await daemon.store.process_next()
+        await daemon.store.review_trash(item["item_id"])
+        await daemon.store.trash_queue_purge(True)
+        await daemon.shutdown()
+        await daemon.initialize()
+        worker = asyncio.create_task(daemon._trash_purge_loop())
+        try:
+            for _ in range(100):
+                if not (await daemon.store.trash_purge_status())["pending"]:
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("Queued deletion did not resume")
+            assert not (await daemon.store.portal_item(item["item_id"]))["found"]
+        finally:
+            daemon.ns.run = False
+            await worker
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_pending_images_trash_only_eligible_unlocked_images(daemon):
     async def run():
         await daemon.initialize()
@@ -1139,6 +1377,36 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                         "/canalave/api/browse", json={"query": "Example Person"}
                     )
                 ).json()["items"][0]["id"] == visible["item_id"]
+                await daemon.store.review_trash(visible["item_id"])
+                await daemon.store.review_trash(hidden["item_id"], True)
+                assert (
+                    await client.get(f"/canalave/media/{visible['item_id']}?trash=true")
+                ).status_code == 404
+                assert (
+                    await client.get(
+                        f"/canalave/media/{visible['item_id']}?trash=true&preview=true"
+                    )
+                ).status_code == 200
+                assert (
+                    await client.get(
+                        f"/canalave/media/{hidden['item_id']}?trash=true&preview=true"
+                    )
+                ).status_code == 404
+                assert (
+                    await client.get(
+                        f"/canalave/media/{hidden['item_id']}?trash=true&preview=true&include_nsfw=true"
+                    )
+                ).status_code == 200
+                assert (
+                    await client.post(
+                        "/canalave/api/trash-queue-purge", json={"confirmed": True}
+                    )
+                ).json()["queued"] == 1
+                assert (
+                    await client.get(
+                        f"/canalave/media/{visible['item_id']}?trash=true&preview=true"
+                    )
+                ).status_code == 404
                 assert (
                     await client.post(
                         "/canalave/api/ingest",
@@ -1287,6 +1555,8 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
         capture_page_trash = False
         pending_removed = False
         trash_items = []
+        pending_inbox = []
+        restore_missing = {"value": False}
         calls = []
         bulk = {"enabled": False, "trashed": set(), "skip": None, "block": False}
         bulk_gate = asyncio.Event()
@@ -1326,6 +1596,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                         else []
                     )
                 }
+            if operation == "portal_contributors":
+                return {"contributors": ["Serena", "Mom"]}
+            if operation == "inbox_pending":
+                return {"jobs": list(pending_inbox), "more": False}
+            if operation == "inbox_approve":
+                pending_inbox.clear()
+                return {"approved": True}
             if operation == "portal_collection_change":
                 return {"found": kwargs["item_id"] != bulk["skip"]}
             if operation == "portal_collection_create":
@@ -1392,11 +1669,26 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 review_deleted = True
                 if capture_page_trash:
                     item_trashed = True
-                trash_items.append({"id": item["id"], "name": item["name"]})
+                trash_items.append(
+                    {
+                        "id": item["id"],
+                        "name": item["name"],
+                        "kind": "file",
+                        "archived": True,
+                    }
+                )
                 return {"found": True}
             if operation == "trash_list":
                 return {"items": list(trash_items)}
+            if operation == "trash_purge_status":
+                return {"pending": 0, "failed": 0, "pending_blobs": 0}
+            if operation == "trash_queue_purge":
+                count = len(trash_items)
+                trash_items.clear()
+                return {"queued": count}
             if operation == "trash_restore":
+                if restore_missing["value"]:
+                    return {"found": False}
                 review_deleted = False
                 trash_items.clear()
                 return {"found": True}
@@ -1421,6 +1713,8 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                     "name": item["name"],
                     "sha256": digest,
                 }
+            if operation == "similar":
+                return {"items": [{"id": second["id"], "name": second["name"]}]}
             if operation == "review_accept_tag":
                 item["pending_tags"].remove(kwargs["tag_name"])
                 return {"found": True}
@@ -1611,6 +1905,39 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 raise AssertionError(
                                     f"Browser did not render archive: {state}"
                                 )
+                            assert any(
+                                op == "portal_list"
+                                and args.get("contributors") == ["Serena"]
+                                for op, args in calls
+                            )
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#contributors label')).find(e => e.textContent.trim() === 'Mom').querySelector('input').click()"
+                            )
+                            for _ in range(100):
+                                if any(
+                                    op == "portal_list"
+                                    and args.get("contributors") == ["Serena", "Mom"]
+                                    for op, args in calls
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Multiple contributor selection was not applied"
+                                )
+                            await evaluate(
+                                "document.querySelector('#contributors-all').click()"
+                            )
+                            for _ in range(100):
+                                if any(
+                                    op == "portal_list"
+                                    and args.get("contributors") == []
+                                    for op, args in calls
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Show everyone was not applied")
                             bulk["enabled"] = True
                             await evaluate(
                                 "document.querySelector('#search-form').requestSubmit()"
@@ -1748,6 +2075,27 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "Partial Trash result was not reported"
                                 )
                             assert bulk["trashed"] == {item["id"]}
+                            status_calls = len(
+                                [op for op, _ in calls if op == "ingest_status"]
+                            )
+                            progress["files_processed"] += 1
+                            await evaluate(
+                                "document.querySelector('#refresh-status').click()"
+                            )
+                            for _ in range(100):
+                                if (
+                                    len(
+                                        [op for op, _ in calls if op == "ingest_status"]
+                                    )
+                                    > status_calls
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            await asyncio.sleep(0.2)
+                            assert await evaluate(
+                                "document.querySelector('#browse-count').textContent.includes('1 image selected') && "
+                                "document.querySelector('#results input[type=checkbox]').checked"
+                            )
                             await evaluate(
                                 "document.querySelector('#browse-clear').click()"
                             )
@@ -1938,11 +2286,21 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 )
                             assert await evaluate(
                                 "document.querySelector('#detail a[target=\"_blank\"]') !== null && "
-                                "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Find similar photos') && "
+                                "document.querySelector('#detail .similar-results') !== null && "
                                 "document.querySelector('#message').hidden"
                             ), await evaluate(
                                 "document.querySelector('#message').textContent"
                             )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#detail .similar-results .grid img') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Similar image grid was not displayed"
+                                )
                             assert await evaluate(
                                 "location.pathname.endsWith('/item/' + "
                                 + json.dumps(item["id"])
@@ -2294,6 +2652,24 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 await asyncio.sleep(0.1)
                             else:
                                 raise AssertionError("Trashed image was not listed")
+                            assert await evaluate(
+                                "document.querySelector('#trash-items img').src.includes('trash=true')"
+                            )
+                            restore_missing["value"] = True
+                            await evaluate(
+                                "document.querySelector('#trash-items button').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#message').textContent.includes('could not be restored')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "A failed restore was not reported"
+                                )
+                            restore_missing["value"] = False
                             await evaluate(
                                 "document.querySelector('#trash-items button').click()"
                             )
@@ -2330,16 +2706,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             await evaluate(
                                 "window.confirm = () => false; document.querySelector('#empty-trash').click()"
                             )
-                            assert not any(op == "trash_empty" for op, _ in calls)
+                            assert not any(op == "trash_queue_purge" for op, _ in calls)
                             trash_items.append({"id": "second", "name": "another.png"})
                             await evaluate(
                                 "window.confirm = () => true; document.querySelector('#empty-trash').click()"
                             )
                             for _ in range(100):
-                                if (
-                                    len([op for op, _ in calls if op == "trash_empty"])
-                                    == 2
-                                ):
+                                if any(op == "trash_queue_purge" for op, _ in calls):
                                     break
                                 await asyncio.sleep(0.1)
                             else:
@@ -2347,13 +2720,10 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "Confirmed empty trash was not requested"
                                 )
                             empty_calls = [
-                                args for op, args in calls if op == "trash_empty"
+                                args for op, args in calls if op == "trash_queue_purge"
                             ]
-                            assert empty_calls[0]["before"] is None
-                            assert (
-                                empty_calls[1]["before"] == "2026-01-01T00:00:00+00:00"
-                            )
-                            assert all(args["max_items"] == 1 for args in empty_calls)
+                            assert len(empty_calls) == 1
+                            assert empty_calls[0]["confirmed"] is True
                             progress["jobs"] = {"processing": 1}
                             progress["recent_jobs"] = [
                                 {"status": "processing", "processed": 3}
@@ -2371,6 +2741,44 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             else:
                                 raise AssertionError(
                                     "Unknown import total was not shown as indeterminate"
+                                )
+                            pending_inbox.append(
+                                {
+                                    "id": collection_id,
+                                    "name": "takeout.tgz",
+                                    "size_bytes": 123,
+                                }
+                            )
+                            await evaluate(
+                                "document.querySelector('[data-panel=\"ingest\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#inbox-pending input') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Inbox approval form was not shown"
+                                )
+                            assert await evaluate(
+                                "document.querySelector('#inbox-pending input').value === 'Serena'"
+                            )
+                            await evaluate(
+                                "document.querySelector('#inbox-pending input').value = 'Mom'; document.querySelector('#inbox-pending form').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if any(
+                                    op == "inbox_approve"
+                                    and args.get("contributor") == "Mom"
+                                    for op, args in calls
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Inbox approval did not submit the contributor"
                                 )
                             if shutil.which("ffmpeg"):
                                 video = tmp_path / "sample.mkv"

@@ -25,7 +25,8 @@ Owner-only Discord commands queue text and file submissions:
 - `/library ingest_status` shows queue counts, recent jobs, timings, and tags.
   `/library ingest_pause` and `/library ingest_stop` retain work;
   `/library ingest_resume` continues it. `/library ingest_retry` retries a
-  failed inbox or supported URL job by its ID.
+  failed inbox or supported URL job by its ID. Retried inbox files require
+  approval again.
 - `/library ingest_gpu_enable` manually re-enables GPU analysis after a
   fallback. `/library ingest_recover` acknowledges an interrupted ingest
   after verifying its previous model server has stopped.
@@ -197,7 +198,10 @@ and lets tag reviewers remove tags, confirm all pending tags, or move an item
 to Trash. Trashed items and their files remain stored but hidden from browsing,
 search, and review. Restore keeps their annotations and collection memberships.
 Emptying Trash requires confirmation and permanently removes its visible items,
-their records, and any stored blobs not shared by other items. Original Takeout
+their records, and any stored blobs not shared by other items. Items are hidden
+as soon as deletion is queued; the daemon continues processing after navigation
+and resumes the queue after restart. Failures are retried and shown in Trash.
+Items trashed after confirmation are not part of that deletion. Original Takeout
 archives remain untouched, and deleted members keep import checkpoints so an
 interrupted import does not immediately recreate them. Reimporting an original
 archive as a new job can restore a permanently deleted image.
@@ -211,6 +215,10 @@ and thumbnails use extra disk space and are removed with the last referencing
 item when Trash is emptied.
 
 Image previews display automatically; originals remain available to download.
+Browse has a collapsible contributor filter. Serena is selected by default;
+choose several contributors or show everyone. Existing archive items are
+assigned to Serena on upgrade. Identical files received from different people
+retain all their contributor labels.
 Marked NSFW
 items are excluded unless selected; the model can
 miss explicit material, including in analyzed items. Original downloads,
@@ -230,8 +238,13 @@ Google Photos and file timestamps
 use UTC dates; EXIF dates use the camera's recorded date. Items without a
 usable date use their ingest date and appear last.
 Archived images receive EXIF dates
-gradually while ingest is running. Search matches words across names, text,
-tags, OCR, Google Photos metadata, and named people. OCR storage removes
+gradually while ingest is running. Browse, Trash, and Discord search match partial
+words and common single-character typos across names, text, tags, OCR, Google
+Photos and web metadata, and named people. Short search terms under four
+characters match partial words but do not allow typos; typo matching is limited
+to words of at most 255 characters. Approximate matches can include unrelated
+items. Multiple search terms must all match. Selected tag filters remain exact.
+OCR storage removes
 consecutive blank lines, including from existing records on startup. The
 portal also normalizes whitespace in its display.
 Item details allow adding and removing tags, accepting pending or low-confidence
@@ -563,12 +576,23 @@ leases expire before those files can be reassigned.
 ## Inbox and retention
 
 Place image files, videos, or Google Takeout `.tgz` / `.tar.gz` archives in
-`ingest-inbox/`. The inbox starts running by default. It waits for one minute
-without size, inode, or modification-time changes and checks for open handles
-when `fuser` is available. These checks cannot reliably detect every stalled
-or inaccessible writer; copy into a different directory first, then move the
-finished file into the inbox. Archives stream into stored blobs without
-extracting member paths. Non-regular members fail the import.
+`ingest-inbox/`. After one minute without size, inode, or modification-time
+changes, files appear in the portal's Ingest section awaiting approval. Choose
+the contributor, defaulting to Serena, and approve each file. Discord
+submissions accept an optional contributor argument and default to Serena.
+Already-processing jobs resume after restart; previously queued inbox files
+require approval. Changing a file invalidates its approval and requires a new
+approval. The scanner checks for open handles when `fuser` is available.
+These checks cannot reliably detect every stalled or inaccessible writer;
+copy into a different directory first, then move the finished file into the
+inbox. Archives stream into stored blobs without extracting member paths.
+Non-regular members fail the import.
+
+Older plugin versions do not enforce inbox approval. Before rolling back, pause
+ingest and move unapproved inbox files to a separate staging directory; otherwise
+the older version may import them automatically. Older versions do not preserve
+contributor labels during duplicate merges. Back up the database before rollback
+and do not process imports with the older version if those labels must be retained.
 
 Successfully imported sources move to `ingest-sources/`. They are deleted
 automatically after 30 days from successful import or last modification,

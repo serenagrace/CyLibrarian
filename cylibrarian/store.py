@@ -69,10 +69,59 @@ SEARCH_VECTOR = """(
         WHERE f.item_id=i.id), ''))
 )"""
 
+SEARCH_MATCH = f"""(cardinality(%s::text[]) > 0 AND NOT EXISTS (
+   SELECT 1 FROM unnest(%s::text[], %s::text[]) AS q(term, pattern)
+   WHERE NOT EXISTS (
+       SELECT 1 FROM unnest(tsvector_to_array({SEARCH_VECTOR})) AS word
+       WHERE strpos(word, q.term) > 0
+          OR (q.pattern != '' AND length(word) <= 255 AND word ~ q.pattern)
+    )
+))"""
+
+
+def fuzzy_pattern(chars):
+    if len(chars) == 1:
+        char = chars[0]
+        return f"(?:|.|{char}.|.{char})"
+    middle = len(chars) // 2
+    left, right = chars[:middle], chars[middle:]
+    # Factor shared prefixes to keep PostgreSQL's regex compiler bounded.
+    return (
+        f"(?:{fuzzy_pattern(left)}{''.join(right)}|"
+        f"{''.join(left)}{fuzzy_pattern(right)}|"
+        f"{''.join(left[:-1])}{right[0]}{left[-1]}{''.join(right[1:])})"
+    )
+
+
+async def search_terms(conn, query):
+    if not query.strip():
+        return [], []
+    cursor = await conn.execute(
+        "SELECT tsvector_to_array(to_tsvector('simple', %s)) AS terms", (query,)
+    )
+    terms = (await cursor.fetchone())["terms"]
+    patterns = []
+    for term in terms:
+        if not 4 <= len(term) <= 255:
+            patterns.append("")
+            continue
+        chars = [re.escape(char) for char in term]
+        patterns.append(fuzzy_pattern(chars))
+    return terms, patterns
+
 
 def clean_ocr(text):
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     return re.sub(r"\n(?:[ \t]*\n)+", "\n", text)
+
+
+def contributor_name(value):
+    if not isinstance(value, str):
+        raise ValueError("Invalid contributor")
+    value = value.strip()
+    if not value or len(value) > 100 or not value.isprintable():
+        raise ValueError("Invalid contributor")
+    return value
 
 
 def image_location(path):
@@ -121,6 +170,20 @@ CREATE TABLE IF NOT EXISTS items (
     archived_at timestamptz
 );
 ALTER TABLE items ADD COLUMN IF NOT EXISTS trashed_at timestamptz;
+CREATE TABLE IF NOT EXISTS trash_purge_items (
+    item_id uuid PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    trashed_at timestamptz NOT NULL,
+    include_nsfw boolean NOT NULL,
+    error text,
+    retry_at timestamptz
+);
+CREATE TABLE IF NOT EXISTS item_contributors (
+    item_id uuid NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    contributor text NOT NULL,
+    contributor_key text NOT NULL,
+    PRIMARY KEY (item_id, contributor_key)
+);
+CREATE INDEX IF NOT EXISTS item_contributors_key_idx ON item_contributors (contributor_key, item_id);
 CREATE TABLE IF NOT EXISTS sources (
     id uuid PRIMARY KEY,
     item_id uuid NOT NULL REFERENCES items(id),
@@ -244,6 +307,8 @@ CREATE TABLE IF NOT EXISTS inbox_jobs (
     completed_at timestamptz,
     UNIQUE (name, device, inode, size_bytes, mtime_ns)
 );
+ALTER TABLE inbox_jobs ADD COLUMN IF NOT EXISTS approved boolean NOT NULL DEFAULT false;
+ALTER TABLE inbox_jobs ADD COLUMN IF NOT EXISTS contributor text NOT NULL DEFAULT 'Serena';
 CREATE INDEX IF NOT EXISTS inbox_jobs_status_idx ON inbox_jobs (status, created_at);
 CREATE TABLE IF NOT EXISTS inbox_entries (
     job_id uuid NOT NULL REFERENCES inbox_jobs(id),
@@ -359,6 +424,12 @@ class Store:
                 raise RuntimeError("Unsupported Canalave schema version")
             await conn.execute(SCHEMA)
             await conn.execute(
+                """INSERT INTO item_contributors (item_id,contributor,contributor_key)
+                   SELECT i.id,'Serena','serena' FROM items i
+                   WHERE NOT EXISTS (SELECT 1 FROM item_contributors c WHERE c.item_id=i.id)
+                   ON CONFLICT DO NOTHING"""
+            )
+            await conn.execute(
                 "ALTER TABLE review_queue ADD COLUMN IF NOT EXISTS confidence real CHECK (confidence BETWEEN 0 AND 1)"
             )
             await self._migrate_inbox_metadata(conn)
@@ -426,7 +497,7 @@ class Store:
                 )
 
     async def review_delete(
-        self, item_id, confirmed=False, include_nsfw=False, before=None
+        self, item_id, confirmed=False, include_nsfw=False, before=None, exact=False
     ):
         item_id = uuid.UUID(item_id)
         if confirmed is not True or type(include_nsfw) is not bool:
@@ -440,8 +511,9 @@ class Store:
                 """SELECT sha256 FROM items WHERE id=%s AND trashed_at IS NOT NULL
                    AND (classification!='nsfw' OR %s)
                    AND (%s::timestamptz IS NULL OR trashed_at <= %s::timestamptz)
+                   AND (NOT %s OR trashed_at = %s::timestamptz)
                    FOR UPDATE""",
-                (item_id, include_nsfw, before, before),
+                (item_id, include_nsfw, before, before, exact, before),
             )
             item = await cursor.fetchone()
             if not item:
@@ -556,21 +628,98 @@ class Store:
             )
             return {"found": await cursor.fetchone() is not None}
 
-    async def trash_list(self, include_nsfw=False):
-        if type(include_nsfw) is not bool:
+    async def trash_list(self, include_nsfw=False, query="", offset=0):
+        if (
+            type(include_nsfw) is not bool
+            or not isinstance(query, str)
+            or len(query) > 200
+            or type(offset) is not int
+            or not 0 <= offset <= 1000000
+        ):
             raise ValueError("Invalid trash filter")
         async with await self.connect() as conn:
+            terms, patterns = await search_terms(conn, query)
             cursor = await conn.execute(
-                """SELECT id,name,trashed_at FROM items WHERE trashed_at IS NOT NULL
-                   AND (classification!='nsfw' OR %s) ORDER BY trashed_at,id LIMIT 100""",
-                (include_nsfw,),
+                f"""SELECT i.id,i.name,i.kind,i.archived_at FROM items i
+                   WHERE i.trashed_at IS NOT NULL
+                   AND (i.classification!='nsfw' OR %s)
+                   AND (%s = '' OR {SEARCH_MATCH})
+                   AND NOT EXISTS (SELECT 1 FROM trash_purge_items p
+                       WHERE p.item_id=i.id AND p.trashed_at=i.trashed_at)
+                   ORDER BY i.trashed_at DESC,i.id DESC LIMIT 31 OFFSET %s""",
+                (include_nsfw, query.strip(), terms, terms, patterns, offset),
             )
+            rows = await cursor.fetchall()
             return {
                 "items": [
-                    {"id": str(row["id"]), "name": row["name"]}
-                    for row in await cursor.fetchall()
-                ]
+                    {
+                        "id": str(row["id"]),
+                        "name": row["name"],
+                        "kind": row["kind"],
+                        "archived": bool(row["archived_at"]),
+                    }
+                    for row in rows[:30]
+                ],
+                "more": len(rows) > 30,
             }
+
+    async def trash_queue_purge(self, confirmed=False, include_nsfw=False):
+        if confirmed is not True or type(include_nsfw) is not bool:
+            raise ValueError("Confirm permanent trash deletion")
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """INSERT INTO trash_purge_items (item_id,trashed_at,include_nsfw)
+                   SELECT id,trashed_at,%s FROM items
+                   WHERE trashed_at IS NOT NULL AND (classification!='nsfw' OR %s)
+                   ON CONFLICT (item_id) DO UPDATE SET trashed_at=excluded.trashed_at,
+                       include_nsfw=excluded.include_nsfw,error=NULL,retry_at=NULL
+                   RETURNING item_id""",
+                (include_nsfw, include_nsfw),
+            )
+            return {"queued": len(await cursor.fetchall())}
+
+    async def trash_purge_status(self):
+        async with await self.connect() as conn:
+            cursor = await conn.execute("""SELECT count(*) AS pending,
+                          count(*) FILTER (WHERE error IS NOT NULL) AS failed,
+                          (SELECT count(*) FROM pending_blob_deletions) AS pending_blobs
+                   FROM trash_purge_items""")
+            return await cursor.fetchone()
+
+    async def trash_purge_next(self):
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT item_id,trashed_at,include_nsfw FROM trash_purge_items
+                   WHERE retry_at IS NULL OR retry_at <= now()
+                   ORDER BY retry_at NULLS FIRST,item_id LIMIT 1"""
+            )
+            item = await cursor.fetchone()
+        if item is None:
+            await self._delete_pending_blobs()
+            return False
+        try:
+            await self.review_delete(
+                str(item["item_id"]),
+                True,
+                item["include_nsfw"],
+                item["trashed_at"],
+                True,
+            )
+        except Exception as error:
+            async with await self.connect() as conn:
+                await conn.execute(
+                    """UPDATE trash_purge_items SET error=%s,
+                           retry_at=now() + interval '1 minute'
+                       WHERE item_id=%s AND trashed_at=%s""",
+                    (str(error)[:512], item["item_id"], item["trashed_at"]),
+                )
+            raise
+        async with await self.connect() as conn:
+            await conn.execute(
+                "DELETE FROM trash_purge_items WHERE item_id=%s AND trashed_at=%s",
+                (item["item_id"], item["trashed_at"]),
+            )
+        return True
 
     async def trash_empty(
         self, confirmed=False, include_nsfw=False, max_items=None, before=None
@@ -643,6 +792,7 @@ class Store:
     async def _backup_item(self, conn, item_id, target_id=None):
         tables = (
             "sources",
+            "item_contributors",
             "metadata",
             "item_tags",
             "review_queue",
@@ -738,6 +888,12 @@ class Store:
                     f"UPDATE {table} SET item_id=%s WHERE item_id=%s",
                     (target, original),
                 )
+            await conn.execute(
+                """INSERT INTO item_contributors (item_id,contributor,contributor_key)
+                   SELECT %s,contributor,contributor_key FROM item_contributors
+                   WHERE item_id=%s ON CONFLICT DO NOTHING""",
+                (target, original),
+            )
             await conn.execute(
                 """INSERT INTO item_tags (item_id,tag_id,source,confidence)
                    SELECT %s,tag_id,source,confidence FROM item_tags WHERE item_id=%s
@@ -969,7 +1125,8 @@ class Store:
                 (list(remove),),
             )
 
-    async def submit(self, kind, value, name, nsfw, provenance):
+    async def submit(self, kind, value, name, nsfw, provenance, contributor="Serena"):
+        contributor = contributor_name(contributor)
         if kind not in {"file", "text", "url"} or not isinstance(nsfw, bool):
             raise ValueError("Invalid submission")
         if not isinstance(value, str) or not value or not isinstance(name, str):
@@ -994,6 +1151,11 @@ class Store:
                     value if kind != "file" else None,
                     "nsfw" if nsfw else "unknown",
                 ),
+            )
+            await conn.execute(
+                """INSERT INTO item_contributors (item_id,contributor,contributor_key)
+                   VALUES (%s,%s,%s)""",
+                (item_id, contributor, contributor.casefold()),
             )
             await conn.execute(
                 "INSERT INTO sources (id, item_id, kind, reference, metadata) "
@@ -1244,6 +1406,12 @@ class Store:
                         "INSERT INTO analysis_jobs (item_id,status) VALUES (%s,'queued') ON CONFLICT DO NOTHING",
                         (item_id,),
                     )
+                await conn.execute(
+                    """INSERT INTO item_contributors (item_id,contributor,contributor_key)
+                       SELECT %s,contributor,contributor_key FROM item_contributors
+                       WHERE item_id=%s ON CONFLICT DO NOTHING""",
+                    (item_id, job["item_id"]),
+                )
                 for key, value in {"source_url": post["url"], **metadata}.items():
                     if value is not None:
                         await conn.execute(
@@ -1337,6 +1505,7 @@ class Store:
                    'item',to_jsonb(i),
                    'job',to_jsonb(j),
                    'sources',coalesce((SELECT jsonb_agg(to_jsonb(s)) FROM sources s WHERE s.item_id=i.id),'[]'::jsonb),
+                   'contributors',coalesce((SELECT jsonb_agg(to_jsonb(c)) FROM item_contributors c WHERE c.item_id=i.id),'[]'::jsonb),
                    'metadata',coalesce((SELECT jsonb_agg(to_jsonb(m)) FROM metadata m WHERE m.item_id=i.id),'[]'::jsonb),
                    'tags',coalesce((SELECT jsonb_agg(to_jsonb(t)) FROM item_tags t WHERE t.item_id=i.id),'[]'::jsonb),
                    'reviews',coalesce((SELECT jsonb_agg(to_jsonb(r)) FROM review_queue r WHERE r.item_id=i.id),'[]'::jsonb),
@@ -1351,6 +1520,12 @@ class Store:
         )
         source_ids = [row["id"] for row in await cursor.fetchall()]
         for target in targets:
+            await conn.execute(
+                """INSERT INTO item_contributors (item_id,contributor,contributor_key)
+                   SELECT %s,contributor,contributor_key FROM item_contributors
+                   WHERE item_id=%s ON CONFLICT DO NOTHING""",
+                (target, item_id),
+            )
             for source_id in source_ids:
                 await conn.execute(
                     """INSERT INTO sources (id,item_id,kind,reference,metadata,imported_at)
@@ -2459,12 +2634,13 @@ class Store:
         if not isinstance(query, str) or not query or type(include_nsfw) is not bool:
             raise ValueError("Invalid search")
         async with await self.connect() as conn:
+            terms, patterns = await search_terms(conn, query)
             cursor = await conn.execute(
                 f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at
                    FROM items i WHERE i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
-                   AND {SEARCH_VECTOR} @@ plainto_tsquery('simple', %s)
+                   AND {SEARCH_MATCH}
                    ORDER BY i.created_at DESC LIMIT 10""",
-                (include_nsfw, query),
+                (include_nsfw, terms, terms, patterns),
             )
             rows = await cursor.fetchall()
         return {
@@ -2525,6 +2701,7 @@ class Store:
         exclude_item=None,
         nsfw_only=False,
         collection_id=None,
+        contributors=None,
     ):
         if (
             not isinstance(query, str)
@@ -2536,8 +2713,15 @@ class Store:
             or (nsfw_only and not include_nsfw)
             or not isinstance(tag, str)
             or len(tag) > 1024
+            or (
+                contributors is not None
+                and (not isinstance(contributors, list) or len(contributors) > 100)
+            )
         ):
             raise ValueError("Invalid portal search")
+        contributors = [
+            contributor_name(name).casefold() for name in (contributors or [])
+        ]
         query = query.strip()
         tag = normalize_tag(tag)
         exclude_item = uuid.UUID(exclude_item) if exclude_item is not None else None
@@ -2551,20 +2735,28 @@ class Store:
                    AND (%s = '' OR EXISTS (
                        SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
                        WHERE it.item_id=i.id AND t.name=%s))
-                   AND (%s = '' OR {SEARCH_VECTOR} @@ plainto_tsquery('simple', %s))"""
-        parameters = (
-            include_nsfw,
-            nsfw_only,
-            collection_id,
-            collection_id,
-            exclude_item,
-            exclude_item,
-            tag,
-            tag,
-            query,
-            query,
-        )
+                   AND (cardinality(%s::text[]) = 0 OR EXISTS (
+                       SELECT 1 FROM item_contributors ic WHERE ic.item_id=i.id
+                       AND ic.contributor_key=ANY(%s::text[])))
+                   AND (%s = '' OR {SEARCH_MATCH})"""
         async with await self.connect() as conn:
+            terms, patterns = await search_terms(conn, query)
+            parameters = (
+                include_nsfw,
+                nsfw_only,
+                collection_id,
+                collection_id,
+                exclude_item,
+                exclude_item,
+                tag,
+                tag,
+                contributors,
+                contributors,
+                query,
+                terms,
+                terms,
+                patterns,
+            )
             cur = await conn.execute(
                 f"SELECT count(*) AS total FROM items i WHERE {filters}", parameters
             )
@@ -2607,6 +2799,26 @@ class Store:
             "total": total,
         }
 
+    async def portal_contributors(self, include_nsfw=False, nsfw_only=False):
+        if (
+            type(include_nsfw) is not bool
+            or type(nsfw_only) is not bool
+            or (nsfw_only and not include_nsfw)
+        ):
+            raise ValueError("Invalid portal filter")
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT DISTINCT ON (ic.contributor_key) ic.contributor
+                   FROM item_contributors ic JOIN items i ON i.id=ic.item_id
+                   WHERE i.trashed_at IS NULL AND (i.classification!='nsfw' OR %s)
+                   AND (NOT %s OR i.classification='nsfw')
+                   ORDER BY ic.contributor_key,ic.contributor""",
+                (include_nsfw, nsfw_only),
+            )
+            return {
+                "contributors": [row["contributor"] for row in await cursor.fetchall()]
+            }
+
     async def portal_item(self, item_id, include_nsfw=False, nsfw_only=False):
         item_id = uuid.UUID(item_id)
         if (
@@ -2629,6 +2841,11 @@ class Store:
             item = await cur.fetchone()
             if not item:
                 return {"found": False}
+            cur = await conn.execute(
+                "SELECT contributor FROM item_contributors WHERE item_id=%s ORDER BY contributor_key",
+                (item_id,),
+            )
+            contributors = [row["contributor"] for row in await cur.fetchall()]
             cur = await conn.execute(
                 """SELECT DISTINCT t.name,
                    (SELECT count(DISTINCT other.item_id) FROM item_tags other
@@ -2788,6 +3005,7 @@ class Store:
             "classification": item["classification"],
             "archived": bool(item["archived_at"]),
             "date": item["date"],
+            "contributors": contributors,
             "tags": tags,
             "tag_counts": {row["name"]: row["other_count"] for row in tag_rows},
             "pending_tags": pending_tags,
@@ -2894,15 +3112,18 @@ class Store:
                 )
         return {"found": True}
 
-    async def portal_blob(self, item_id, include_nsfw=False):
+    async def portal_blob(self, item_id, include_nsfw=False, trash=False):
         item_id = uuid.UUID(item_id)
-        if type(include_nsfw) is not bool:
+        if type(include_nsfw) is not bool or type(trash) is not bool:
             raise ValueError("Invalid portal filter")
         async with await self.connect() as conn:
             cur = await conn.execute(
-                """SELECT name, kind, sha256, archived_at FROM items
-                WHERE id=%s AND trashed_at IS NULL AND (classification != 'nsfw' OR %s)""",
-                (item_id, include_nsfw),
+                """SELECT name, kind, sha256, archived_at FROM items i
+                WHERE id=%s AND (trashed_at IS NOT NULL)=%s
+                  AND (classification != 'nsfw' OR %s)
+                  AND NOT EXISTS (SELECT 1 FROM trash_purge_items p
+                    WHERE p.item_id=i.id AND p.trashed_at=i.trashed_at)""",
+                (item_id, trash, include_nsfw),
             )
             item = await cur.fetchone()
         if not item:
