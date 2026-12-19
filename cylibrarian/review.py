@@ -297,7 +297,7 @@ class FaceReviewView(discord.ui.View):
             interaction,
             "face_assign",
             face_id=self.item["face_id"],
-            name=name,
+            person_name=name,
             include_nsfw=self.include_nsfw,
         )
         if not result["found"]:

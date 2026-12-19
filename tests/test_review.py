@@ -6,11 +6,13 @@ from unittest.mock import AsyncMock
 import pytest
 from cynthia.utils.ipc import Client, Server
 from discord import app_commands
+from host_support import cynthia_host, cynthia_ipc
 from PIL import Image
 from test_canalave import daemon, interaction
 
-from cylibrarian.cog import LibrarianCog
-from cylibrarian.review import AddTagModal, FaceNameModal, ReviewView
+from cylibrarian.cog import LibrarianCog, request
+from cylibrarian.daemon import LibrarianDaemon
+from cylibrarian.review import AddTagModal, FaceNameModal, FaceReviewView, ReviewView
 
 
 async def add_suggestions(daemon, name, kind="text", nsfw=False):
@@ -65,6 +67,37 @@ def test_review_does_not_display_legacy_numeric_scores():
         view = ReviewView(AsyncMock(), item, False)
         assert button(view, "Apply: garden")
         view.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_face_naming_through_real_host_ipc(cynthia_host, cynthia_ipc, legacy):
+    daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+    daemon.faces = SimpleNamespace(assign=AsyncMock(return_value={"found": True}))
+
+    async def run():
+        async with cynthia_host() as bot:
+            async with cynthia_ipc(
+                bot, {"LibrarianDaemon": {"face_assign": daemon.face_assign}}
+            ) as manager:
+                if legacy:
+                    await manager._client.request(
+                        "LibrarianDaemon",
+                        "face_assign",
+                        face_id=1,
+                        name="Person",
+                        include_nsfw=True,
+                    )
+                else:
+                    view = FaceReviewView(
+                        request, {"face_id": 1, "suggested": ""}, True, False
+                    )
+                    view.show_next = AsyncMock()
+                    await view.assign(SimpleNamespace(client=bot), "Person")
+                    view.show_next.assert_awaited_once()
+                    view.stop()
+                daemon.faces.assign.assert_awaited_once_with(1, "Person", True)
 
     asyncio.run(run())
 

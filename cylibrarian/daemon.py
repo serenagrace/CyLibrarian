@@ -647,7 +647,11 @@ class LibrarianDaemon(ServiceDaemon):
     ):
         return await self.faces.review_item(excluded, include_nsfw, include_assigned)
 
-    async def face_assign(self, face_id, name, include_nsfw=False):
+    async def face_assign(
+        self, face_id, name=None, include_nsfw=False, *, person_name=None
+    ):
+        if person_name is not None:
+            name = person_name
         return await self.faces.assign(face_id, name, include_nsfw)
 
     async def face_add(self, item_id, box, include_nsfw=False):
