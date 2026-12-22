@@ -25,9 +25,10 @@ from .tagger import (
     PROMPT,
     AnalysisUnavailable,
     EnsembleTagger,
-    image_capture_date,
+    image_metadata_source,
     image_preview,
     normalize_tag,
+    read_image_capture_date,
 )
 from .web_ingest import Client, IngestError, describe, source_url
 
@@ -46,6 +47,10 @@ ITEM_DATES = """LEFT JOIN LATERAL (
        WHERE m.item_id=i.id AND m.namespace='image' AND m.key='capture_date'
          AND jsonb_typeof(m.value)='string'
        ORDER BY m.id LIMIT 1) AS exif,
+      (SELECT m.value #>> '{}' FROM metadata m
+         WHERE m.item_id=i.id AND m.namespace='video' AND m.key='capture_date'
+           AND jsonb_typeof(m.value)='string'
+         ORDER BY m.id LIMIT 1) AS video,
       (SELECT to_char(to_timestamp((s.metadata->'member'->>'mtime')::numeric)
                      AT TIME ZONE 'UTC', 'YYYY-MM-DD')
        FROM sources s WHERE s.item_id=i.id
@@ -464,6 +469,11 @@ class Store:
                    SELECT id, 'queued' FROM items
                    WHERE archived_at IS NOT NULL AND kind IN ('text', 'file')
                    ON CONFLICT DO NOTHING""")
+            await conn.execute("""UPDATE analysis_jobs a SET status='queued',
+                       next_attempt_at=now(), error=NULL, updated_at=now()
+                   FROM items i WHERE a.item_id=i.id AND a.status='skipped'
+                     AND i.kind='file' AND i.archived_at IS NOT NULL
+                     AND i.name ~* '[.](crw|svg|jfif|wmv)$'""")
         await self._delete_pending_blobs()
 
     async def _delete_pending_blobs(self):
@@ -565,7 +575,7 @@ class Store:
                    WHERE a.status='queued' AND i.kind='file' AND i.archived_at IS NOT NULL
                      AND i.trashed_at IS NULL AND (i.classification!='nsfw' OR %s)
                      AND (NOT %s OR i.classification='nsfw')
-                     AND i.name ~* '\\.(jpg|jpeg|png|gif|webp|bmp|tif|tiff|heic|heif|avif)$'
+                     AND i.name ~* '\\.(jpg|jpeg|jfif|png|gif|webp|bmp|tif|tiff|heic|heif|avif|crw|svg)$'
                    ORDER BY i.created_at,i.id LIMIT 31 OFFSET %s""",
                 (include_nsfw, nsfw_only, offset),
             )
@@ -595,7 +605,7 @@ class Store:
                      AND i.kind='file' AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL
                      AND (i.classification!='nsfw' OR %s)
                      AND (NOT %s OR i.classification='nsfw')
-                     AND i.name ~* '\\.(jpg|jpeg|png|gif|webp|bmp|tif|tiff|heic|heif|avif)$'
+                     AND i.name ~* '\\.(jpg|jpeg|jfif|png|gif|webp|bmp|tif|tiff|heic|heif|avif|crw|svg)$'
                    ORDER BY a.item_id FOR UPDATE OF a SKIP LOCKED""",
                 (ids, include_nsfw, nsfw_only),
             )
@@ -1648,7 +1658,7 @@ class Store:
     async def _analysis_media(self, conn, item, vision):
         path = self.root / "blobs" / item["sha256"][:2] / item["sha256"]
         try:
-            image = await asyncio.to_thread(image_preview, path)
+            image = await asyncio.to_thread(image_preview, path, item["name"])
         except (
             OSError,
             ValueError,
@@ -1895,7 +1905,15 @@ class Store:
                 elif vision is not None:
                     try:
                         visual = await asyncio.to_thread(
-                            vision.analyze, path if kind == "image" else None, preview
+                            vision.analyze,
+                            (
+                                path
+                                if kind == "image"
+                                and Path(item["name"]).suffix.lower()
+                                not in {".crw", ".svg"}
+                                else None
+                            ),
+                            preview,
                         )
                     except AnalysisUnavailable:
                         await self._analysis_retry(
@@ -1904,9 +1922,12 @@ class Store:
                             "Local image analysis unavailable; will retry.",
                         )
                         return False
+                source = (
+                    image_metadata_source(item["name"]) if kind == "image" else "ffmpeg"
+                )
                 await conn.execute(
                     "DELETE FROM metadata WHERE item_id=%s AND namespace=%s AND source=%s",
-                    (item["item_id"], kind, "pillow" if kind == "image" else "ffmpeg"),
+                    (item["item_id"], kind, source),
                 )
                 for key, value in details.items():
                     await conn.execute(
@@ -1917,7 +1938,7 @@ class Store:
                             kind,
                             key,
                             json.dumps(value),
-                            "pillow" if kind == "image" else "ffmpeg",
+                            source,
                         ),
                     )
             await self._add_tags(conn, item["item_id"], [kind], "system")
@@ -2310,7 +2331,9 @@ class Store:
             if len(digest) == 64 and all(char in "0123456789abcdef" for char in digest):
                 try:
                     image = await asyncio.to_thread(
-                        image_preview, self.root / "blobs" / digest[:2] / digest
+                        image_preview,
+                        self.root / "blobs" / digest[:2] / digest,
+                        item["name"],
                     )
                     if image is not None:
                         decoded = base64.b64decode(image[1], validate=True)
@@ -2653,13 +2676,17 @@ class Store:
     async def backfill_capture_date(self, offset=0):
         async with await self.connect() as conn:
             cur = await conn.execute(
-                """SELECT i.id, i.sha256 FROM items i
+                """SELECT i.id, i.sha256, i.name FROM items i
                    WHERE i.kind='file' AND i.trashed_at IS NULL
                    AND i.sha256 IS NOT NULL AND i.archived_at IS NOT NULL
-                   AND i.name ~* '[.](jpg|jpeg|png|gif|webp|bmp|tif|tiff|heic|heif|avif)$'
-                   AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.item_id=i.id
-                                   AND m.namespace='image' AND m.key='capture_date'
-                                   AND m.source='pillow')
+                   AND ((i.name ~* '[.](jpg|jpeg|jfif|png|gif|webp|bmp|tif|tiff|heic|heif|avif|crw)$'
+                         AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.item_id=i.id
+                           AND m.namespace='image' AND m.key='capture_date'
+                           AND m.source=CASE WHEN i.name ~* '[.]crw$' THEN 'rawpy' ELSE 'pillow' END))
+                     OR (i.name ~* '[.](mp4|mov|m4v|mkv|avi|webm|3gp|wmv)$'
+                         AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.item_id=i.id
+                           AND m.namespace='video' AND m.key='capture_date'
+                           AND m.source='ffprobe')))
                    ORDER BY i.created_at, i.id LIMIT 1 OFFSET %s""",
                 (offset,),
             )
@@ -2670,25 +2697,48 @@ class Store:
             if not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise ValueError("Invalid archive digest")
 
-            def read_date():
-                fd = os.open(
-                    self.root / "blobs" / digest[:2] / digest,
-                    os.O_RDONLY | os.O_NOFOLLOW,
-                )
-                with os.fdopen(fd, "rb") as file, Image.open(file) as image:
-                    return image_capture_date(image)
+            path = self.root / "blobs" / digest[:2] / digest
+            if Path(item["name"]).suffix.lower() in {
+                ".mp4",
+                ".mov",
+                ".m4v",
+                ".mkv",
+                ".avi",
+                ".webm",
+                ".3gp",
+                ".wmv",
+            }:
+                from .video import video_capture_date
 
-            try:
-                date = await asyncio.to_thread(read_date)
-            except UnidentifiedImageError:
-                date = None
+                namespace, source = "video", "ffprobe"
+                date = await asyncio.to_thread(video_capture_date, path, item["name"])
+            else:
+                namespace, source = "image", image_metadata_source(item["name"])
+
+                def read_date():
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                    with os.fdopen(fd, "rb") as file:
+                        return read_image_capture_date(file, item["name"])
+
+                try:
+                    date = await asyncio.to_thread(read_date)
+                except (UnidentifiedImageError, ValueError):
+                    date = None
             await conn.execute(
                 """INSERT INTO metadata (item_id,namespace,key,value,source)
-                   SELECT %s,'image','capture_date',%s::jsonb,'pillow'
+                   SELECT %s,%s,'capture_date',%s::jsonb,%s
                    WHERE NOT EXISTS (SELECT 1 FROM metadata WHERE item_id=%s
-                                     AND namespace='image' AND key='capture_date'
-                                     AND source='pillow')""",
-                (item["id"], json.dumps(date), item["id"]),
+                                     AND namespace=%s AND key='capture_date'
+                                     AND source=%s)""",
+                (
+                    item["id"],
+                    namespace,
+                    json.dumps(date),
+                    source,
+                    item["id"],
+                    namespace,
+                    source,
+                ),
             )
             return True
 
@@ -2764,9 +2814,9 @@ class Store:
             cur = await conn.execute(
                 f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
                           a.status AS analysis_status, (a.error IS NOT NULL) AS retry_pending,
-                          COALESCE(d.taken, d.exif, d.file_date,
+                          COALESCE(d.taken, d.exif, d.video, d.file_date,
                               to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD')) AS date,
-                          CASE WHEN d.taken IS NOT NULL OR d.exif IS NOT NULL THEN 'capture'
+                          CASE WHEN d.taken IS NOT NULL OR d.exif IS NOT NULL OR d.video IS NOT NULL THEN 'capture'
                                WHEN d.file_date IS NOT NULL THEN 'file'
                                ELSE 'ingest' END AS date_source,
                           ARRAY(SELECT DISTINCT t.name FROM item_tags it
@@ -2785,7 +2835,7 @@ class Store:
                    FROM items i LEFT JOIN analysis_jobs a ON a.item_id=i.id
                    {ITEM_DATES}
                    WHERE {filters}
-                   ORDER BY CASE WHEN d.taken IS NULL AND d.exif IS NULL AND d.file_date IS NULL
+                   ORDER BY CASE WHEN d.taken IS NULL AND d.exif IS NULL AND d.video IS NULL AND d.file_date IS NULL
                                  THEN 1 ELSE 0 END, date DESC, i.id DESC LIMIT 31 OFFSET %s""",
                 (*parameters, offset),
             )
@@ -2831,7 +2881,7 @@ class Store:
             cur = await conn.execute(
                 f"""SELECT id, name, kind, content, sha256, size_bytes, classification,
                           archived_at,
-                          COALESCE(d.taken,d.exif,d.file_date,
+                          COALESCE(d.taken,d.exif,d.video,d.file_date,
                             to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD')) AS date
                    FROM items i {ITEM_DATES}
                    WHERE id=%s AND i.trashed_at IS NULL AND (classification != 'nsfw' OR %s)

@@ -1,13 +1,17 @@
 """Local face records and owner review."""
 
 import asyncio
+import base64
 import io
 import math
 import re
 import uuid
 import warnings
+from pathlib import Path
 
 from PIL import Image, ImageOps
+
+from .tagger import image_preview
 
 
 class Faces:
@@ -142,6 +146,7 @@ class Faces:
                 self._preview,
                 self.store.root / "blobs" / digest[:2] / digest,
                 face["box"],
+                face["name"],
             )
         except (
             OSError,
@@ -161,10 +166,15 @@ class Faces:
         }
 
     @staticmethod
-    def _preview(path, box):
+    def _preview(path, box, name=""):
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(path) as image:
+            if Path(name).suffix.lower() in {".crw", ".svg"}:
+                preview = image_preview(path, name)
+                source = io.BytesIO(base64.b64decode(preview[1]))
+            else:
+                source = path
+            with Image.open(source) as image:
                 image = ImageOps.exif_transpose(image)
                 width, height = image.size
                 x, y, w, h = box

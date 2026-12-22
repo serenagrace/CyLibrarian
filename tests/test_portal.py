@@ -64,6 +64,80 @@ def test_capture_date_backfill_skips_unreadable_images(daemon):
     asyncio.run(run())
 
 
+@pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
+    reason="Video tools are required",
+)
+def test_video_capture_dates_override_archive_timestamp(daemon, tmp_path, monkeypatch):
+    from cylibrarian.tagger import AnalysisUnavailable
+
+    video = tmp_path / "dated.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=32x32:r=2:d=1",
+            "-c:v",
+            "mpeg4",
+            "-metadata",
+            "creation_time=2020-06-07T12:34:56Z",
+            str(video),
+        ],
+        check=True,
+    )
+
+    async def run():
+        await daemon.initialize()
+        try:
+            stage = await daemon.prepare_upload()
+            shutil.copyfile(video, stage["path"])
+            item = await daemon.submit("file", stage["token"], "dated.mp4", False, {})
+            await daemon.store.process_next()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "INSERT INTO sources (id,item_id,kind,metadata) VALUES (%s,%s,'inbox',%s::jsonb)",
+                    (
+                        uuid.uuid4(),
+                        item["item_id"],
+                        json.dumps({"member": {"mtime": 1514764800}}),
+                    ),
+                )
+            assert (await daemon.store.portal_item(item["item_id"]))[
+                "date"
+            ] == "2018-01-01"
+            with monkeypatch.context() as patch:
+                patch.setattr("cylibrarian.video.shutil.which", lambda name: None)
+                with pytest.raises(AnalysisUnavailable):
+                    await daemon.store.backfill_capture_date()
+            assert await daemon.store.backfill_capture_date()
+            assert not await daemon.store.backfill_capture_date()
+            listing = (await daemon.store.portal_list())["items"][0]
+            assert (listing["date"], listing["date_source"]) == (
+                "2020-06-07",
+                "capture",
+            )
+            assert (await daemon.store.portal_item(item["item_id"]))[
+                "date"
+            ] == "2020-06-07"
+            tagger = SimpleNamespace(
+                analyze=lambda *args: asyncio.sleep(
+                    0, result=("test", {"tags": [], "safety": "safe"})
+                )
+            )
+            await daemon.store.analyze_next(tagger)
+            assert (await daemon.store.portal_item(item["item_id"]))[
+                "date"
+            ] == "2020-06-07"
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_browse_page_totals(daemon):
     async def run():
         await daemon.initialize()

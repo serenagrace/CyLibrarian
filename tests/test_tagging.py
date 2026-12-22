@@ -1,11 +1,14 @@
 import asyncio
+import base64
 import io
 import json
 import shutil
 import subprocess
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import numpy as np
 import pytest
 from aiohttp import web
 from host_support import cynthia_host
@@ -18,9 +21,63 @@ from cylibrarian.tagger import (
     EnsembleTagger,
     LocalRuntime,
     Tagger,
+    image_preview,
     parse_response,
+    read_image_capture_date,
 )
 from cylibrarian.vision import VisualAnalyzer
+
+
+def test_raw_image_preview_and_capture_date(monkeypatch, tmp_path):
+    import rawpy
+
+    class Raw:
+        sizes = SimpleNamespace(raw_width=16, raw_height=12)
+        other = SimpleNamespace(
+            timestamp=datetime.fromtimestamp(
+                datetime(2002, 12, 2, 1, 0, tzinfo=timezone.utc).timestamp()
+            )
+        )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def postprocess(self, **kwargs):
+            assert kwargs["half_size"] is True
+            return np.zeros((6, 8, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(rawpy, "imread", lambda file: Raw())
+    path = tmp_path / "photo.crw"
+    path.write_bytes(b"synthetic raw")
+    details, preview = image_preview(path, path.name)
+    assert details["capture_date"] == "2002-12-02"
+    with Image.open(io.BytesIO(base64.b64decode(preview))) as image:
+        assert image.size == (8, 6)
+    with path.open("rb") as file:
+        assert read_image_capture_date(file, path.name) == "2002-12-02"
+
+
+def test_svg_preview_does_not_fetch_external_resources(monkeypatch, tmp_path):
+    import cairosvg.parser
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("SVG must not fetch external resources")
+
+    monkeypatch.setattr(cairosvg.parser, "fetch", forbidden)
+    path = tmp_path / "graphic.svg"
+    path.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">'
+        '<rect width="10" height="10" fill="blue"/>'
+        '<image href="file:///not-allowed" width="5" height="5"/></svg>'
+    )
+    details, preview = image_preview(path, path.name)
+    assert details["format"] == "SVG"
+    assert (details["width"], details["height"]) == (10, 10)
+    with Image.open(io.BytesIO(base64.b64decode(preview))) as image:
+        assert image.size == (1024, 1024)
 
 
 def test_response_validation_and_confidence():

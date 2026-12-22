@@ -4,8 +4,10 @@ import base64
 import io
 import json
 import math
+import os
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
@@ -20,7 +22,68 @@ FORMATS = {
     ".mkv": "matroska",
     ".webm": "matroska",
     ".avi": "avi",
+    ".wmv": "asf",
 }
+
+
+def video_capture_date(path, name):
+    format_name = FORMATS.get(Path(name).suffix.lower())
+    if not format_name:
+        return None
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise AnalysisUnavailable("Local video metadata tools unavailable")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            probe = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-f",
+                    format_name,
+                    "-show_entries",
+                    "format_tags=creation_time,com.apple.quicktime.creationdate:"
+                    "stream_tags=creation_time",
+                    "-of",
+                    "json",
+                    f"/proc/self/fd/{fd}",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(fd,),
+                timeout=30,
+                check=True,
+            )
+        finally:
+            os.close(fd)
+    except subprocess.CalledProcessError:
+        return None
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise AnalysisUnavailable("Local video metadata tools unavailable") from error
+    try:
+        result = json.loads(probe.stdout)
+        tags = [result.get("format", {}).get("tags", {})]
+        tags.extend(stream.get("tags", {}) for stream in result.get("streams", []))
+        for group in tags:
+            for key in ("com.apple.quicktime.creationdate", "creation_time"):
+                value = group.get(key)
+                if isinstance(value, str):
+                    try:
+                        return (
+                            datetime.fromisoformat(value.replace("Z", "+00:00"))
+                            .date()
+                            .isoformat()
+                        )
+                    except ValueError:
+                        continue
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return None
 
 
 def video_preview(path, name, threads=2):
@@ -84,9 +147,9 @@ def video_preview(path, name, threads=2):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 timeout=120,
-                check=True,
+                check=False,
             )
-            if not output.stdout:
+            if output.returncode or not output.stdout:
                 continue
             if len(output.stdout) > 8 * 1024 * 1024:
                 raise ValueError("Invalid video frame")

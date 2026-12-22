@@ -11,12 +11,30 @@ import pytest
 from fastapi import FastAPI
 from PIL import Image
 
-from cylibrarian import media, web
+from cylibrarian import media, video, web
 
 MP4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42" + b"video data"
 MATROSKA = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska" + b"video data"
 WEBM = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm" + b"video data"
 ITEM_ID = "00000000-0000-0000-0000-000000000001"
+
+
+def test_video_capture_date_uses_valid_embedded_tags(tmp_path, monkeypatch):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"synthetic")
+    monkeypatch.setattr(video.shutil, "which", lambda name: "/usr/bin/ffprobe")
+    result = SimpleNamespace(
+        stdout=json.dumps(
+            {
+                "format": {"tags": {"creation_time": "invalid"}},
+                "streams": [{"tags": {"creation_time": "2021-08-03T23:00:00-05:00"}}],
+            }
+        ).encode()
+    )
+    monkeypatch.setattr(video.subprocess, "run", lambda *args, **kwargs: result)
+    assert video.video_capture_date(source, source.name) == "2021-08-03"
+    result.stdout = b'{"format": {}, "streams": []}'
+    assert video.video_capture_date(source, source.name) is None
 
 
 @pytest.mark.parametrize(
@@ -142,6 +160,96 @@ def test_container_detection_rejects_truncated_headers_and_image_brands():
         web.video_container_type(b"\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00")
         == "video/quicktime"
     )
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg is required")
+def test_new_formats_have_safe_portal_previews(tmp_path, monkeypatch):
+    source = tmp_path / "source.wmv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=32x32:r=5:d=1",
+            "-c:v",
+            "wmv2",
+            "-threads",
+            "1",
+            str(source),
+        ],
+        check=True,
+    )
+    contents = {
+        ITEM_ID: ("clip.wmv", source.read_bytes()),
+        "00000000-0000-0000-0000-000000000002": (
+            "graphic.svg",
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>',
+        ),
+    }
+    items = {}
+    for item_id, (name, data) in contents.items():
+        digest = hashlib.sha256(data).hexdigest()
+        blob = tmp_path / "blobs" / digest[:2] / digest
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(data)
+        items[item_id] = {
+            "found": True,
+            "archived": True,
+            "kind": "file",
+            "sha256": digest,
+            "name": name,
+        }
+    monkeypatch.setattr(web, "load_credentials", lambda path: ("", "", "proxy-key"))
+
+    async def request(daemon, operation, **kwargs):
+        return items[kwargs["item_id"]]
+
+    context = SimpleNamespace(
+        config={
+            "canalave.portal_enabled": True,
+            "canalave.portal_password_bypass": True,
+            "canalave.portal_origin": "https://canalave.test",
+            "canalave.portal_networks": ["127.0.0.0/8"],
+            "canalave.path": str(tmp_path),
+        },
+        request=request,
+    )
+    app = FastAPI()
+    app.include_router(web.create_router(context))
+
+    async def run():
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 1234))
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="https://canalave.test",
+            headers={"x-canalave-proxy-key": "proxy-key"},
+        ) as client:
+            login = await client.post(
+                "/canalave/api/login",
+                json={},
+                headers={"origin": "https://canalave.test"},
+            )
+            assert login.status_code == 204
+            for item_id in items:
+                response = await client.get(
+                    f"/canalave/media/{item_id}", params={"preview": "true"}
+                )
+                assert response.status_code == 200
+                assert response.headers["content-type"] == "image/jpeg"
+            response = await client.get(
+                f"/canalave/media/{ITEM_ID}", params={"playback": "true"}
+            )
+            assert response.status_code == 200
+            assert response.headers["content-type"] == "video/mp4"
+            svg = await client.get(
+                "/canalave/media/00000000-0000-0000-0000-000000000002"
+            )
+            assert svg.headers["content-disposition"].startswith("attachment")
+
+    asyncio.run(run())
 
 
 @pytest.mark.skipif(
@@ -396,6 +504,7 @@ def test_invalid_video_does_not_leave_cache(tmp_path):
     ("format_name", "codec", "extra", "expected"),
     [
         ("avi", "mpeg2video", [], "video/x-msvideo"),
+        ("asf", "wmv2", [], "video/x-ms-wmv"),
         ("mpeg", "mpeg2video", [], "video/mpeg"),
         ("mpegts", "mpeg2video", [], "video/mp2t"),
         ("mpegts", "mpeg2video", ["-mpegts_m2ts_mode", "1"], "video/mp2t"),

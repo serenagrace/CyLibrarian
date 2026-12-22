@@ -10,7 +10,8 @@ import re
 import shutil
 import socket
 import warnings
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 
 import aiohttp
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -175,7 +176,107 @@ def image_capture_date(image):
         return None
 
 
-def image_preview(path):
+def image_metadata_source(name):
+    return {".crw": "rawpy", ".svg": "cairosvg"}.get(
+        Path(name).suffix.lower(), "pillow"
+    )
+
+
+def raw_capture_date(raw):
+    value = raw.other.timestamp
+    if not isinstance(value, datetime):
+        return None
+    try:
+        # rawpy converts LibRaw's timestamp to local time; recover the embedded date.
+        value = value.astimezone(timezone.utc)
+        if value.timestamp() == 0:
+            return None
+        return value.date().isoformat()
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def read_image_capture_date(file, name):
+    if Path(name).suffix.lower() == ".crw":
+        import rawpy
+
+        try:
+            with rawpy.imread(file) as raw:
+                return raw_capture_date(raw)
+        except rawpy.LibRawError:
+            return None
+    with Image.open(file) as image:
+        return image_capture_date(image)
+
+
+def image_preview(path, name=""):
+    suffix = Path(name).suffix.lower()
+    if suffix == ".crw":
+        import rawpy
+
+        try:
+            with rawpy.imread(
+                os.fspath(path) if isinstance(path, os.PathLike) else path
+            ) as raw:
+                width, height = raw.sizes.raw_width, raw.sizes.raw_height
+                if width * height > Image.MAX_IMAGE_PIXELS:
+                    raise ValueError("RAW image is too large")
+                details = {
+                    "format": "CRW",
+                    "width": width,
+                    "height": height,
+                    "capture_date": raw_capture_date(raw),
+                }
+                image = Image.fromarray(raw.postprocess(half_size=True))
+        except rawpy.LibRawError as error:
+            raise ValueError("RAW image could not be decoded") from error
+    elif suffix == ".svg":
+        import cairosvg
+
+        if hasattr(path, "read"):
+            data = path.read(8 * 1024 * 1024 + 1)
+        else:
+            with open(path, "rb") as source:
+                data = source.read(8 * 1024 * 1024 + 1)
+        if len(data) > 8 * 1024 * 1024 or data.startswith(b"\x1f\x8b"):
+            raise ValueError("SVG image is too large")
+
+        def block_external(url, resource_type):
+            return b'<svg width="1" height="1"/>'
+
+        try:
+            tree = cairosvg.parser.Tree(bytestring=data, url_fetcher=block_external)
+            width, height, _ = cairosvg.helpers.node_format(None, tree, reference=False)
+            rendered = io.BytesIO()
+            surface = cairosvg.surface.PNGSurface(
+                tree,
+                rendered,
+                96,
+                output_width=1024,
+                output_height=1024,
+            )
+            surface.finish()
+            rendered.seek(0)
+            with Image.open(rendered) as rendered_image:
+                image = rendered_image.convert("RGB")
+            details = {
+                "format": "SVG",
+                "width": width or None,
+                "height": height or None,
+                "capture_date": None,
+            }
+        except Exception as error:
+            raise ValueError("SVG image could not be decoded") from error
+    else:
+        return _pillow_image_preview(path)
+
+    image.thumbnail((1024, 1024))
+    output = io.BytesIO()
+    image.convert("RGB").save(output, format="JPEG", quality=85)
+    return details, base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def _pillow_image_preview(path):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)

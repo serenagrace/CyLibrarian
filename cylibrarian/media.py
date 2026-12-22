@@ -14,6 +14,7 @@ VIDEO_INPUT_FORMATS = {
     "video/mpeg": "mpeg",
     "video/x-mpegvideo": "mpegvideo",
     "video/mp2t": "mpegts",
+    "video/x-ms-wmv": "asf",
 }
 
 

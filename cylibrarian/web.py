@@ -63,6 +63,8 @@ SECURITY_HEADERS = {
 
 
 def video_container_type(data):
+    if data.startswith(bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c")):
+        return "video/x-ms-wmv"
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"AVI ":
         return "video/x-msvideo"
     if data.startswith(b"\x00\x00\x01\xba"):
@@ -572,6 +574,7 @@ def create_router(context):
             ".3gp",
             ".mts",
             ".m2ts",
+            ".wmv",
         }
         video_type = None
         if is_video_name:
@@ -615,7 +618,9 @@ def create_router(context):
             try:
                 with os.fdopen(fd, "rb") as file:
                     async with preview_slots:
-                        result = await asyncio.to_thread(image_preview, file)
+                        result = await asyncio.to_thread(
+                            image_preview, file, item["name"]
+                        )
             except (
                 OSError,
                 ValueError,
@@ -658,15 +663,16 @@ def create_router(context):
                     416, headers={"Content-Range": f"bytes */{info.st_size}"}
                 )
         inline_video_names = {".mp4", ".m4v", ".mov", ".webm", ".mkv"}
-        if is_video_name and (
+        if derived_type:
+            media_type = derived_type
+        elif is_video_name and (
             video_type is None
             or Path(item["name"]).suffix.lower() not in inline_video_names
         ):
             media_type = "application/octet-stream"
         else:
             media_type = (
-                derived_type
-                or video_type
+                video_type
                 or mimetypes.guess_type(item["name"])[0]
                 or "application/octet-stream"
             )

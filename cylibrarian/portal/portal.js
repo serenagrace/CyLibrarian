@@ -100,10 +100,10 @@ function preview(container, base64) {
   container.append(image);
 }
 function imageType(name) {
-  return ["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif"].includes(name.toLowerCase().split(".").pop());
+  return ["jpg", "jpeg", "jfif", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", "crw", "svg"].includes(name.toLowerCase().split(".").pop());
 }
 function videoType(name) {
-  return ["mp4", "m4v", "mov", "webm", "mkv", "avi", "mpg", "mpeg", "3gp", "mts", "m2ts"].includes(name.toLowerCase().split(".").pop());
+  return ["mp4", "m4v", "mov", "webm", "mkv", "avi", "mpg", "mpeg", "3gp", "mts", "m2ts", "wmv"].includes(name.toLowerCase().split(".").pop());
 }
 function panel(name) {
   for (const id of ["browse", "item-page", "tag-page", "reviews", "pending-review", "faces", "ingest", "trash"]) $(id).hidden = id !== name;

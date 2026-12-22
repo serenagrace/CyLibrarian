@@ -18,6 +18,7 @@ from .store import contributor_name, sync_directory
 IMAGE_SUFFIXES = {
     ".jpg",
     ".jpeg",
+    ".jfif",
     ".png",
     ".gif",
     ".webp",
@@ -27,8 +28,10 @@ IMAGE_SUFFIXES = {
     ".heic",
     ".heif",
     ".avif",
+    ".crw",
+    ".svg",
 }
-VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".3gp"}
+VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".3gp", ".wmv"}
 
 
 def fingerprint(info):

@@ -24,7 +24,9 @@ Inbox files require approval before import.
 ## FAQ
 
 **What does analysis need?** Ollama, Tesseract, FFmpeg, local models, and pinned
-vision assets. CPU is the default. See [setup and ingest](https://serenegrace.io/docs/cynthia/plugins/cylibrarian/).
+vision assets. Canon CRW decoding uses LibRaw via rawpy; SVG previews require the
+native Cairo library and do not load external resources. CPU is the default. See
+[setup and ingest](https://serenegrace.io/docs/cynthia/plugins/cylibrarian/).
 
 **Can I browse from another machine?** The portal is disabled by default.
 Follow the [private HTTPS portal guide](https://serenegrace.io/docs/cynthia/plugins/cylibrarian-portal/);

@@ -2,12 +2,18 @@ import asyncio
 import io
 import json
 import os
+import shutil
+import subprocess
 import tarfile
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
+from PIL import Image
 from test_canalave import daemon
 
 from cylibrarian.inbox import Inbox
@@ -31,6 +37,116 @@ async def discover(inbox, approve=True):
     if approve:
         for job in (await inbox.pending())["jobs"]:
             assert (await inbox.approve(job["id"]))["approved"]
+
+
+@pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
+    reason="Video tools are required",
+)
+def test_new_formats_are_imported_analyzed_and_requeued(daemon, tmp_path, monkeypatch):
+    import rawpy
+
+    class Raw:
+        sizes = SimpleNamespace(raw_width=16, raw_height=16)
+        other = SimpleNamespace(timestamp=None)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def postprocess(self, **kwargs):
+            return np.zeros((8, 8, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(rawpy, "imread", lambda file: Raw())
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+    video = tmp_path / "sample.wmv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=32x32:r=2:d=1",
+            "-c:v",
+            "wmv2",
+            "-threads",
+            "1",
+            str(video),
+        ],
+        check=True,
+    )
+    jpeg = io.BytesIO()
+    Image.new("RGB", (16, 16), "blue").save(jpeg, format="JPEG")
+
+    async def run():
+        await daemon.initialize()
+        try:
+            path = daemon.root / "ingest-inbox" / "formats.tgz"
+            archive(
+                path,
+                [
+                    ("photo.jfif", jpeg.getvalue()),
+                    ("photo.crw", b"synthetic raw"),
+                    (
+                        "graphic.svg",
+                        b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>',
+                    ),
+                    ("clip.wmv", video.read_bytes()),
+                    ("other.xyz", b"unsupported"),
+                ],
+            )
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT i.id, i.name, a.status FROM items i JOIN analysis_jobs a ON a.item_id=i.id"
+                )
+                rows = {row["name"]: row for row in await cursor.fetchall()}
+                assert {name: row["status"] for name, row in rows.items()} == {
+                    "photo.jfif": "queued",
+                    "photo.crw": "queued",
+                    "graphic.svg": "queued",
+                    "clip.wmv": "queued",
+                    "other.xyz": "skipped",
+                }
+                await conn.execute("UPDATE analysis_jobs SET status='skipped'")
+            await daemon.store.initialize()
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT i.name, a.status FROM items i JOIN analysis_jobs a ON a.item_id=i.id"
+                )
+                statuses = {
+                    row["name"]: row["status"] for row in await cursor.fetchall()
+                }
+                assert statuses["other.xyz"] == "skipped"
+                assert all(
+                    statuses[name] == "queued" for name in rows if name != "other.xyz"
+                )
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(return_value=("test", {"tags": [], "safety": "safe"}))
+            )
+            for name in rows:
+                if name != "other.xyz":
+                    await daemon.store.analyze_next(tagger, item_id=rows[name]["id"])
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT i.name, a.status FROM items i JOIN analysis_jobs a ON a.item_id=i.id"
+                )
+                statuses = {
+                    row["name"]: row["status"] for row in await cursor.fetchall()
+                }
+                assert statuses == {
+                    **{name: "complete" for name in rows if name != "other.xyz"},
+                    "other.xyz": "skipped",
+                }
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
 
 
 def test_inbox_requires_approval_and_rechecks_changed_files(daemon, monkeypatch):
