@@ -461,6 +461,75 @@ def test_pending_images_trash_only_eligible_unlocked_images(daemon):
     asyncio.run(run())
 
 
+def test_collections_block_trash_until_dissolved(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = []
+            for name in ("first.png", "second.png"):
+                stage = await daemon.prepare_upload()
+                Path(stage["path"]).write_bytes(name.encode())
+                item = await daemon.submit("file", stage["token"], name, False, {})
+                await daemon.store.process_next()
+                ids.append(item["item_id"])
+            collection = (await daemon.store.portal_collection_create("Keep"))["id"]
+            assert (
+                await daemon.store.portal_collection_change(collection, ids[0], True)
+            )["found"]
+            assert (await daemon.store.review_trash(ids[0]))["blocked_by_collection"]
+            assert await daemon.store.pending_trash(ids) == {
+                "moved": 1,
+                "skipped": 1,
+                "blocked_by_collection": 1,
+            }
+            assert (await daemon.store.portal_item(ids[0]))["found"]
+            with pytest.raises(ValueError, match="Confirm"):
+                await daemon.store.portal_collection_dissolve(collection, False)
+            assert not (
+                await daemon.store.portal_collection_dissolve(collection, True, "text")
+            )["found"]
+            assert (await daemon.store.portal_collection_dissolve(collection, True))[
+                "found"
+            ]
+            assert (await daemon.store.portal_item(ids[0]))["found"]
+            assert (await daemon.store.review_trash(ids[0]))["found"]
+            assert not (await daemon.store.portal_item(ids[0]))["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_collection_add_and_trash_are_serialized(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            item = await daemon.submit("text", "content", "document", False, {})
+            await daemon.store.process_next()
+            collection = (
+                await daemon.store.portal_collection_create("Keep", item_kind="text")
+            )["id"]
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "SELECT id FROM items WHERE id=%s FOR UPDATE", (item["item_id"],)
+                )
+                await conn.execute(
+                    "INSERT INTO collection_items (collection_id,item_id) VALUES (%s,%s)",
+                    (collection, item["item_id"]),
+                )
+                pending = asyncio.create_task(
+                    daemon.store.review_trash(item["item_id"])
+                )
+                await asyncio.sleep(0.05)
+                assert not pending.done()
+            assert (await pending)["blocked_by_collection"]
+            assert (await daemon.store.portal_item(item["item_id"]))["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_pending_images_pagination_and_batch_limit(daemon):
     async def run():
         await daemon.initialize()
@@ -523,15 +592,17 @@ def test_review_confirm_all_and_trash_lifecycle(daemon):
             assert (await daemon.store.review_item(item_id))["tags"] == ["garden"]
             with pytest.raises(ValueError, match="Confirm"):
                 await daemon.store.review_delete(item_id)
+            assert (await daemon.store.review_trash(item_id))["blocked_by_collection"]
+            assert (await daemon.store.portal_collection_dissolve(collection, True))[
+                "found"
+            ]
             assert (await daemon.store.review_trash(item_id))["found"]
             assert blob.exists()
             assert not (await daemon.store.portal_item(item_id))["found"]
             assert not (await daemon.store.portal_blob(item_id))["found"]
             assert not (await daemon.store.review_item(item_id))["found"]
             assert not (await daemon.store.portal_list())["items"]
-            assert (await daemon.store.portal_collections())["collections"][0][
-                "item_count"
-            ] == 0
+            assert not (await daemon.store.portal_collections())["collections"]
             duplicate_stage = await daemon.prepare_upload()
             Path(duplicate_stage["path"]).write_bytes(data.getvalue())
             await daemon.submit("file", duplicate_stage["token"], "copy.png", False, {})
@@ -542,9 +613,9 @@ def test_review_confirm_all_and_trash_lifecycle(daemon):
             await daemon.store.initialize()
             assert (await daemon.store.trash_restore(item_id))["found"]
             assert (await daemon.store.portal_item(item_id))["tags"] == ["garden"]
-            assert (await daemon.store.portal_list(collection_id=collection))["items"][
-                0
-            ]["id"] == item_id
+            assert not (await daemon.store.portal_list(collection_id=collection))[
+                "items"
+            ]
             assert not (await daemon.store.trash_list())["items"]
             assert not (await daemon.store.review_delete(item_id, True))["found"]
             await daemon.review_classify(item_id, True)
@@ -718,9 +789,11 @@ def test_separate_browse_collections_and_nsfw_tag(daemon):
             adult = await daemon.submit("text", "adult", "adult", True, {})
             await daemon.store.process_next()
             await daemon.store.process_next()
-            collection = (await daemon.store.portal_collection_create("Favorites"))[
-                "id"
-            ]
+            collection = (
+                await daemon.store.portal_collection_create(
+                    "Favorites", item_kind="text"
+                )
+            )["id"]
             for item in (safe, adult):
                 assert (
                     await daemon.store.portal_collection_change(
@@ -733,9 +806,11 @@ def test_separate_browse_collections_and_nsfw_tag(daemon):
             )
             assert [x["id"] for x in sfw["items"]] == [safe["item_id"]]
             assert [x["id"] for x in nsfw["items"]] == [adult["item_id"]]
-            assert (await daemon.store.portal_collections(item_id=safe["item_id"]))[
-                "collections"
-            ][0]["item_count"] == 1
+            assert (
+                await daemon.store.portal_collections(
+                    item_id=safe["item_id"], item_kind="text"
+                )
+            )["collections"][0]["item_count"] == 1
             await daemon.review_add_tag(safe["item_id"], "#Common Tag")
             await daemon.review_add_tag(adult["item_id"], "common tag", True)
             await daemon.review_add_tag(safe["item_id"], "safe only")
@@ -1067,6 +1142,143 @@ def test_browse_dates_and_existing_image_backfill(daemon):
     asyncio.run(run())
 
 
+def test_face_gallery_over_authenticated_portal_ipc(daemon, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    create_credentials(tmp_path, PASSWORD)
+    _, _, key = load_credentials(tmp_path)
+
+    async def run():
+        await daemon.initialize()
+        server = Server(str(tmp_path / "faces.sock"), daemon.operations)
+        await server.start()
+        ipc = Client({"LibrarianDaemon": str(tmp_path / "faces.sock")})
+        context = SimpleNamespace(
+            config=portal_config(daemon.root), request=ipc.request
+        )
+        host = WebHost([8123])
+        host.register_exports("cylibrarian", ["cylibrarian.web:create_router"], context)
+        transport = httpx.ASGITransport(
+            app=host._servers[8123].config.app, client=("192.168.20.5", 5000)
+        )
+        try:
+
+            async def submit(color, nsfw=False):
+                image = io.BytesIO()
+                Image.new("RGB", (40, 40), color).save(image, format="PNG")
+                stage = await daemon.prepare_upload()
+                Path(stage["path"]).write_bytes(image.getvalue())
+                item = await daemon.submit("file", stage["token"], color, nsfw, {})
+                await daemon.store.process_next()
+                return item["item_id"]
+
+            first = await submit("blue")
+            second = await submit("green")
+            hidden = await submit("red", True)
+            face1 = (await daemon.face_add(first, [0.1, 0.1, 0.5, 0.5]))["face_id"]
+            face2 = (await daemon.face_add(second, [0.1, 0.1, 0.5, 0.5]))["face_id"]
+            face3 = (await daemon.face_add(hidden, [0.1, 0.1, 0.5, 0.5], True))[
+                "face_id"
+            ]
+            await daemon.face_assign(face1, person_name="Alice")
+            await daemon.face_assign(face3, person_name="Alice", include_nsfw=True)
+
+            headers = {"x-canalave-proxy-key": key, "origin": ORIGIN}
+            async with httpx.AsyncClient(
+                transport=transport, base_url=ORIGIN, headers=headers
+            ) as client:
+                assert (
+                    await client.post("/canalave/api/face-gallery", json={})
+                ).status_code == 401
+                assert (
+                    await client.post(
+                        "/canalave/api/face-remove", json={"face_id": face1}
+                    )
+                ).status_code == 401
+                assert (
+                    await client.post(
+                        "/canalave/api/login", json={"password": PASSWORD}
+                    )
+                ).status_code == 204
+                assert (
+                    await client.post(
+                        "/canalave/api/face-remove",
+                        json={"face_id": face1},
+                        headers={"origin": "https://other.invalid"},
+                    )
+                ).status_code == 403
+
+                async def post(path, **body):
+                    response = await client.post("/canalave/api/" + path, json=body)
+                    assert response.status_code == 200
+                    return response.json()
+
+                initial = await post("face-gallery")
+                assert {face["face_id"] for face in initial["faces"]} == {face1, face2}
+                assert all(face["preview"] for face in initial["faces"])
+                assert all("embedding" not in face for face in initial["faces"])
+                assert [
+                    face["face_id"]
+                    for face in (
+                        await post("face-gallery", query="ali", status="confirmed")
+                    )["faces"]
+                ] == [face1]
+                assert [
+                    face["face_id"]
+                    for face in (await post("face-gallery", status="pending"))["faces"]
+                ] == [face2]
+                assert [
+                    face["face_id"]
+                    for face in (
+                        await post("face-gallery", include_nsfw=True, nsfw_only=True)
+                    )["faces"]
+                ] == [face3]
+                assert (await post("face-assign", face_id=face2, person_name="Bob"))[
+                    "found"
+                ]
+                alice = next(
+                    face for face in initial["faces"] if face["face_id"] == face1
+                )
+                assert (
+                    await post(
+                        "face-rename", person_id=alice["person_id"], person_name="Carol"
+                    )
+                ) == {"found": True, "conflict": False}
+                assert (
+                    await post(
+                        "face-rename", person_id=alice["person_id"], person_name="Bob"
+                    )
+                ) == {"found": True, "conflict": True}
+                hidden_faces = await post(
+                    "face-gallery", include_nsfw=True, nsfw_only=True, query="Carol"
+                )
+                assert hidden_faces["faces"][0]["face_id"] == face3
+                assert not (await post("face-remove", face_id=face3))["found"]
+                assert (await post("face-remove", face_id=face1))["found"]
+                assert (await post("item", item_id=first))["found"]
+                assert (await post("face-gallery", query="Carol"))["faces"] == []
+
+                for _ in range(21):
+                    assert (await daemon.face_add(second, [0.1, 0.1, 0.5, 0.5]))[
+                        "found"
+                    ]
+                page1 = await post("face-gallery", status="pending")
+                page2 = await post("face-gallery", status="pending", offset=20)
+                assert len(page1["faces"]) == 20 and page1["more"]
+                assert len(page2["faces"]) == 1 and not page2["more"]
+                assert {face["face_id"] for face in page1["faces"]}.isdisjoint(
+                    face["face_id"] for face in page2["faces"]
+                )
+                with pytest.raises(ValueError):
+                    await daemon.faces.gallery(nsfw_only=True)
+                with pytest.raises(ValueError):
+                    await daemon.faces.gallery(status="invalid")
+        finally:
+            await server.close()
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_item_tag_controls_and_manual_face(daemon, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     create_credentials(tmp_path, PASSWORD)
@@ -1202,6 +1414,25 @@ def test_item_tag_controls_and_manual_face(daemon, tmp_path, monkeypatch):
                 assert "garden" not in (await post("item", item_id=first))["tags"]
                 assert (await post("tag", item_id=first, tag_name="garden"))["found"]
                 assert "garden" in (await post("item", item_id=first))["tags"]
+
+                async with await daemon.store.connect() as conn:
+                    await conn.execute(
+                        "INSERT INTO tags (name) VALUES ('blue_bird'),('bluebird')"
+                    )
+                ambiguous = await post("tag", item_id=first, tag_name="blue__bird")
+                assert ambiguous["ambiguous"] == ["blue__bird"]
+                review = await post("review", item_id=first, excluded=[])
+                conflict = review["tag_conflicts"][0]
+                assert conflict["candidates"] == ["blue_bird", "bluebird"]
+                assert (
+                    await post(
+                        "tag-resolve",
+                        item_id=first,
+                        conflict_id=conflict["id"],
+                        candidate_name="blue_bird",
+                    )
+                )["found"]
+                assert "blue_bird" in (await post("item", item_id=first))["tags"]
 
                 assert not (
                     await post("face-add", item_id=hidden, box=[0.1, 0.1, 0.5, 0.5])
@@ -1345,6 +1576,16 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                     in page.headers["content-security-policy"]
                 )
                 assert (await client.get("/canalave/portal.js")).status_code == 200
+                collection = (
+                    await client.post(
+                        "/canalave/api/collection-create", json={"name": "Temporary"}
+                    )
+                ).json()["id"]
+                result = await client.post(
+                    "/canalave/api/collection-dissolve",
+                    json={"collection_id": collection, "confirmed": True},
+                )
+                assert result.status_code == 200 and result.json()["found"]
                 result = await client.post(
                     "/canalave/api/browse", json={"query": "synthetic archive"}
                 )
@@ -1493,6 +1734,78 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                     await client.post("/canalave/api/ingest", json={"state": "paused"})
                 ).status_code == 200
                 assert (await daemon.inbox.state()) == "paused"
+                text = await daemon.submit("text", "Original.", "Original", True, {})
+                await daemon.store.process_next()
+                update = await client.post(
+                    "/canalave/api/text-update",
+                    json={
+                        "item_id": text["item_id"],
+                        "item_title": "Edited",
+                        "author_name": "Writer",
+                        "page": 0,
+                        "text": "x" * 10000,
+                        "include_nsfw": True,
+                    },
+                )
+                assert update.status_code == 200 and update.json()["found"]
+                hidden_text = await client.post(
+                    "/canalave/api/text-read",
+                    json={"item_id": text["item_id"], "page": 0},
+                )
+                assert not hidden_text.json()["found"]
+                visible_text = await client.post(
+                    "/canalave/api/text-read",
+                    json={"item_id": text["item_id"], "page": 0, "include_nsfw": True},
+                )
+                assert visible_text.json()["content"] == "x" * 10000
+                assert visible_text.json()["title"] == "Edited"
+                created = (
+                    await client.post(
+                        "/canalave/api/series-create",
+                        json={"item_id": text["item_id"], "include_nsfw": True},
+                    )
+                ).json()
+                assert created["found"]
+                parent = created["series_id"]
+                assert (
+                    await client.post(
+                        "/canalave/api/series-get",
+                        json={"series_id": parent},
+                    )
+                ).json() == {"found": False}
+                listing = (
+                    await client.post(
+                        "/canalave/api/series-list",
+                        json={"include_nsfw": True, "item_kind": "text"},
+                    )
+                ).json()
+                assert [entry["id"] for entry in listing["items"]] == [parent]
+                assert (
+                    await client.post(
+                        "/canalave/api/text-read",
+                        json={"item_id": parent, "page": 0, "include_nsfw": True},
+                    )
+                ).json()["content"] == "x" * 10000
+                assert (
+                    await client.post(
+                        "/canalave/api/series-dissolve",
+                        json={
+                            "series_id": parent,
+                            "confirmed": True,
+                            "include_nsfw": True,
+                        },
+                    )
+                ).json()["found"]
+                assert (
+                    await client.post(
+                        "/canalave/api/text-read",
+                        json={
+                            "item_id": text["item_id"],
+                            "page": 0,
+                            "include_nsfw": True,
+                        },
+                    )
+                ).json()["found"]
                 assert (await client.post("/canalave/api/logout")).status_code == 204
                 assert (
                     await client.get(f"/canalave/media/{visible['item_id']}")
@@ -1632,19 +1945,65 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
         pending_inbox = []
         restore_missing = {"value": False}
         calls = []
-        bulk = {"enabled": False, "trashed": set(), "skip": None, "block": False}
+        bulk = {
+            "enabled": False,
+            "trashed": set(),
+            "skip": None,
+            "block": False,
+            "dissolved": False,
+        }
         bulk_gate = asyncio.Event()
         second = {
             **item,
             "id": "00000000-0000-0000-0000-000000000003",
             "name": "second.png",
         }
+        text_item = {
+            **item,
+            "id": "00000000-0000-0000-0000-000000000007",
+            "kind": "text",
+            "name": "Synthetic story",
+            "author": "Writer",
+            "publish_date": "2020-01-02",
+        }
+        text_pages = ["First synthetic page.", "Second synthetic page."]
+        text_revision = {"value": 0}
+        series_id = "00000000-0000-0000-0000-000000000008"
+        series_state = {"active": False, "complete": False, "pages": []}
         collection_id = "00000000-0000-0000-0000-000000000004"
+        gallery_faces = [
+            {
+                "face_id": "00000000-0000-0000-0000-000000000005",
+                "item_id": item["id"],
+                "name": item["name"],
+                "person_id": "00000000-0000-0000-0000-000000000006",
+                "person_name": "Alice",
+                "suggested": "Alice",
+                "status": "confirmed",
+                "preview": None,
+            }
+        ]
 
         async def request(daemon, operation, **kwargs):
             nonlocal review_deleted, review_classification, item_trashed, capture_page_trash, pending_removed
             calls.append((operation, kwargs))
             if operation == "portal_list":
+                if kwargs.get("item_kind") == "text":
+                    return {"items": [text_item], "more": False, "total": 1}
+                if series_state["active"]:
+                    cover = series_state["pages"][0]
+                    return {
+                        "items": [
+                            {
+                                **item,
+                                "id": series_id,
+                                "name": cover["name"],
+                                "is_series": True,
+                            }
+                        ],
+                        "more": False,
+                        "total": 1,
+                    }
                 if bulk["enabled"]:
                     items = [
                         entry
@@ -1666,7 +2025,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 return {
                     "collections": (
                         [{"id": collection_id, "name": "Favorites", "item_count": 0}]
-                        if bulk["enabled"]
+                        if bulk["enabled"] and not bulk["dissolved"]
                         else []
                     )
                 }
@@ -1681,17 +2040,135 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 return {"found": kwargs["item_id"] != bulk["skip"]}
             if operation == "portal_collection_create":
                 return {"id": "00000000-0000-0000-0000-000000000002"}
+            if operation == "portal_collection_dissolve":
+                bulk["dissolved"] = True
+                return {"found": True}
             if operation == "portal_tags":
                 return {"tags": [{"name": "garden", "item_count": 1}], "more": False}
             if operation == "portal_item":
+                if kwargs.get("item_id") == series_id and series_state["active"]:
+                    return {
+                        "found": True,
+                        **item,
+                        "id": series_id,
+                        "name": series_state["pages"][0]["name"],
+                        "is_series": True,
+                        "has_text": any(
+                            page["kind"] == "text" for page in series_state["pages"]
+                        ),
+                        "has_media": any(
+                            page["kind"] == "file" for page in series_state["pages"]
+                        ),
+                        "archived": True,
+                        "content": "",
+                        "content_truncated": False,
+                        "metadata_more": False,
+                        "tags": ["meta_series"],
+                    }
                 return {
                     "found": True,
-                    **item,
+                    **(
+                        text_item
+                        if kwargs.get("item_id") == text_item["id"]
+                        else second if kwargs.get("item_id") == second["id"] else item
+                    ),
                     "archived": True,
                     "content": "",
                     "content_truncated": False,
                     "metadata_more": False,
                 }
+            if operation == "series_create":
+                series_state.update(
+                    active=True,
+                    complete=False,
+                    pages=[{"id": item["id"], "name": item["name"], "kind": "file"}],
+                )
+                return {"found": True, "series_id": series_id}
+            if operation == "series_get":
+                return {
+                    "found": series_state["active"],
+                    "complete": series_state["complete"],
+                    "pages": list(series_state["pages"]),
+                }
+            if operation == "series_list":
+                return {
+                    "items": (
+                        [
+                            {
+                                "id": series_id,
+                                "name": series_state["pages"][0]["name"],
+                                "cover_name": series_state["pages"][0]["name"],
+                                "cover_kind": series_state["pages"][0]["kind"],
+                            }
+                        ]
+                        if series_state["active"] and not series_state["complete"]
+                        else []
+                    ),
+                    "more": False,
+                }
+            if operation == "series_add":
+                selected = text_item if kwargs["item_id"] == text_item["id"] else second
+                series_state["pages"].append(
+                    {
+                        "id": selected["id"],
+                        "name": selected["name"],
+                        "kind": selected["kind"],
+                    }
+                )
+                return {"found": True}
+            if operation == "series_complete":
+                series_state["complete"] = kwargs["complete"]
+                return {"found": True}
+            if operation == "series_reorder":
+                pages = {entry["id"]: entry for entry in series_state["pages"]}
+                series_state["pages"] = [pages[entry] for entry in kwargs["item_ids"]]
+                return {"found": True}
+            if operation == "series_remove":
+                series_state["pages"] = [
+                    entry
+                    for entry in series_state["pages"]
+                    if entry["id"] != kwargs["item_id"]
+                ]
+                series_state["active"] = bool(series_state["pages"])
+                return {"found": True, "dissolved": not series_state["active"]}
+            if operation == "series_dissolve":
+                series_state["active"] = False
+                return {"found": True}
+            if operation == "portal_text_read":
+                page = kwargs.get("page")
+                content = (
+                    "\n\n* * *\n\n".join(text_pages)
+                    if page is None
+                    else text_pages[page]
+                )
+                offset = kwargs.get("offset", 0)
+                return {
+                    "found": True,
+                    "title": text_item["name"],
+                    "author": text_item["author"],
+                    "publish_date": text_item["publish_date"],
+                    "description": "",
+                    "revision": text_revision["value"],
+                    "pages": len(text_pages),
+                    "content": content[offset : offset + 131072],
+                    "next_offset": None,
+                }
+            if operation == "portal_text_update":
+                if "text" in kwargs:
+                    if kwargs.get("revision") != text_revision["value"]:
+                        return {"found": True, "conflict": True}
+                    page = kwargs["page"]
+                    start = kwargs["edit_start"]
+                    end = start + kwargs["edit_delete"]
+                    text_pages[page] = (
+                        text_pages[page][:start]
+                        + kwargs["text"]
+                        + text_pages[page][end:]
+                    )
+                    text_revision["value"] += 1
+                if "item_title" in kwargs:
+                    text_item["name"] = kwargs["item_title"]
+                return {"found": True}
             if operation == "ingest_status":
                 return progress
             if operation == "pending_images":
@@ -1819,6 +2296,27 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                     "found": True,
                     "face_id": "00000000-0000-0000-0000-000000000002",
                 }
+            if operation == "face_gallery":
+                query = kwargs.get("query", "").lower()
+                status = kwargs.get("status", "")
+                return {
+                    "faces": [
+                        face.copy()
+                        for face in gallery_faces
+                        if query in face["person_name"].lower()
+                        and (not status or face["status"] == status)
+                    ],
+                    "more": False,
+                }
+            if operation == "face_assign":
+                gallery_faces[0]["person_name"] = kwargs["person_name"]
+                return {"found": True}
+            if operation == "face_rename":
+                gallery_faces[0]["person_name"] = kwargs["person_name"]
+                return {"found": True, "conflict": False}
+            if operation == "face_remove":
+                gallery_faces.clear()
+                return {"found": True}
             raise AssertionError(f"Unexpected operation: {operation}")
 
         context = SimpleNamespace(
@@ -1979,6 +2477,123 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 raise AssertionError(
                                     f"Browser did not render archive: {state}"
                                 )
+                            assert await evaluate(
+                                "!document.querySelector('#nsfw-control').hidden && "
+                                "document.querySelector('#nsfw').getAttribute('role') === 'switch' && "
+                                "document.querySelector('.site-header').contains(document.querySelector('#nsfw'))"
+                            )
+                            await command(
+                                "Emulation.setDeviceMetricsOverride",
+                                width=375,
+                                height=812,
+                                deviceScaleFactor=1,
+                                mobile=True,
+                            )
+                            assert await evaluate(
+                                "document.documentElement.scrollWidth <= window.innerWidth && "
+                                "document.querySelector('.switch-track').getBoundingClientRect().width > 30"
+                            )
+                            await command("Emulation.clearDeviceMetricsOverride")
+                            await evaluate(
+                                "document.querySelector('[data-panel=\"face-gallery\"]').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#face-results .face-card') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Face gallery did not render")
+                            await evaluate(
+                                "document.querySelector('#face-query').value='Ali'; "
+                                "document.querySelector('#face-status').value='confirmed'; "
+                                "document.querySelector('#face-filter').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if any(
+                                    op == "face_gallery"
+                                    and args.get("query") == "Ali"
+                                    and args.get("status") == "confirmed"
+                                    for op, args in calls
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Face filters were not sent")
+                            await evaluate("document.querySelector('#nsfw').click()")
+                            for _ in range(100):
+                                if any(
+                                    op == "face_gallery"
+                                    and args.get("include_nsfw") is True
+                                    and args.get("nsfw_only") is True
+                                    for op, args in calls
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("NSFW switch did not update faces")
+                            await evaluate(
+                                "document.querySelector('#nsfw').click(); "
+                                "document.querySelector('#face-query').value=''; "
+                                "document.querySelector('#face-filter').requestSubmit()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#face-results .face-card') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Face gallery did not reload")
+                            await evaluate(
+                                "window.prompt = () => 'Bob'; window.confirm = () => true; "
+                                "Array.from(document.querySelectorAll('#face-results button')).find(e => e.textContent === 'Assign person').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#face-results strong')?.textContent === 'Bob'"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Face reassignment did not render")
+                            assert any(
+                                op == "face_assign" and args.get("person_name") == "Bob"
+                                for op, args in calls
+                            )
+                            await evaluate(
+                                "window.prompt = () => 'Carol'; "
+                                "Array.from(document.querySelectorAll('#face-results button')).find(e => e.textContent === 'Rename person').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#face-results strong')?.textContent === 'Carol'"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Person rename did not render")
+                            assert any(
+                                op == "face_rename"
+                                and args.get("person_name") == "Carol"
+                                for op, args in calls
+                            )
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#face-results button')).find(e => e.textContent === 'Remove face').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#face-results').textContent.includes('No matching faces')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Face removal did not render")
+                            assert any(op == "face_remove" for op, _ in calls)
+                            await evaluate(
+                                "document.querySelector('[data-panel=\"browse\"]').click()"
+                            )
                             assert any(
                                 op == "portal_list"
                                 and args.get("contributors") == ["Serena"]
@@ -2176,6 +2791,40 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             assert await evaluate(
                                 "document.querySelector('#browse-count').textContent.includes('0 images selected') && "
                                 "document.querySelector('#browse-trash-selected').disabled"
+                            )
+                            await evaluate(
+                                "document.querySelector('#collection-filter').value = "
+                                + json.dumps(collection_id)
+                                + "; document.querySelector('#collection-filter').dispatchEvent(new Event('change'))"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "!document.querySelector('#collection-dissolve').disabled"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Collection controls did not load")
+                            await evaluate(
+                                "window.confirm = () => false; document.querySelector('#collection-dissolve').click()"
+                            )
+                            assert not bulk["dissolved"]
+                            await evaluate(
+                                "window.confirm = () => true; document.querySelector('#collection-dissolve').click()"
+                            )
+                            for _ in range(100):
+                                if bulk["dissolved"] and await evaluate(
+                                    "document.querySelector('#collection-dissolve').disabled"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Collection did not dissolve")
+                            assert any(
+                                op == "portal_collection_dissolve"
+                                and args["collection_id"] == collection_id
+                                and args["confirmed"]
+                                for op, args in calls
                             )
                             bulk["enabled"] = False
                             await evaluate(
@@ -2968,6 +3617,334 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "Image page did not move item to Trash"
                                 )
                             assert any(op == "review_trash" for op, _ in calls)
+                            await evaluate(
+                                "document.querySelector('#mode-text').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.text-row')?.textContent.includes('Synthetic story')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Text list did not load")
+                            await evaluate(
+                                "document.querySelector('.text-row button').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Page 1')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Text page options did not load")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Read whole text').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.reader-body')?.textContent.includes('Second synthetic page.')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Aggregate reader did not load")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Back to text').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Page 1')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Text page did not reopen")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Page 1').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.reader-body')?.textContent === 'First synthetic page.'"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Text reader did not load")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Toggle light/dark').click()"
+                            )
+                            assert await evaluate(
+                                "document.querySelector('.reader').classList.contains('reader-light')"
+                            )
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Edit page').click()"
+                            )
+                            await evaluate(
+                                "document.querySelector('.reader-editor').value = 'Corrected synthetic page.'; Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Save page').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.reader-body')?.textContent === 'Corrected synthetic page.'"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Text edit did not save")
+                            assert text_pages[0] == "Corrected synthetic page."
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Edit page').click()"
+                            )
+                            await evaluate(
+                                "document.querySelector('.reader-editor').value = '😀 Corrected synthetic page.'; Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Save page').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.reader-body')?.textContent === '😀 Corrected synthetic page.'"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Unicode insertion did not save")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Edit page').click()"
+                            )
+                            await evaluate(
+                                "document.querySelector('.reader-editor').value = '😀 Updated synthetic page.'; Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Save page').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.reader-body')?.textContent === '😀 Updated synthetic page.'"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Unicode-offset edit did not save")
+                            assert text_pages[0] == "😀 Updated synthetic page."
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Next page').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.reader-body')?.textContent === 'Second synthetic page.'"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Next page did not load")
+                            item_trashed = False
+                            pagination["enabled"] = False
+                            await evaluate(
+                                "document.querySelector('#mode-media').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('#results button') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Media browse did not reload")
+                            await evaluate(
+                                "document.querySelector('#results button').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Create series')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Series creation control did not load"
+                                )
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Create series').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.series-controls')?.textContent.includes('Page 1 of 1')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("New series did not load")
+                            assert await evaluate(
+                                "document.querySelector('[aria-label=\"Remove meta_series\"]') === null"
+                            )
+                            await evaluate(
+                                "document.querySelector('#back-to-browse').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.series-badge') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Series badge was not displayed")
+                            await evaluate("openItem(" + json.dumps(second["id"]) + ")")
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Add to series')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Series picker control did not load"
+                                )
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Add to series').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('dialog[open] .grid button') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Series picker did not load")
+                            await evaluate(
+                                "document.querySelector('dialog[open] .grid button').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.series-controls')?.textContent.includes('Page 1 of 2')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Page was not added to series")
+                            await command(
+                                "Emulation.setDeviceMetricsOverride",
+                                width=375,
+                                height=812,
+                                deviceScaleFactor=1,
+                                mobile=True,
+                            )
+                            await evaluate("""(() => {
+                                const image = document.querySelector('.face-image img');
+                                const start = new Touch({identifier: 1, target: image, clientX: 250, clientY: 100});
+                                const end = new Touch({identifier: 1, target: image, clientX: 80, clientY: 102});
+                                image.dispatchEvent(new TouchEvent('touchstart', {touches: [start]}));
+                                image.dispatchEvent(new TouchEvent('touchend', {changedTouches: [end]}));
+                            })()""")
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.series-controls')?.textContent.includes('Page 2 of 2')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Mobile swipe did not advance the series"
+                                )
+                            assert await evaluate(
+                                "document.querySelector('.face-image img').src.includes("
+                                + json.dumps(second["id"])
+                                + ")"
+                            )
+                            await command("Emulation.clearDeviceMetricsOverride")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Mark complete').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Edit series')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Completed series did not hide editing"
+                                )
+                            assert await evaluate(
+                                "!Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Remove page')"
+                            )
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Edit series').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Move earlier')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Series editing did not reopen")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Move earlier').click()"
+                            )
+                            for _ in range(100):
+                                if series_state["pages"][0]["id"] == second["id"]:
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Series order did not change")
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.series-controls')?.textContent.includes('Page 1 of 2')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Remove page').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.series-controls')?.textContent.includes('Page 1 of 1')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Series page was not removed")
+                            await evaluate(
+                                "openItem(" + json.dumps(text_item["id"]) + ")"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#detail button')).some(b => b.textContent === 'Add to series')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Text series picker did not load")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Add to series').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('dialog[open] .grid button') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Mixed series picker did not load")
+                            await evaluate(
+                                "document.querySelector('dialog[open] .grid button').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "document.querySelector('.series-controls')?.textContent.includes('Page 1 of 2') && document.querySelector('[aria-label=\"Reading options\"]') !== null"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Mixed series text options did not load"
+                                )
+                            assert series_state["pages"][1]["kind"] == "text"
+                            await evaluate(
+                                "window.confirm = () => true; Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Dissolve series').click()"
+                            )
+                            for _ in range(100):
+                                if not series_state["active"]:
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Series did not dissolve")
                 finally:
                     browser.terminate()
                     try:

@@ -196,7 +196,7 @@ def test_web_jobs_retry_atomically_and_deduplicate(daemon, monkeypatch):
         "site": "pixiv",
         "url": "https://www.pixiv.net/artworks/123",
         "nsfw": True,
-        "tags": ["#Blue Sky"],
+        "tags": ["#BlueSky"],
         "metadata": {"author": "artist"},
         "media": [
             ("https://i.pximg.net/a.png", {"i.pximg.net"}, {}),
@@ -224,6 +224,8 @@ def test_web_jobs_retry_atomically_and_deduplicate(daemon, monkeypatch):
     async def run():
         await daemon.initialize()
         try:
+            async with await daemon.store.connect() as conn:
+                await conn.execute("INSERT INTO tags (name) VALUES ('blue_sky')")
             job = await daemon.submit("url", post["url"], "test", False, {})
             await daemon.store.process_next()
             assert (await daemon.job_status(job["job_id"]))["status"] == "failed"

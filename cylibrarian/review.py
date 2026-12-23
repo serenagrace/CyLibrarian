@@ -30,6 +30,8 @@ def review_message(item):
             "Suggested tags are already searchable. Apply tags to keep them; "
             "Next rejects the remaining displayed suggestions."
         )
+    if item.get("tag_conflicts"):
+        lines.append("Resolve ambiguous tag spellings in the web portal review.")
     if item["safety_pending"]:
         lines.append("NSFW classification needs your decision.")
     embed = make_embed(title or "Canalave review", "\n".join(lines))
@@ -77,7 +79,7 @@ class AddTagModal(discord.ui.Modal, title="Add tags"):
             )
             return
         await interaction.response.defer()
-        await self.review_view.request(
+        result = await self.review_view.request(
             interaction,
             "review_add_tag",
             item_id=self.review_view.item["item_id"],
@@ -85,6 +87,11 @@ class AddTagModal(discord.ui.Modal, title="Add tags"):
             include_nsfw=self.review_view.include_nsfw,
         )
         await self.review_view.show_current(interaction)
+        if result.get("blocked") or result.get("ambiguous"):
+            await interaction.followup.send(
+                "Some tags are blocked or need spelling resolution in the web portal.",
+                ephemeral=True,
+            )
 
     async def on_error(self, interaction, error):
         await send_error(interaction)

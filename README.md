@@ -5,7 +5,7 @@ analysis, tag/face review, collections, and an optional private web portal.
 
 ## Getting started
 
-Use Cynthia 2.1+ and Python 3.11. Install PostgreSQL server binaries
+Use Cynthia 2.3+ and Python 3.11. Install PostgreSQL server binaries
 (`initdb`, `pg_ctl`, `pg_isready`, `postgres`) and merge into `plugins.toml`:
 
 ```toml
@@ -17,11 +17,15 @@ Set an absolute, writable `canalave.path` in `config.yaml`; if Cynthia runs as
 root, set `canalave.postgres_user` to the trusted non-root cluster owner.
 Restart to initialize the private Unix-socket PostgreSQL cluster.
 
-Submit with `/canalave_text`, `/canalave_file`, or `/canalave_url`.
-Use `/canalave_search` and `/library` for search, review, and ingest controls.
+Submit with `/canalave text`, `/canalave file`, or `/canalave url`.
+Use `/canalave search`, `/library`, and `/ingest` for search, review, and ingest controls.
 Inbox files require approval before import.
 
 ## FAQ
+
+**How are texts handled?** Text documents have a separate library tab, reader,
+search, and collections. Pages can be edited in the reader, and supported story
+imports retain their title, author, source, and tags.
 
 **What does analysis need?** Ollama, Tesseract, FFmpeg, local models, and pinned
 vision assets. Canon CRW decoding uses LibRaw via rawpy; SVG previews require the
@@ -32,6 +36,18 @@ native Cairo library and do not load external resources. CPU is the default. See
 Follow the [private HTTPS portal guide](https://serenegrace.io/docs/cynthia/plugins/cylibrarian-portal/);
 never expose it publicly. An optional [desktop worker](https://serenegrace.io/docs/cynthia/plugins/cylibrarian-worker/)
 can share analysis work.
+
+**How do I manage faces?** The portal's Faces page filters existing records by
+person and assignment status. You can reassign or remove a face, or rename a
+person across the archive. Removing a face does not delete its photo; later
+reanalysis may detect it again. The NSFW-only switch is in the header.
+
+**How do series work?** Create a series from an archived item and add other
+items in the portal. A series can contain media files and text documents.
+Mixed series appear in both library tabs while their members stay hidden.
+Completing it locks page editing until it is reopened. Dissolving it
+restores individual items and their original tags and collections. After a
+series is created, older plugin versions cannot open the archive safely.
 
 **Are classifications reliable?** Tags, face matches, and NSFW labels are
 suggestions. Unclassified items remain visible and may contain explicit material.

@@ -13,7 +13,10 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath
 
+import psycopg
+
 from .store import contributor_name, sync_directory
+from .text_files import read_text_file
 
 IMAGE_SUFFIXES = {
     ".jpg",
@@ -386,7 +389,14 @@ class Inbox:
             if fingerprint(path.lstat()) == expected:
                 path.unlink()
                 sync_directory(self.inbox)
-        except (OSError, EOFError, ValueError, tarfile.TarError, gzip.BadGzipFile):
+        except (
+            OSError,
+            EOFError,
+            ValueError,
+            tarfile.TarError,
+            gzip.BadGzipFile,
+            psycopg.errors.ProgramLimitExceeded,
+        ):
             async with await self.store.connect() as conn:
                 await conn.execute(
                     "UPDATE inbox_jobs SET status='failed', error=%s WHERE id=%s",
@@ -452,6 +462,10 @@ class Inbox:
         if not name or "\x00" in name:
             raise ValueError("Invalid archive member")
         stage = self.store.root / "staging" / token
+        kind = "text" if path.suffix.lower() == ".txt" else "file"
+        content, original_digest = (None, None)
+        if kind == "text":
+            content, original_digest = await asyncio.to_thread(read_text_file, stage)
         sidecar = None
         if path.suffix.lower() == ".json" and stage.stat().st_size <= 1024 * 1024:
             try:
@@ -477,6 +491,10 @@ class Inbox:
                 pass
         item_id, source_id = uuid.uuid4(), uuid.uuid4()
         async with await self.store.connect() as conn:
+            if kind == "text":
+                await conn.execute(
+                    "SELECT to_tsvector('simple', %s)", (path.name + " " + content,)
+                )
             digest, size = await self.store.store_blob(
                 conn, {"kind": "file", "staging_name": token}
             )
@@ -506,12 +524,15 @@ class Inbox:
                     conn, str(path.parent), path.name, sidecar
                 )
                 return
+            if kind == "text" and original_digest != digest:
+                raise ValueError("Text file changed during import")
             await conn.execute(
-                """INSERT INTO items (id,kind,name,sha256,size_bytes,classification,archived_at)
-                   VALUES (%s,'file',%s,%s,%s,'unknown',now())""",
-                (item_id, path.name, digest, size),
+                """INSERT INTO items (id,kind,name,content,sha256,size_bytes,classification,archived_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,'unknown',now())""",
+                (item_id, kind, path.name, content, digest, size),
             )
-            item_id = await self.store._deduplicate_file(conn, item_id)
+            if kind == "file":
+                item_id = await self.store._deduplicate_file(conn, item_id)
             contributor = contributor_name(job["contributor"])
             await conn.execute(
                 """INSERT INTO item_contributors (item_id,contributor,contributor_key)
@@ -549,7 +570,8 @@ class Inbox:
             )
             status = (
                 "queued"
-                if path.suffix.lower() in IMAGE_SUFFIXES | VIDEO_SUFFIXES
+                if kind == "text"
+                or path.suffix.lower() in IMAGE_SUFFIXES | VIDEO_SUFFIXES
                 else "skipped"
             )
             await conn.execute(

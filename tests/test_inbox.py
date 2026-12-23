@@ -39,6 +39,60 @@ async def discover(inbox, approve=True):
             assert (await inbox.approve(job["id"]))["approved"]
 
 
+def test_inbox_imports_text_as_text_and_retains_source(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            path = daemon.root / "ingest-inbox" / "mixed.tgz"
+            archive(path, [("note.TXT", b"Archive\r\nnote."), ("image.jpg", b"image")])
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            text = await daemon.store.portal_list(item_kind="text")
+            media = await daemon.store.portal_list(item_kind="media")
+            assert [row["name"] for row in text["items"]] == ["note.TXT"]
+            assert [row["name"] for row in media["items"]] == ["image.jpg"]
+            item_id = text["items"][0]["id"]
+            assert (await daemon.store.portal_text_read(item_id, 0))["content"] == (
+                "Archive\nnote."
+            )
+            blob = await daemon.store.portal_blob(item_id)
+            stored = daemon.root / "blobs" / blob["sha256"][:2] / blob["sha256"]
+            assert stored.read_bytes() == b"Archive\r\nnote."
+            assert len(list(daemon.inbox.sources.iterdir())) == 1
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT status FROM analysis_jobs WHERE item_id=%s", (item_id,)
+                )
+                assert (await cursor.fetchone())["status"] == "queued"
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_inbox_invalid_text_retains_original_archive(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            path = daemon.root / "ingest-inbox" / "invalid.tgz"
+            archive(path, [("bad.txt", b"binary\x00data")])
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            assert path.exists()
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute("SELECT status FROM inbox_jobs")
+                assert (await cursor.fetchone())["status"] == "failed"
+            assert not (await daemon.store.portal_list(item_kind="text"))["items"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 @pytest.mark.skipif(
     not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
     reason="Video tools are required",

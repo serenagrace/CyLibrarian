@@ -606,12 +606,12 @@ def test_cog_commands_survive_host_command_reload(cynthia_host):
         async with cynthia_host() as bot:
             cog = LibrarianCog()
             await bot.add_cog(cog)
-            assert bot.tree.get_command("canalave_url") is not None
+            assert bot.tree.get_command("canalave").get_command("url") is not None
             _, errors = await bot.tree.load_commands()
             assert not errors
             for command in cog.get_app_commands():
                 assert bot.tree.get_command(command.name) is command
-            assert bot.tree.get_command("canalave_url").binding is cog
+            assert bot.tree.get_command("canalave").get_command("url").binding is cog
             assert bot.tree.get_command("library") is not None
 
     asyncio.run(run())

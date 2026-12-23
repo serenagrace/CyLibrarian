@@ -443,7 +443,14 @@ def create_router(context):
 
     async def rpc(request, operation, keys, token):
         check_origin(request)
-        body = await json_body(request)
+        body = await json_body(
+            request,
+            (
+                2 * 1024 * 1024
+                if operation in {"portal_text_update", "series_reorder"}
+                else 8192
+            ),
+        )
         if set(body) - set(keys):
             raise HTTPException(400)
         result = await call(operation, **body)
@@ -472,16 +479,67 @@ def create_router(context):
                 "nsfw_only",
                 "collection_id",
                 "contributors",
+                "item_kind",
             ),
         ),
         "item": ("portal_item", ("item_id", "include_nsfw", "nsfw_only")),
-        "collections": ("portal_collections", ("include_nsfw", "nsfw_only", "item_id")),
+        "collections": (
+            "portal_collections",
+            ("include_nsfw", "nsfw_only", "item_id", "item_kind"),
+        ),
         "tags": ("portal_tags", ("offset", "include_nsfw", "nsfw_only", "sort")),
         "contributors": ("portal_contributors", ("include_nsfw", "nsfw_only")),
-        "collection-create": ("portal_collection_create", ("name",)),
+        "collection-create": ("portal_collection_create", ("name", "item_kind")),
+        "collection-dissolve": (
+            "portal_collection_dissolve",
+            ("collection_id", "confirmed", "item_kind"),
+        ),
         "collection-change": (
             "portal_collection_change",
-            ("collection_id", "item_id", "add", "include_nsfw"),
+            ("collection_id", "item_id", "add", "include_nsfw", "item_kind"),
+        ),
+        "series-create": ("series_create", ("item_id", "include_nsfw")),
+        "series-add": ("series_add", ("series_id", "item_id", "include_nsfw")),
+        "series-get": ("series_get", ("series_id", "include_nsfw")),
+        "series-list": (
+            "series_list",
+            ("offset", "include_nsfw", "nsfw_only", "item_kind"),
+        ),
+        "series-complete": (
+            "series_complete",
+            ("series_id", "complete", "include_nsfw"),
+        ),
+        "series-reorder": (
+            "series_reorder",
+            ("series_id", "item_ids", "include_nsfw"),
+        ),
+        "series-remove": (
+            "series_remove",
+            ("series_id", "item_id", "include_nsfw"),
+        ),
+        "series-dissolve": (
+            "series_dissolve",
+            ("series_id", "confirmed", "include_nsfw"),
+        ),
+        "text-read": (
+            "portal_text_read",
+            ("item_id", "page", "offset", "include_nsfw"),
+        ),
+        "text-update": (
+            "portal_text_update",
+            (
+                "item_id",
+                "item_title",
+                "author_name",
+                "publish_date",
+                "description",
+                "page",
+                "text",
+                "edit_start",
+                "edit_delete",
+                "revision",
+                "include_nsfw",
+            ),
         ),
         "status": ("ingest_status", ()),
         "ingest": ("ingest_state", ("state",)),
@@ -504,12 +562,28 @@ def create_router(context):
             ("confirmed", "include_nsfw", "max_items", "before"),
         ),
         "tag": ("review_add_tag", ("item_id", "tag_name", "include_nsfw")),
+        "tag-resolve": (
+            "resolve_tag_conflict",
+            ("item_id", "conflict_id", "candidate_name", "include_nsfw"),
+        ),
         "tag-remove": ("review_remove_tag", ("item_id", "tag_name", "include_nsfw")),
         "tag-accept": ("review_accept_tag", ("item_id", "tag_name", "include_nsfw")),
         "classify": ("review_classify", ("item_id", "nsfw", "include_nsfw")),
         "face": ("face_review_item", ("excluded", "include_nsfw", "include_assigned")),
-        "face-assign": ("face_assign", ("face_id", "name", "include_nsfw")),
+        "face-assign": (
+            "face_assign",
+            ("face_id", "name", "person_name", "include_nsfw"),
+        ),
         "face-add": ("face_add", ("item_id", "box", "include_nsfw")),
+        "face-gallery": (
+            "face_gallery",
+            ("query", "status", "offset", "include_nsfw", "nsfw_only"),
+        ),
+        "face-rename": (
+            "face_rename",
+            ("person_id", "person_name", "include_nsfw"),
+        ),
+        "face-remove": ("face_remove", ("face_id", "include_nsfw")),
         "similar": ("similar", ("item_id", "include_nsfw")),
     }
 

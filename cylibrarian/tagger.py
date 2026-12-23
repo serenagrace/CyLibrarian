@@ -71,6 +71,24 @@ def normalize_tag(name):
     return re.sub(r"_(?:-_)+", "-", name)
 
 
+def tag_whitespace_key(name):
+    parts = []
+    word = ""
+    for token in normalize_tag(name).split("_"):
+        if not token:
+            continue
+        if len(token) == 1:
+            if word:
+                parts.append((False, word))
+                word = ""
+            parts.append((True, token))
+        else:
+            word += token
+    if word:
+        parts.append((False, word))
+    return tuple(parts)
+
+
 def is_contact_sheet_tag(name):
     return normalize_tag(name).replace("-", "_") == "contact_sheet"
 

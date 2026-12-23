@@ -414,6 +414,7 @@ class LibrarianDaemon(ServiceDaemon):
             "review_accept": self.review_accept,
             "review_finish": self.review_finish,
             "review_add_tag": self.review_add_tag,
+            "resolve_tag_conflict": self.store.resolve_tag_conflict,
             "review_remove_tag": self.review_remove_tag,
             "review_accept_tag": self.review_accept_tag,
             "review_confirm_all": self.store.review_confirm_all,
@@ -438,6 +439,9 @@ class LibrarianDaemon(ServiceDaemon):
             "face_review_item": self.face_review_item,
             "face_assign": self.face_assign,
             "face_add": self.face_add,
+            "face_gallery": self.faces.gallery,
+            "face_rename": self.faces.rename_person,
+            "face_remove": self.faces.remove,
             "similar": self.similar,
             "portal_list": self.portal_list,
             "portal_item": self.portal_item,
@@ -446,7 +450,18 @@ class LibrarianDaemon(ServiceDaemon):
             "portal_tags": self.store.portal_tags,
             "portal_contributors": self.store.portal_contributors,
             "portal_collection_create": self.store.portal_collection_create,
+            "portal_collection_dissolve": self.store.portal_collection_dissolve,
             "portal_collection_change": self.store.portal_collection_change,
+            "series_create": self.store.series.create,
+            "series_add": self.store.series.add,
+            "series_get": self.store.series.get,
+            "series_list": self.store.series.list_open,
+            "series_complete": self.store.series.set_complete,
+            "series_reorder": self.store.series.reorder,
+            "series_remove": self.store.series.remove,
+            "series_dissolve": self.store.series.dissolve,
+            "portal_text_read": self.store.portal_text_read,
+            "portal_text_update": self.store.portal_text_update,
         }
         if self.remote_worker.enabled:
             operations.update(
@@ -520,6 +535,7 @@ class LibrarianDaemon(ServiceDaemon):
 
     async def ingest_status(self):
         result = await self.inbox.status()
+        result["gpu_enabled"] = bool(self.runtime.gpu)
         result["connected_workers"] = self.remote_worker.connected()
         result["remote_worker_statistics"] = self.remote_worker.status()
         async with await self.store.connect() as conn:
@@ -670,6 +686,7 @@ class LibrarianDaemon(ServiceDaemon):
         nsfw_only=False,
         collection_id=None,
         contributors=None,
+        item_kind="all",
     ):
         return await self.store.portal_list(
             query,
@@ -680,6 +697,7 @@ class LibrarianDaemon(ServiceDaemon):
             nsfw_only,
             collection_id,
             contributors,
+            item_kind,
         )
 
     async def portal_item(self, item_id, include_nsfw=False, nsfw_only=False):

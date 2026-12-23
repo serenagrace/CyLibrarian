@@ -110,6 +110,392 @@ def test_response_validation_and_confidence():
     ]
 
 
+def test_whitespace_tags_preserve_word_boundaries():
+    from cylibrarian.tagger import tag_whitespace_key
+
+    assert tag_whitespace_key("race_car") == tag_whitespace_key("racecar")
+    assert tag_whitespace_key("water_fall") == tag_whitespace_key("waterfall")
+    assert tag_whitespace_key("grade_d") != tag_whitespace_key("graded")
+    assert tag_whitespace_key("level_3_1") != tag_whitespace_key("level_31")
+    assert tag_whitespace_key("blue-sky") != tag_whitespace_key("blue_sky")
+
+
+def test_tag_variants_aliases_blocks_and_review_conflicts(daemon, tmp_path):
+    from cynthia.utils.ipc import Client, Server
+
+    async def run():
+        await daemon.initialize()
+        try:
+            items = []
+            for name in ("first", "second", "third"):
+                item = await daemon.submit("text", name, name, False, {})
+                await daemon.store.process_next()
+                items.append(item["item_id"])
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO tags (name)
+                       SELECT unnest(%s::text[])""",
+                    (
+                        [
+                            "race_car",
+                            "waterfall",
+                            "graded",
+                            "blue_bird",
+                            "bluebird",
+                            "rain",
+                        ],
+                    ),
+                )
+                await conn.execute(
+                    "INSERT INTO tag_blocks (whitespace_key) VALUES ('blockedtag')"
+                )
+                await conn.execute(
+                    "INSERT INTO tag_aliases (alias,target) VALUES ('rain_drops','rain')"
+                )
+            result = await daemon.review_add_tag(
+                items[0], "racecar, water_fall, grade_d, rain_drops, blocked_tag"
+            )
+            assert result == {"found": True, "blocked": ["blocked_tag"]}
+            detail = await daemon.store.portal_item(items[0])
+            assert set(detail["tags"]) == {"race_car", "waterfall", "grade_d", "rain"}
+            await daemon.store.review_remove_tag(items[0], "water_fall")
+            async with await daemon.store.connect() as conn:
+                await daemon.store._add_tags(conn, items[0], ["water_fall"], "scraper")
+            assert "waterfall" not in (await daemon.store.portal_item(items[0]))["tags"]
+
+            result = await daemon.review_add_tag(items[1], "blue__bird")
+            assert result == {"found": True, "ambiguous": ["blue__bird"]}
+            review = await daemon.store.review_item(item_id=items[1])
+            assert review["tag_conflicts"][0]["candidates"] == ["blue_bird", "bluebird"]
+            conflict_id = review["tag_conflicts"][0]["id"]
+            endpoint = str(tmp_path / "tag-conflict.sock")
+            server = Server(endpoint, daemon.operations)
+            client = Client({"LibrarianDaemon": endpoint})
+            await server.start()
+            try:
+                assert await client.request(
+                    "LibrarianDaemon",
+                    "resolve_tag_conflict",
+                    item_id=items[1],
+                    conflict_id=conflict_id,
+                    candidate_name="blue_bird",
+                    include_nsfw=False,
+                ) == {"found": True}
+            finally:
+                await server.close()
+            assert (await daemon.store.review_item(item_id=items[1]))[
+                "tag_conflicts"
+            ] == []
+            await daemon.review_add_tag(items[2], "blue__bird")
+            assert (await daemon.store.portal_item(items[2]))["tags"] == ["blue_bird"]
+            await daemon.review_add_tag(items[2], "bluebird")
+            assert (await daemon.store.portal_item(items[2]))["tags"] == [
+                "blue_bird",
+                "bluebird",
+            ]
+            await daemon.review_add_tag(items[2], "rain__drops")
+            assert "rain" in (await daemon.store.portal_item(items[2]))["tags"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_concurrent_new_whitespace_variants_choose_one_tag(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            first = await daemon.submit("text", "first", "first", False, {})
+            second = await daemon.submit("text", "second", "second", False, {})
+            await asyncio.gather(
+                daemon.review_add_tag(first["item_id"], "fuzzy_racecar"),
+                daemon.review_add_tag(second["item_id"], "fuzzyracecar"),
+            )
+            async with await daemon.store.connect() as conn:
+                cur = await conn.execute("""SELECT name FROM tags
+                       WHERE replace(name,'_','')='fuzzyracecar'""")
+                assert len(await cur.fetchall()) == 1
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_analysis_uses_canonical_name_for_review_and_rejection(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            original = await daemon.submit("text", "seed", "seed", False, {})
+            await daemon.store.process_next()
+            await daemon.review_add_tag(original["item_id"], "race_car")
+            item = await daemon.submit("text", "test", "test", False, {})
+            await daemon.store.process_next()
+            tagger = SimpleNamespace(
+                analyze=AsyncMock(
+                    return_value=(
+                        "test",
+                        {
+                            "safety": "safe",
+                            "tags": [{"name": "racecar", "confidence": "medium"}],
+                        },
+                    )
+                )
+            )
+            await daemon.store.analyze_next(tagger, item_id=item["item_id"])
+            review = await daemon.store.review_item(item_id=item["item_id"])
+            assert [entry["suggestion"] for entry in review["suggestions"]] == [
+                "race_car"
+            ]
+            await daemon.store.review_remove_tag(item["item_id"], "racecar")
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE analysis_jobs SET status='queued' WHERE item_id=%s",
+                    (item["item_id"],),
+                )
+            await daemon.store.analyze_next(tagger, item_id=item["item_id"])
+            review = await daemon.store.review_item(item_id=item["item_id"])
+            assert "race_car" not in review["tags"]
+            assert review["suggestions"] == []
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_tag_migration_preserves_data_and_rolls_back(daemon):
+    import uuid
+
+    from cylibrarian.tag_migration import (
+        _snapshot,
+        apply_tag_migration,
+        rollback_tag_migration,
+    )
+
+    async def run():
+        await daemon.initialize()
+        try:
+            item_id = uuid.uuid4()
+            image_id = uuid.uuid4()
+            names = [
+                "racecar",
+                "race_car",
+                "badtag",
+                "bad_tag",
+                "trash_tag",
+                "trashtag",
+            ]
+            groups = [
+                {
+                    "key": "racecar",
+                    "action": "merge",
+                    "target": "race_car",
+                    "variants": ["racecar", "race_car"],
+                },
+                {
+                    "key": "badtag",
+                    "action": "block",
+                    "target": None,
+                    "variants": ["badtag", "bad_tag"],
+                },
+                {
+                    "key": "trashtag",
+                    "action": "trash_and_block",
+                    "target": None,
+                    "variants": ["trash_tag", "trashtag"],
+                },
+            ]
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO items (id,kind,name,classification) VALUES
+                       (%s,'text','note','unknown'),(%s,'file','photo.jpg','unknown')""",
+                    (item_id, image_id),
+                )
+                await conn.execute(
+                    "INSERT INTO tags (name) SELECT unnest(%s::text[])", (names,)
+                )
+                await conn.execute(
+                    """INSERT INTO item_tags (item_id,tag_id,source,confidence)
+                       SELECT %s,id,'model',CASE WHEN name='race_car' THEN 0.3 ELSE 0.8 END
+                       FROM tags WHERE name IN ('racecar','race_car','bad_tag')
+                       UNION ALL
+                       SELECT %s,id,'scraper',0.6 FROM tags WHERE name='trash_tag'""",
+                    (item_id, image_id),
+                )
+                await conn.execute(
+                    """INSERT INTO review_queue (item_id,kind,suggestion,source,status)
+                       VALUES (%s,'tag','racecar','model','accepted'),
+                              (%s,'tag','race_car','model','pending'),
+                              (%s,'tag','bad_tag','model','rejected')""",
+                    (item_id, item_id, item_id),
+                )
+                before = await _snapshot(
+                    conn, names, ["badtag", "trashtag"], [image_id]
+                )
+            collection = (await daemon.store.portal_collection_create("Keep"))["id"]
+            await daemon.store.portal_collection_change(collection, str(image_id), True)
+            with pytest.raises(ValueError, match="Dissolve collections"):
+                async with await daemon.store.connect() as conn:
+                    await apply_tag_migration(conn, groups)
+            await daemon.store.portal_collection_dissolve(collection, True)
+            async with await daemon.store.connect() as conn:
+                result = await apply_tag_migration(conn, groups)
+                assert result["trashed"] == 1
+                assert (await apply_tag_migration(conn, groups))["already_applied"]
+            async with await daemon.store.connect() as conn:
+                cur = await conn.execute(
+                    """SELECT t.name,it.source,it.confidence FROM item_tags it
+                       JOIN tags t ON t.id=it.tag_id WHERE it.item_id=%s""",
+                    (item_id,),
+                )
+                rows = await cur.fetchall()
+                assert len(rows) == 1
+                assert rows[0]["name"] == "race_car"
+                assert rows[0]["source"] == "model"
+                assert rows[0]["confidence"] == pytest.approx(0.8)
+                cur = await conn.execute(
+                    "SELECT suggestion,status FROM review_queue WHERE item_id=%s",
+                    (item_id,),
+                )
+                assert await cur.fetchall() == [
+                    {"suggestion": "race_car", "status": "accepted"}
+                ]
+                cur = await conn.execute(
+                    "SELECT trashed_at FROM items WHERE id=%s", (image_id,)
+                )
+                assert (await cur.fetchone())["trashed_at"] is not None
+                assert await rollback_tag_migration(conn, result["id"]) == {
+                    "already_rolled_back": False
+                }
+                assert (
+                    await _snapshot(conn, names, ["badtag", "trashtag"], [image_id])
+                    == before
+                )
+                assert (await rollback_tag_migration(conn, result["id"]))[
+                    "already_rolled_back"
+                ]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_tag_migration_refuses_changed_inventory_and_rollback_drift(daemon):
+    import uuid
+
+    from cylibrarian.tag_migration import apply_tag_migration, rollback_tag_migration
+
+    async def run():
+        await daemon.initialize()
+        try:
+            item_id = uuid.uuid4()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "INSERT INTO items (id,kind,name,classification) VALUES (%s,'text','note','unknown')",
+                    (item_id,),
+                )
+                await conn.execute(
+                    "INSERT INTO tags (name) VALUES ('racecar'),('race_car')"
+                )
+            group = {
+                "key": "racecar",
+                "action": "merge",
+                "target": "race_car",
+                "variants": ["racecar"],
+            }
+            with pytest.raises(ValueError, match="inventory changed"):
+                async with await daemon.store.connect() as conn:
+                    await apply_tag_migration(conn, [group])
+            group["variants"].append("race_car")
+            async with await daemon.store.connect() as conn:
+                result = await apply_tag_migration(conn, [group])
+            await daemon.review_add_tag(str(item_id), "race_car")
+            with pytest.raises(ValueError, match="Affected records changed"):
+                async with await daemon.store.connect() as conn:
+                    await rollback_tag_migration(conn, result["id"])
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_tag_migration_refuses_conflicting_review_decisions(daemon):
+    import uuid
+
+    from cylibrarian.tag_migration import apply_tag_migration
+
+    async def run():
+        await daemon.initialize()
+        try:
+            item_id = uuid.uuid4()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "INSERT INTO items (id,kind,name,classification) VALUES (%s,'text','note','unknown')",
+                    (item_id,),
+                )
+                await conn.execute(
+                    "INSERT INTO tags (name) VALUES ('racecar'),('race_car')"
+                )
+                await conn.execute(
+                    """INSERT INTO review_queue (item_id,kind,suggestion,source,status)
+                       VALUES (%s,'tag','racecar','model','accepted'),
+                              (%s,'tag','race_car','model','rejected')""",
+                    (item_id, item_id),
+                )
+            group = {
+                "key": "racecar",
+                "action": "merge",
+                "target": "race_car",
+                "variants": ["racecar", "race_car"],
+            }
+            with pytest.raises(ValueError, match="Conflicting review decisions"):
+                async with await daemon.store.connect() as conn:
+                    await apply_tag_migration(conn, [group])
+            async with await daemon.store.connect() as conn:
+                cur = await conn.execute(
+                    "SELECT count(*) AS count FROM review_queue WHERE item_id=%s",
+                    (item_id,),
+                )
+                assert (await cur.fetchone())["count"] == 2
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_duplicate_file_merge_preserves_tag_conflicts(daemon):
+    import uuid
+
+    async def run():
+        await daemon.initialize()
+        try:
+            target, duplicate = uuid.uuid4(), uuid.uuid4()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO items
+                       (id,kind,name,sha256,size_bytes,classification,created_at)
+                       VALUES (%s,'file','one.png',%s,10,'unknown',now()),
+                              (%s,'file','two.png',%s,10,'unknown',now()+interval '1 second')""",
+                    (target, "a" * 64, duplicate, "a" * 64),
+                )
+                await conn.execute(
+                    """INSERT INTO tag_conflicts (item_id,incoming,source,candidates,review_needed)
+                       VALUES (%s,'blue__bird','model',%s,true)""",
+                    (duplicate, ["blue_bird", "bluebird"]),
+                )
+                assert await daemon.store._deduplicate_file(conn, duplicate) == target
+                cur = await conn.execute(
+                    "SELECT incoming,review_needed FROM tag_conflicts WHERE item_id=%s",
+                    (target,),
+                )
+                assert await cur.fetchall() == [
+                    {"incoming": "blue__bird", "review_needed": True}
+                ]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_normalized_existing_and_manual_tags(daemon):
     async def run():
         await daemon.initialize()
@@ -1481,16 +1867,27 @@ def test_library_group_registered_with_cynthia(cynthia_host):
                 "resolve",
                 "classify",
                 "tags",
-                "ingest_status",
-                "ingest_pause",
-                "ingest_stop",
-                "ingest_resume",
-                "ingest_retry",
-                "ingest_gpu_enable",
-                "ingest_mode",
-                "ingest_recover",
                 "faces",
                 "similar",
+            }
+            ingest = bot.tree.get_command("ingest")
+            assert {command.name for command in ingest.commands} == {
+                "status",
+                "pause",
+                "stop",
+                "resume",
+                "retry",
+                "gpu",
+                "mode",
+                "recover",
+            }
+            canalave = bot.tree.get_command("canalave")
+            assert {command.name for command in canalave.commands} == {
+                "text",
+                "url",
+                "file",
+                "search",
+                "status",
             }
 
     asyncio.run(run())

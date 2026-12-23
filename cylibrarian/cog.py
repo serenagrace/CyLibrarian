@@ -79,6 +79,8 @@ class LibrarianCog(commands.Cog):
     library = app_commands.Group(
         name="library", description="Review and manage Canalave."
     )
+    ingest = app_commands.Group(name="ingest", description="Manage Canalave ingest.")
+    canalave = app_commands.Group(name="canalave", description="Use Canalave.")
 
     async def submit(self, interaction, kind, value, name, nsfw, contributor="Serena"):
         result = await request(
@@ -102,7 +104,7 @@ class LibrarianCog(commands.Cog):
             )
         await respond(interaction, "Canalave", message)
 
-    @app_commands.command(name="canalave_text", description="Queue text for Canalave.")
+    @canalave.command(name="text", description="Queue text for Canalave.")
     @is_owner()
     async def text(
         self,
@@ -116,8 +118,8 @@ class LibrarianCog(commands.Cog):
             interaction, "text", text, "Text submission", nsfw, contributor
         )
 
-    @app_commands.command(
-        name="canalave_url", description="Queue a supported URL or record it for later."
+    @canalave.command(
+        name="url", description="Queue a supported URL or record it for later."
     )
     @is_owner()
     async def url(
@@ -142,9 +144,7 @@ class LibrarianCog(commands.Cog):
         await interaction.response.defer(thinking=True, ephemeral=True)
         await self.submit(interaction, "url", url, url, nsfw, contributor)
 
-    @app_commands.command(
-        name="canalave_file", description="Queue a file for Canalave."
-    )
+    @canalave.command(name="file", description="Queue a file for Canalave.")
     @is_owner()
     async def file(
         self,
@@ -195,7 +195,7 @@ class LibrarianCog(commands.Cog):
             interaction, "file", stage["token"], file.filename, nsfw, contributor
         )
 
-    @app_commands.command(name="canalave_search", description="Search Canalave.")
+    @canalave.command(name="search", description="Search Canalave.")
     @is_owner()
     async def search(
         self,
@@ -217,7 +217,7 @@ class LibrarianCog(commands.Cog):
             )
         await respond(interaction, "Canalave search", "\n".join(lines) or "No results.")
 
-    @app_commands.command(name="canalave_status", description="Show Canalave status.")
+    @canalave.command(name="status", description="Show Canalave status.")
     @is_owner()
     async def status(self, interaction: discord.Interaction):
         await interaction.response.defer(thinking=True, ephemeral=True)
@@ -280,9 +280,7 @@ class LibrarianCog(commands.Cog):
                 lines.append(f"`{job['id']}` {name}: {job['status']}")
         await respond(interaction, "Canalave status", "\n".join(lines))
 
-    @library.command(
-        name="ingest_status", description="Show ingest and analysis progress."
-    )
+    @ingest.command(name="status", description="Show ingest and analysis progress.")
     @is_owner()
     async def ingest_status(self, interaction: discord.Interaction):
         await interaction.response.defer(thinking=True, ephemeral=True)
@@ -339,41 +337,48 @@ class LibrarianCog(commands.Cog):
         await request(interaction, "ingest_state", state=state)
         await respond(interaction, "Canalave ingest", f"Ingest is {state}.")
 
-    @library.command(
-        name="ingest_pause", description="Pause ingest at a safe checkpoint."
-    )
+    @ingest.command(name="pause", description="Pause ingest at a safe checkpoint.")
     @is_owner()
     async def ingest_pause(self, interaction: discord.Interaction):
         await self.change_ingest_state(interaction, "paused")
 
-    @library.command(
-        name="ingest_stop", description="Stop ingest and retain unfinished jobs."
-    )
+    @ingest.command(name="stop", description="Stop ingest and retain unfinished jobs.")
     @is_owner()
     async def ingest_stop(self, interaction: discord.Interaction):
         await self.change_ingest_state(interaction, "stopped")
 
-    @library.command(name="ingest_resume", description="Resume retained ingest jobs.")
+    @ingest.command(name="resume", description="Resume retained ingest jobs.")
     @is_owner()
     async def ingest_resume(self, interaction: discord.Interaction):
         await self.change_ingest_state(interaction, "running")
 
-    @library.command(
-        name="ingest_gpu_enable", description="Manually re-enable GPU analysis."
-    )
+    @ingest.command(name="gpu", description="Show or change GPU analysis.")
     @is_owner()
-    async def ingest_gpu_enable(self, interaction: discord.Interaction):
+    async def ingest_gpu_enable(
+        self, interaction: discord.Interaction, enabled: bool = None
+    ):
         await interaction.response.defer(thinking=True, ephemeral=True)
-        result = await request(interaction, "ingest_gpu_enable")
-        message = (
-            "GPU analysis enabled."
-            if result["enabled"]
-            else result.get("reason", "GPU analysis could not be enabled.")
-        )
+        if enabled is None:
+            result = await request(interaction, "ingest_status")
+            state = result.get("gpu_enabled")
+            message = (
+                f"GPU analysis is {'enabled' if state else 'disabled'}."
+                if isinstance(state, bool)
+                else "GPU analysis state is unavailable."
+            )
+        else:
+            result = await request(
+                interaction, "ingest_gpu_enable" if enabled else "ingest_cpu_enable"
+            )
+            message = (
+                f"{'GPU' if enabled else 'CPU'} analysis enabled."
+                if result["enabled"]
+                else result.get("reason", "Analysis mode could not be changed.")
+            )
         await respond(interaction, "Canalave ingest", message)
 
-    @library.command(
-        name="ingest_mode", description="Switch ingest analysis between CPU and GPU."
+    @ingest.command(
+        name="mode", description="Switch ingest analysis between CPU and GPU."
     )
     @is_owner()
     async def ingest_mode(self, interaction: discord.Interaction, gpu: bool):
@@ -389,8 +394,8 @@ class LibrarianCog(commands.Cog):
         )
         await respond(interaction, "Canalave ingest", message)
 
-    @library.command(
-        name="ingest_recover",
+    @ingest.command(
+        name="recover",
         description="Resume after checking an interrupted ingest.",
     )
     @is_owner()
@@ -410,7 +415,7 @@ class LibrarianCog(commands.Cog):
         )
         await respond(interaction, "Canalave ingest", message)
 
-    @library.command(name="ingest_retry", description="Retry a failed ingest job.")
+    @ingest.command(name="retry", description="Retry a failed ingest job.")
     @is_owner()
     async def ingest_retry(self, interaction: discord.Interaction, job_id: str):
         await interaction.response.defer(thinking=True, ephemeral=True)

@@ -8,7 +8,20 @@
   <script src="/canalave/portal.js" defer></script>
 </head>
 <body>
-  <header><h1>Canalave</h1><button id="logout" hidden>Log out</button></header>
+  <header class="site-header">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">C</span>
+      <div><h1>Canalave</h1><p>Archive workspace</p></div>
+    </div>
+    <div class="header-actions">
+      <label id="nsfw-control" class="nsfw-control" title="Show only items marked NSFW" hidden>
+        <span>NSFW only</span>
+        <input id="nsfw" type="checkbox" role="switch" aria-label="Browse NSFW only">
+        <span class="switch-track" aria-hidden="true"></span>
+      </label>
+      <button id="logout" hidden>Log out</button>
+    </div>
+  </header>
   <main>
     <p id="message" role="status" hidden></p>
     <section id="login">
@@ -19,21 +32,25 @@
       </form>
     </section>
     <div id="app" hidden>
+      <nav aria-label="Library type">
+        <button id="mode-media" type="button" aria-pressed="true">Media</button>
+        <button id="mode-text" type="button" aria-pressed="false">Texts</button>
+      </nav>
       <p class="notice">Images display automatically and may contain explicit content, even after classification.</p>
-      <section aria-label="Ingest progress">
+      <section class="progress-panel" aria-label="Ingest progress">
         <h2>Ingest progress</h2>
         <progress id="progress" max="1" value="0"></progress>
         <p id="progress-label">Loading progress…</p>
         <p id="archive-stats">Loading archive statistics…</p>
         <p id="analysis-eta">Loading analysis ETA…</p>
       </section>
-      <label title="Browse NSFW only"><input id="nsfw" type="checkbox" aria-label="Browse NSFW only"> ⚠</label>
       <nav aria-label="Portal sections">
         <button data-panel="browse">Browse</button>
         <button data-panel="tag-page">Tags</button>
         <button data-panel="reviews">Tag review</button>
         <button data-panel="pending-review">Pending images</button>
         <button data-panel="faces">Face review</button>
+        <button data-panel="face-gallery">Faces</button>
         <button data-panel="trash">Trash</button>
         <button data-panel="ingest">Ingest</button>
       </nav>
@@ -45,11 +62,13 @@
         </form>
         <form id="collection-create"><label>New collection <input id="collection-name" maxlength="100" required></label><button>Create</button></form>
         <label>Collection <select id="collection-filter"><option value="">All collections</option></select></label>
+        <button id="collection-dissolve" type="button" disabled>Dissolve selected collection</button>
         <details><summary>Contributors</summary>
           <button type="button" id="contributors-all">Show everyone</button>
           <div id="contributors"></div>
         </details>
         <div id="tag-filter"></div>
+        <div id="media-actions">
         <div class="row">
           <button type="button" id="browse-select-all">Select images on page</button>
           <button type="button" id="browse-clear">Clear selection</button>
@@ -64,6 +83,7 @@
           <label>Collection <select id="browse-collection"><option value="">Choose collection</option></select></label>
           <button type="submit" id="browse-collection-selected">Add selected to collection</button>
         </form>
+        </div>
         <div id="results"></div>
         <nav class="row" aria-label="Browse pages"><button id="previous" hidden>Previous</button><span id="page-numbers" class="row"></span><button id="next" hidden>Next</button></nav>
       </section>
@@ -95,6 +115,24 @@
         <label><input id="assigned" type="checkbox"> Include assigned faces for correction</label>
         <button id="load-face">Load next face</button>
         <div id="face"></div>
+      </section>
+      <section id="face-gallery" hidden>
+        <h2>Faces</h2>
+        <form id="face-filter" class="row">
+          <label>Person <input id="face-query" maxlength="64" placeholder="Filter by name"></label>
+          <label>Assignment <select id="face-status">
+            <option value="">All statuses</option>
+            <option value="pending">Pending</option>
+            <option value="automatic">Automatic</option>
+            <option value="confirmed">Confirmed</option>
+          </select></label>
+          <button type="submit">Filter</button>
+        </form>
+        <div id="face-results" class="grid"></div>
+        <nav class="row" aria-label="Face gallery pages">
+          <button id="face-previous" type="button" hidden>Previous</button>
+          <button id="face-next" type="button" hidden>Next</button>
+        </nav>
       </section>
       <section id="trash" hidden>
         <h2>Trash</h2>

@@ -20,6 +20,8 @@ import psycopg
 from PIL import Image, UnidentifiedImageError
 from psycopg.rows import dict_row
 
+from .series import SERIES_SCHEMA, Series
+from .story_ingest import describe_story, story_source
 from .tagger import (
     FORMAT,
     PROMPT,
@@ -29,7 +31,9 @@ from .tagger import (
     image_preview,
     normalize_tag,
     read_image_capture_date,
+    tag_whitespace_key,
 )
+from .text_files import read_text_file
 from .web_ingest import Client, IngestError, describe, source_url
 
 logger = logging.getLogger(__name__)
@@ -63,15 +67,28 @@ ITEM_DATES = """LEFT JOIN LATERAL (
 SEARCH_VECTOR = """(
     to_tsvector('simple', coalesce(i.name, '') || ' ' || coalesce(i.content, ''))
     || to_tsvector('simple', coalesce((
+        SELECT string_agg(child.name, ' ') FROM series_members sm
+        JOIN items child ON child.id=sm.item_id WHERE sm.series_id=i.id
+    ), ''))
+    || to_tsvector('simple', coalesce((
         SELECT string_agg(replace(t.name, '_', ' '), ' ') FROM item_tags it JOIN tags t ON t.id=it.tag_id
         WHERE it.item_id=i.id), ''))
     || coalesce((
         SELECT jsonb_to_tsvector('simple', jsonb_agg(m.value), '"string"'::jsonb)
-        FROM metadata m WHERE m.item_id=i.id AND m.namespace IN ('google_photos', 'ocr', 'web')
+        FROM metadata m WHERE (m.item_id=i.id OR m.item_id IN (
+            SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id))
+          AND m.namespace IN ('google_photos', 'ocr', 'web')
     ), ''::tsvector)
     || to_tsvector('simple', coalesce((
         SELECT string_agg(p.name, ' ') FROM faces f JOIN people p ON p.id=f.person_id
-        WHERE f.item_id=i.id), ''))
+        WHERE f.item_id=i.id OR f.item_id IN (
+            SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id)), ''))
+    || to_tsvector('simple', coalesce((
+        SELECT string_agg(coalesce(d.title,'') || ' ' || d.author || ' ' || d.description || ' ' ||
+                          d.publish_date || ' ' || d.site, ' ')
+        FROM text_documents d WHERE d.item_id=i.id OR d.item_id IN (
+            SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id)
+    ), ''))
 )"""
 
 SEARCH_MATCH = f"""(cardinality(%s::text[]) > 0 AND NOT EXISTS (
@@ -80,6 +97,14 @@ SEARCH_MATCH = f"""(cardinality(%s::text[]) > 0 AND NOT EXISTS (
        SELECT 1 FROM unnest(tsvector_to_array({SEARCH_VECTOR})) AS word
        WHERE strpos(word, q.term) > 0
           OR (q.pattern != '' AND length(word) <= 255 AND word ~ q.pattern)
+    )
+    AND NOT EXISTS (
+       SELECT 1 FROM series_members sm JOIN items child ON child.id=sm.item_id
+       CROSS JOIN LATERAL unnest(tsvector_to_array(
+           to_tsvector('simple', coalesce(child.content,'')))) AS word
+       WHERE sm.series_id=i.id AND (
+           strpos(word, q.term) > 0
+           OR (q.pattern != '' AND length(word) <= 255 AND word ~ q.pattern))
     )
 ))"""
 
@@ -160,7 +185,30 @@ def image_location(path):
     return None
 
 
-SCHEMA = """
+TAG_RULE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tag_aliases (
+    alias text PRIMARY KEY CHECK (alias <> 'nsfw'),
+    target text NOT NULL CHECK (target <> 'nsfw')
+);
+CREATE INDEX IF NOT EXISTS tag_aliases_whitespace_idx
+    ON tag_aliases (replace(alias, '_', ''));
+CREATE TABLE IF NOT EXISTS tag_blocks (
+    whitespace_key text PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS tag_conflicts (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    item_id uuid NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    incoming text NOT NULL,
+    source text NOT NULL,
+    candidates text[] NOT NULL,
+    review_needed boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (item_id, incoming, source)
+);
+"""
+
+SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS canalave_schema (version integer PRIMARY KEY);
 INSERT INTO canalave_schema (version) VALUES (1) ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS items (
@@ -210,6 +258,10 @@ CREATE TABLE IF NOT EXISTS tags (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name text NOT NULL UNIQUE
 );
+CREATE INDEX IF NOT EXISTS tags_whitespace_idx ON tags (replace(name, '_', ''));
+"""
+    + TAG_RULE_SCHEMA
+    + """
 CREATE TABLE IF NOT EXISTS item_tags (
     item_id uuid NOT NULL REFERENCES items(id),
     tag_id bigint NOT NULL REFERENCES tags(id),
@@ -285,6 +337,8 @@ CREATE TABLE IF NOT EXISTS collections (
     description text,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE collections ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'media'
+    CHECK (kind IN ('media', 'text'));
 CREATE TABLE IF NOT EXISTS collection_items (
     collection_id uuid NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
     item_id uuid NOT NULL REFERENCES items(id),
@@ -292,6 +346,22 @@ CREATE TABLE IF NOT EXISTS collection_items (
     PRIMARY KEY (collection_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS collection_items_item_idx ON collection_items (item_id);
+CREATE TABLE IF NOT EXISTS text_documents (
+    item_id uuid PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    author text NOT NULL DEFAULT '',
+    publish_date text NOT NULL DEFAULT '',
+    description text NOT NULL DEFAULT '',
+    site text NOT NULL DEFAULT ''
+);
+ALTER TABLE text_documents ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 0;
+ALTER TABLE text_documents ADD COLUMN IF NOT EXISTS title text;
+CREATE TABLE IF NOT EXISTS text_pages (
+    item_id uuid NOT NULL REFERENCES text_documents(item_id) ON DELETE CASCADE,
+    ordinal integer NOT NULL CHECK (ordinal >= 0),
+    content text NOT NULL,
+    source_url text,
+    PRIMARY KEY (item_id, ordinal)
+);
 CREATE TABLE IF NOT EXISTS inbox_control (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     state text NOT NULL CHECK (state IN ('running', 'paused', 'stopped'))
@@ -388,6 +458,7 @@ CREATE INDEX IF NOT EXISTS image_fingerprint_part2_idx ON image_fingerprints (su
 CREATE INDEX IF NOT EXISTS image_fingerprint_part3_idx ON image_fingerprints (substr(dhash,33,16));
 CREATE INDEX IF NOT EXISTS image_fingerprint_part4_idx ON image_fingerprints (substr(dhash,49,16));
 """
+)
 
 
 def sync_directory(path):
@@ -404,6 +475,7 @@ class Store:
         self.socket = str(socket)
         self.user = user or pwd.getpwuid(os.getuid()).pw_name
         self.web_migration_conflicts = 0
+        self.series = Series(self)
 
     async def connect(self):
         return await psycopg.AsyncConnection.connect(
@@ -425,17 +497,18 @@ class Store:
                 "SELECT max(version) AS version FROM canalave_schema"
             )
             version = (await cursor.fetchone())["version"]
-            if version is not None and version != 1:
+            if version is not None and version not in (1, 2):
                 raise RuntimeError("Unsupported Canalave schema version")
             await conn.execute(SCHEMA)
+            await conn.execute(
+                "ALTER TABLE review_queue ADD COLUMN IF NOT EXISTS confidence real CHECK (confidence BETWEEN 0 AND 1)"
+            )
+            await conn.execute(SERIES_SCHEMA)
             await conn.execute(
                 """INSERT INTO item_contributors (item_id,contributor,contributor_key)
                    SELECT i.id,'Serena','serena' FROM items i
                    WHERE NOT EXISTS (SELECT 1 FROM item_contributors c WHERE c.item_id=i.id)
                    ON CONFLICT DO NOTHING"""
-            )
-            await conn.execute(
-                "ALTER TABLE review_queue ADD COLUMN IF NOT EXISTS confidence real CHECK (confidence BETWEEN 0 AND 1)"
             )
             await self._migrate_inbox_metadata(conn)
             cursor = await conn.execute(
@@ -468,6 +541,7 @@ class Store:
             await conn.execute("""INSERT INTO analysis_jobs (item_id, status)
                    SELECT id, 'queued' FROM items
                    WHERE archived_at IS NOT NULL AND kind IN ('text', 'file')
+                     AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=items.id)
                    ON CONFLICT DO NOTHING""")
             await conn.execute("""UPDATE analysis_jobs a SET status='queued',
                        next_attempt_at=now(), error=NULL, updated_at=now()
@@ -574,6 +648,7 @@ class Store:
                 """SELECT i.id,i.name FROM items i JOIN analysis_jobs a ON a.item_id=i.id
                    WHERE a.status='queued' AND i.kind='file' AND i.archived_at IS NOT NULL
                      AND i.trashed_at IS NULL AND (i.classification!='nsfw' OR %s)
+                     AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
                      AND (NOT %s OR i.classification='nsfw')
                      AND i.name ~* '\\.(jpg|jpeg|jfif|png|gif|webp|bmp|tif|tiff|heic|heif|avif|crw|svg)$'
                    ORDER BY i.created_at,i.id LIMIT 31 OFFSET %s""",
@@ -604,20 +679,38 @@ class Store:
                    WHERE a.item_id=ANY(%s::uuid[]) AND a.status='queued'
                      AND i.kind='file' AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL
                      AND (i.classification!='nsfw' OR %s)
+                     AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                     AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)
                      AND (NOT %s OR i.classification='nsfw')
                      AND i.name ~* '\\.(jpg|jpeg|jfif|png|gif|webp|bmp|tif|tiff|heic|heif|avif|crw|svg)$'
                    ORDER BY a.item_id FOR UPDATE OF a SKIP LOCKED""",
                 (ids, include_nsfw, nsfw_only),
             )
             eligible = [row["item_id"] for row in await cursor.fetchall()]
+            await conn.execute(
+                "SELECT id FROM items WHERE id=ANY(%s::uuid[]) ORDER BY id FOR UPDATE",
+                (eligible,),
+            )
+            cursor = await conn.execute(
+                "SELECT count(DISTINCT item_id) AS n FROM collection_items WHERE item_id=ANY(%s::uuid[])",
+                (eligible,),
+            )
+            blocked = (await cursor.fetchone())["n"]
             cursor = await conn.execute(
                 """UPDATE items SET trashed_at=now() WHERE id=ANY(%s::uuid[])
                    AND trashed_at IS NULL AND (classification!='nsfw' OR %s)
-                   AND (NOT %s OR classification='nsfw') RETURNING id""",
+                   AND (NOT %s OR classification='nsfw')
+                   AND NOT EXISTS (SELECT 1 FROM collection_items ci WHERE ci.item_id=items.id)
+                   AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=items.id)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=items.id)
+                   RETURNING id""",
                 (eligible, include_nsfw, nsfw_only),
             )
             moved = len(await cursor.fetchall())
-        return {"moved": moved, "skipped": len(ids) - moved}
+        result = {"moved": moved, "skipped": len(ids) - moved}
+        if blocked:
+            result["blocked_by_collection"] = blocked
+        return result
 
     async def trash_restore(self, item_id, include_nsfw=False):
         return await self._change_trash(item_id, False, include_nsfw)
@@ -631,6 +724,26 @@ class Store:
                 "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
                 (item_id,),
             )
+            cursor = await conn.execute(
+                "SELECT id FROM items WHERE id=%s AND (classification!='nsfw' OR %s) FOR UPDATE",
+                (item_id, include_nsfw),
+            )
+            if not await cursor.fetchone():
+                return {"found": False}
+            if trash:
+                cursor = await conn.execute(
+                    """SELECT 1 WHERE EXISTS (SELECT 1 FROM series WHERE item_id=%s)
+                       OR EXISTS (SELECT 1 FROM series_members WHERE item_id=%s)""",
+                    (item_id, item_id),
+                )
+                if await cursor.fetchone():
+                    return {"found": False, "blocked_by_series": True}
+                cursor = await conn.execute(
+                    "SELECT 1 FROM collection_items WHERE item_id=%s LIMIT 1",
+                    (item_id,),
+                )
+                if await cursor.fetchone():
+                    return {"found": False, "blocked_by_collection": True}
             cursor = await conn.execute(
                 """UPDATE items SET trashed_at=CASE WHEN %s THEN now() ELSE NULL END
                    WHERE id=%s AND (classification!='nsfw' OR %s) RETURNING id""",
@@ -806,6 +919,7 @@ class Store:
             "metadata",
             "item_tags",
             "review_queue",
+            "tag_conflicts",
             "collection_items",
             "analysis_jobs",
             "analysis_metrics",
@@ -873,11 +987,16 @@ class Store:
             "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (item["sha256"],)
         )
         cursor = await conn.execute(
-            """SELECT id,size_bytes FROM items WHERE kind='file' AND sha256=%s
-               ORDER BY created_at,id FOR UPDATE""",
+            """SELECT i.id,i.size_bytes,sm.series_id FROM items i
+               LEFT JOIN series_members sm ON sm.item_id=i.id
+               WHERE i.kind='file' AND i.sha256=%s
+               ORDER BY (sm.series_id IS NOT NULL) DESC,i.created_at,i.id
+               FOR UPDATE OF i""",
             (item["sha256"],),
         )
         matches = await cursor.fetchall()
+        if sum(row["series_id"] is not None for row in matches) > 1:
+            raise ValueError("Duplicate files belong to multiple series pages")
         target = matches[0]["id"]
         if len(matches) == 1:
             return target
@@ -929,6 +1048,18 @@ class Store:
                          ELSE 'pending' END,
                        created_at=least(review_queue.created_at,excluded.created_at),
                        confidence=greatest(review_queue.confidence,excluded.confidence)""",
+                (target, original),
+            )
+            await conn.execute(
+                """INSERT INTO tag_conflicts
+                   (item_id,incoming,source,candidates,review_needed,created_at)
+                   SELECT %s,incoming,source,candidates,review_needed,created_at
+                   FROM tag_conflicts WHERE item_id=%s
+                   ON CONFLICT (item_id,incoming,source) DO UPDATE SET
+                     candidates=ARRAY(SELECT DISTINCT unnest(
+                       tag_conflicts.candidates || EXCLUDED.candidates) ORDER BY 1),
+                     review_needed=tag_conflicts.review_needed OR EXCLUDED.review_needed,
+                     created_at=least(tag_conflicts.created_at,EXCLUDED.created_at)""",
                 (target, original),
             )
             await conn.execute(
@@ -1141,6 +1272,13 @@ class Store:
             raise ValueError("Invalid submission")
         if not isinstance(value, str) or not value or not isinstance(name, str):
             raise ValueError("Invalid submission")
+        story = kind in {"text", "url"} and story_source(value)
+        story_from_text = bool(story and kind == "text")
+        if kind == "text" and not story and re.fullmatch(r"https?://\S+", value):
+            raise ValueError("Unsupported text source URL.")
+        if story:
+            kind = "url"
+            nsfw = True
         if kind == "file":
             try:
                 if uuid.UUID(value).hex != value:
@@ -1156,9 +1294,13 @@ class Store:
                    VALUES (%s, %s, %s, %s, %s)""",
                 (
                     item_id,
-                    kind,
+                    (
+                        "text"
+                        if story or (kind == "file" and name.lower().endswith(".txt"))
+                        else kind
+                    ),
                     name,
-                    value if kind != "file" else None,
+                    value if kind != "file" and not story else None,
                     "nsfw" if nsfw else "unknown",
                 ),
             )
@@ -1184,11 +1326,11 @@ class Store:
                 (
                     job_id,
                     item_id,
-                    kind,
+                    "story_text" if story_from_text else "story" if story else kind,
                     value if kind == "file" else None,
                     (
                         "waiting_capture"
-                        if kind == "url" and not source_url(value)
+                        if kind == "url" and not story and not source_url(value)
                         else "queued"
                     ),
                 ),
@@ -1199,7 +1341,7 @@ class Store:
             "kind": kind,
             "status": (
                 "waiting_capture"
-                if kind == "url" and not source_url(value)
+                if kind == "url" and not story and not source_url(value)
                 else "queued"
             ),
         }
@@ -1207,7 +1349,12 @@ class Store:
     async def process_next(self, on_start=None):
         async with await self.connect() as conn:
             cursor = await conn.execute(
-                """SELECT j.id, j.item_id, j.kind, j.staging_name, i.content, i.classification
+                """SELECT j.id, j.item_id, j.kind, j.staging_name, i.classification,
+                          i.kind AS item_kind, i.name,
+                          CASE WHEN j.kind IN ('story','story_text') THEN
+                            (SELECT s.reference FROM sources s WHERE s.item_id=i.id
+                             AND s.kind='discord' ORDER BY s.imported_at LIMIT 1)
+                          ELSE i.content END AS content
                    FROM ingest_jobs j JOIN items i ON i.id = j.item_id
                    WHERE j.status = 'queued' AND i.trashed_at IS NULL ORDER BY j.created_at
                    FOR UPDATE OF j SKIP LOCKED LIMIT 1"""
@@ -1217,6 +1364,38 @@ class Store:
                 return
             if on_start is not None:
                 on_start()
+            if job["kind"] in {"story", "story_text"}:
+                try:
+                    async with conn.transaction():
+                        async with asyncio.timeout(600):
+                            await self._process_story(conn, job)
+                except psycopg.errors.ProgramLimitExceeded:
+                    await conn.execute(
+                        "UPDATE ingest_jobs SET status='failed', error=%s, updated_at=now() WHERE id=%s",
+                        ("Story exceeds the full-text search limit.", job["id"]),
+                    )
+                except (
+                    IngestError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    OSError,
+                    TimeoutError,
+                ) as exc:
+                    error = (
+                        str(exc)
+                        if isinstance(exc, IngestError)
+                        else (
+                            "Source request timed out."
+                            if isinstance(exc, TimeoutError)
+                            else "Source metadata or storage failed."
+                        )
+                    )
+                    await conn.execute(
+                        "UPDATE ingest_jobs SET status='failed', error=%s, updated_at=now() WHERE id=%s",
+                        (error, job["id"]),
+                    )
+                return
             if job["kind"] == "url":
                 try:
                     async with conn.transaction():
@@ -1244,6 +1423,56 @@ class Store:
                         (error, job["id"]),
                     )
                 return
+            if job["kind"] == "file" and job["item_kind"] == "text":
+                try:
+                    content, original_digest = await asyncio.to_thread(
+                        read_text_file, self.root / "staging" / job["staging_name"]
+                    )
+                    async with conn.transaction():
+                        await conn.execute(
+                            "SELECT to_tsvector('simple', %s)",
+                            (job["name"] + " " + content,),
+                        )
+                        digest, size = await self.store_blob(conn, job)
+                        if digest != original_digest:
+                            raise ValueError("Text file changed during import.")
+                        await conn.execute(
+                            """UPDATE items SET content=%s,sha256=%s,size_bytes=%s,
+                               archived_at=now() WHERE id=%s""",
+                            (content, digest, size, job["item_id"]),
+                        )
+                        await conn.execute(
+                            """INSERT INTO analysis_jobs (item_id,status) VALUES (%s,'queued')
+                               ON CONFLICT DO NOTHING""",
+                            (job["item_id"],),
+                        )
+                        await conn.execute(
+                            """UPDATE ingest_jobs SET status='complete',error=NULL,updated_at=now()
+                               WHERE id=%s""",
+                            (job["id"],),
+                        )
+                except psycopg.errors.ProgramLimitExceeded:
+                    await conn.execute(
+                        "UPDATE ingest_jobs SET status='failed',error=%s,updated_at=now() WHERE id=%s",
+                        (
+                            "Text exceeds the full-text search limit; staged data was retained.",
+                            job["id"],
+                        ),
+                    )
+                    return
+                except (OSError, ValueError) as error:
+                    message = (
+                        str(error)
+                        if isinstance(error, ValueError)
+                        else "Text file could not be read."
+                    )
+                    await conn.execute(
+                        "UPDATE ingest_jobs SET status='failed',error=%s,updated_at=now() WHERE id=%s",
+                        (f"{message} Staged data was retained.", job["id"]),
+                    )
+                    return
+                (self.root / "staging" / job["staging_name"]).unlink(missing_ok=True)
+                return
             try:
                 digest, size = await self.store_blob(conn, job)
             except (OSError, ValueError):
@@ -1269,6 +1498,87 @@ class Store:
                 await self._deduplicate_file(conn, job["item_id"])
         if job["kind"] == "file":
             (self.root / "staging" / job["staging_name"]).unlink(missing_ok=True)
+
+    async def _process_story(self, conn, job):
+        async with Client() as client:
+            story = await describe_story(client, job["content"])
+        content = "\n\n* * *\n\n".join(page["content"] for page in story["pages"])
+        if "\x00" in content or any(
+            "\x00" in story[field] or len(story[field]) > limit
+            for field, limit in (
+                ("title", 200),
+                ("author", 200),
+                ("date", 64),
+                ("description", 4096),
+            )
+        ):
+            raise IngestError("Story contains unsupported text or metadata.")
+        await conn.execute(
+            "SELECT to_tsvector('simple', %s)", (story["title"] + " " + content,)
+        )
+        digest, size = await self.store_blob(conn, {"kind": "text", "content": content})
+        await conn.execute(
+            """UPDATE items SET kind='text',name=%s,content=%s,classification='nsfw',
+               sha256=%s,size_bytes=%s,archived_at=now() WHERE id=%s""",
+            (story["title"], content, digest, size, job["item_id"]),
+        )
+        await conn.execute(
+            """INSERT INTO text_documents (item_id,author,publish_date,description,site)
+               VALUES (%s,%s,%s,%s,%s)""",
+            (
+                job["item_id"],
+                story["author"],
+                story["date"],
+                story["description"],
+                story["site"],
+            ),
+        )
+        for ordinal, page in enumerate(story["pages"]):
+            await conn.execute(
+                """INSERT INTO text_pages (item_id,ordinal,content,source_url)
+                   VALUES (%s,%s,%s,%s)""",
+                (job["item_id"], ordinal, page["content"], page["url"]),
+            )
+        metadata = {
+            "author": story["author"],
+            "date": story["date"],
+            "description": story["description"],
+            "tags": story["tags"],
+            "source_url": story["url"],
+        }
+        await conn.execute(
+            """INSERT INTO sources (id,item_id,kind,reference,metadata)
+               VALUES (%s,%s,%s,%s,%s::jsonb)""",
+            (
+                uuid.uuid4(),
+                job["item_id"],
+                story["site"],
+                story["url"],
+                json.dumps(metadata),
+            ),
+        )
+        for key, value in metadata.items():
+            if value:
+                await conn.execute(
+                    """INSERT INTO metadata (item_id,namespace,key,value,source)
+                       VALUES (%s,'web',%s,%s::jsonb,%s)""",
+                    (job["item_id"], key, json.dumps(value), story["site"]),
+                )
+        tags = list(story["tags"])
+        if story["author"]:
+            tags.append(f"author_{story['author']}")
+        if job["kind"] == "story_text":
+            tags.append("erotica")
+        await self._add_tags(conn, job["item_id"], tags, story["site"])
+        await conn.execute(
+            """INSERT INTO analysis_jobs (item_id,status,reviewed_nsfw)
+               VALUES (%s,'queued',true) ON CONFLICT DO NOTHING""",
+            (job["item_id"],),
+        )
+        await conn.execute(
+            "UPDATE ingest_jobs SET status='complete',error=NULL,updated_at=now() WHERE id=%s",
+            (job["id"],),
+        )
 
     async def _process_web(self, conn, job):
         staged = []
@@ -2000,7 +2310,8 @@ class Store:
             if kind == "video" and result["safety"] == "safe":
                 result["safety"] = "uncertain"
             cursor = await conn.execute(
-                "SELECT EXISTS(SELECT 1 FROM review_queue WHERE status='pending') AS pending"
+                """SELECT (EXISTS(SELECT 1 FROM review_queue WHERE status='pending')
+                           OR EXISTS(SELECT 1 FROM tag_conflicts)) AS pending"""
             )
             already_pending = (await cursor.fetchone())["pending"]
             added_review = False
@@ -2038,10 +2349,13 @@ class Store:
                         (item["item_id"], json.dumps(speakers), source),
                     )
                 for tag in visual["tags"]:
-                    tag = normalize_tag(tag)
-                    if not tag:
-                        continue
                     cv_source = "opencv:mobilenetv2"
+                    tag, problem = await self._resolve_tag(
+                        conn, item["item_id"], tag, cv_source
+                    )
+                    added_review |= problem == "ambiguous"
+                    if not tag or problem:
+                        continue
                     cursor = await conn.execute(
                         """SELECT status FROM review_queue
                            WHERE item_id=%s AND kind='tag' AND suggestion=%s AND source=%s""",
@@ -2061,11 +2375,27 @@ class Store:
                        VALUES (%s,'analysis','model_results',%s::jsonb,%s)""",
                     (item["item_id"], json.dumps(result["model_results"]), source),
                 )
-            tags = [tag for tag in result["tags"] if tag["confidence"] != "low"]
+            tags = {}
+            for tag in sorted(
+                result["tags"],
+                key=lambda value: normalize_tag(value["name"]).replace("_", ""),
+            ):
+                if tag["confidence"] == "low":
+                    continue
+                name, problem = await self._resolve_tag(
+                    conn,
+                    item["item_id"],
+                    tag["name"],
+                    source,
+                    review_needed=tag["confidence"] == "medium",
+                )
+                added_review |= problem == "ambiguous"
+                if not name or problem:
+                    continue
+                if name not in tags or tag["confidence"] == "high":
+                    tags[name] = {**tag, "name": name}
             medium = [
-                normalize_tag(tag["name"])
-                for tag in tags
-                if tag["confidence"] == "medium"
+                tag["name"] for tag in tags.values() if tag["confidence"] == "medium"
             ]
             await conn.execute(
                 """DELETE FROM review_queue WHERE item_id=%s AND kind='tag'
@@ -2073,10 +2403,7 @@ class Store:
                    AND NOT (suggestion=ANY(%s::text[]))""",
                 (item["item_id"], source, medium),
             )
-            for tag in tags:
-                tag = {**tag, "name": normalize_tag(tag["name"])}
-                if not tag["name"]:
-                    continue
+            for tag in tags.values():
                 cursor = await conn.execute(
                     """SELECT status FROM review_queue
                        WHERE item_id=%s AND kind='tag' AND suggestion=%s AND source=%s""",
@@ -2213,9 +2540,109 @@ class Store:
             (message, item_id),
         )
 
+    async def _resolve_tag(
+        self, conn, item_id, name, source, review_needed=False, record_conflicts=True
+    ):
+        name = normalize_tag(name)
+        if not name or name == "nsfw":
+            return name, None
+        if tag_whitespace_key(name) == tag_whitespace_key("meta_series"):
+            return None, "blocked"
+        compact = name.replace("_", "")
+        for locked in (False, True):
+            cursor = await conn.execute(
+                """SELECT EXISTS(SELECT 1 FROM tag_blocks WHERE whitespace_key=%s)
+                             AS blocked,
+                          (SELECT target FROM tag_aliases WHERE alias=%s) AS target,
+                          EXISTS(SELECT 1 FROM tags WHERE name=%s) AS exact""",
+                (compact, name, name),
+            )
+            state = await cursor.fetchone()
+            if state["blocked"]:
+                return None, "blocked"
+            if state["target"]:
+                if tag_whitespace_key(state["target"]) == tag_whitespace_key(
+                    "meta_series"
+                ):
+                    return None, "blocked"
+                cursor = await conn.execute(
+                    "SELECT 1 FROM tag_blocks WHERE whitespace_key=%s",
+                    (state["target"].replace("_", ""),),
+                )
+                if await cursor.fetchone():
+                    return None, "blocked"
+                return state["target"], None
+            if state["exact"]:
+                return name, None
+            if locked or not record_conflicts:
+                break
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                ("cylibrarian-tag:" + compact,),
+            )
+        cursor = await conn.execute(
+            "SELECT name FROM tags WHERE replace(name, '_', '')=%s ORDER BY name",
+            (compact,),
+        )
+        candidates = [row["name"] for row in await cursor.fetchall()]
+        key = tag_whitespace_key(name)
+        candidates = [
+            candidate
+            for candidate in candidates
+            if tag_whitespace_key(candidate) == key
+        ]
+        if len(candidates) == 1:
+            if tag_whitespace_key(candidates[0]) == tag_whitespace_key("meta_series"):
+                return None, "blocked"
+            return candidates[0], None
+        if not candidates:
+            cursor = await conn.execute(
+                """SELECT alias,target FROM tag_aliases
+                   WHERE replace(alias, '_', '')=%s ORDER BY alias""",
+                (compact,),
+            )
+            candidates = sorted(
+                {
+                    row["target"]
+                    for row in await cursor.fetchall()
+                    if tag_whitespace_key(row["alias"]) == key
+                }
+            )
+            if len(candidates) == 1:
+                if tag_whitespace_key(candidates[0]) == tag_whitespace_key(
+                    "meta_series"
+                ):
+                    return None, "blocked"
+                cursor = await conn.execute(
+                    "SELECT 1 FROM tag_blocks WHERE whitespace_key=%s",
+                    (candidates[0].replace("_", ""),),
+                )
+                if await cursor.fetchone():
+                    return None, "blocked"
+                return candidates[0], None
+        if len(candidates) > 1:
+            if record_conflicts:
+                await conn.execute(
+                    """INSERT INTO tag_conflicts
+                       (item_id,incoming,source,candidates,review_needed)
+                       VALUES (%s,%s,%s,%s,%s)
+                       ON CONFLICT (item_id,incoming,source) DO UPDATE SET
+                         candidates=EXCLUDED.candidates,
+                         review_needed=tag_conflicts.review_needed OR EXCLUDED.review_needed""",
+                    (item_id, name, source, candidates, review_needed),
+                )
+            return None, "ambiguous"
+        return name, None
+
     async def _add_tags(self, conn, item_id, names, source):
-        for name in names:
-            name = normalize_tag(name)
+        result = {"blocked": [], "ambiguous": []}
+        for incoming in sorted(
+            names, key=lambda value: normalize_tag(value).replace("_", "")
+        ):
+            name, problem = await self._resolve_tag(conn, item_id, incoming, source)
+            if problem:
+                result[problem].append(normalize_tag(incoming))
+                continue
             if not name or name == "nsfw":
                 continue
             if source != "user":
@@ -2238,10 +2665,15 @@ class Store:
                    VALUES (%s, %s, %s) ON CONFLICT DO NOTHING""",
                 (item_id, tag["id"], source),
             )
+        return result
 
     async def _add_review(self, conn, item_id, kind, suggestion, source):
         if kind == "tag":
-            suggestion = normalize_tag(suggestion)
+            suggestion, problem = await self._resolve_tag(
+                conn, item_id, suggestion, source, review_needed=True
+            )
+            if problem:
+                return False
             if not suggestion:
                 return False
             if suggestion == "nsfw":
@@ -2270,12 +2702,20 @@ class Store:
             raise ValueError("Invalid review filter")
         async with await self.connect() as conn:
             cursor = await conn.execute(
-                """SELECT r.id, r.item_id, r.kind, r.suggestion, i.name
-                   FROM review_queue r JOIN items i ON i.id=r.item_id
-                   WHERE r.status='pending' AND i.trashed_at IS NULL
-                   AND (i.classification != 'nsfw' OR %s)
-                   ORDER BY r.created_at, r.id LIMIT 10""",
-                (include_nsfw,),
+                """SELECT id,item_id,kind,suggestion,name FROM (
+                     SELECT r.id,r.item_id,r.kind,r.suggestion,i.name,r.created_at
+                     FROM review_queue r JOIN items i ON i.id=r.item_id
+                     WHERE r.status='pending' AND i.trashed_at IS NULL
+                       AND (i.classification != 'nsfw' OR %s)
+                       AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                     UNION ALL
+                     SELECT c.id,c.item_id,'tag_conflict' AS kind,c.incoming AS suggestion,
+                            i.name,c.created_at
+                     FROM tag_conflicts c JOIN items i ON i.id=c.item_id
+                     WHERE i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
+                       AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   ) pending ORDER BY created_at,id LIMIT 10""",
+                (include_nsfw, include_nsfw),
             )
             return {
                 "items": [
@@ -2291,15 +2731,26 @@ class Store:
         item_id = str(uuid.UUID(item_id)) if item_id is not None else None
         async with await self.connect() as conn:
             cursor = await conn.execute(
-                """SELECT i.id, i.name, i.kind, i.content, i.sha256, i.classification
+                """SELECT i.id, i.name, i.kind, i.content, i.classification,
+                          coalesce(i.sha256, (
+                            SELECT child.sha256 FROM series_members sm
+                            JOIN items child ON child.id=sm.item_id
+                            WHERE sm.series_id=i.id ORDER BY sm.position LIMIT 1
+                          )) AS sha256
                    FROM items i
                    WHERE i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
                    AND ((%s::uuid IS NOT NULL AND i.id=%s::uuid)
                         OR (%s::uuid IS NULL AND NOT (i.id=ANY(%s::uuid[]))
-                            AND EXISTS (SELECT 1 FROM review_queue r
-                                        WHERE r.item_id=i.id AND r.status='pending')))
-                   ORDER BY (SELECT min(r.id) FROM review_queue r
-                             WHERE r.item_id=i.id AND r.status='pending')
+                            AND (EXISTS (SELECT 1 FROM review_queue r
+                                         WHERE r.item_id=i.id AND r.status='pending')
+                                 OR EXISTS (SELECT 1 FROM tag_conflicts c
+                                            WHERE c.item_id=i.id))))
+                   ORDER BY least(
+                       (SELECT min(r.created_at) FROM review_queue r
+                        WHERE r.item_id=i.id AND r.status='pending'),
+                       (SELECT min(c.created_at) FROM tag_conflicts c
+                        WHERE c.item_id=i.id)), i.id
                    LIMIT 1""",
                 (include_nsfw, item_id, item_id, item_id, excluded),
             )
@@ -2313,6 +2764,12 @@ class Store:
                 (item["id"],),
             )
             suggestions = await cursor.fetchall()
+            cursor = await conn.execute(
+                """SELECT id, incoming, candidates FROM tag_conflicts
+                   WHERE item_id=%s ORDER BY created_at,id LIMIT 20""",
+                (item["id"],),
+            )
+            tag_conflicts = await cursor.fetchall()
             cursor = await conn.execute(
                 """SELECT EXISTS(SELECT 1 FROM review_queue
                    WHERE item_id=%s AND kind='safety' AND status='pending') AS pending""",
@@ -2352,12 +2809,84 @@ class Store:
             "name": item["name"],
             "kind": item["kind"],
             "classification": item["classification"],
-            "excerpt": item["content"][:500] if item["kind"] == "text" else None,
+            "excerpt": (
+                (item["content"] or "")[:500] if item["kind"] == "text" else None
+            ),
             "preview": preview,
             "tags": tags,
             "suggestions": suggestions,
+            "tag_conflicts": tag_conflicts,
             "safety_pending": safety_pending,
         }
+
+    async def resolve_tag_conflict(
+        self, item_id, conflict_id, candidate_name, include_nsfw=False
+    ):
+        item_id = uuid.UUID(item_id)
+        if (
+            type(conflict_id) is not int
+            or conflict_id <= 0
+            or not isinstance(candidate_name, str)
+            or type(include_nsfw) is not bool
+        ):
+            raise ValueError("Invalid tag resolution")
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                "SELECT incoming FROM tag_conflicts WHERE id=%s AND item_id=%s",
+                (conflict_id, item_id),
+            )
+            conflict = await cursor.fetchone()
+            if not conflict:
+                return {"found": False}
+            compact = conflict["incoming"].replace("_", "")
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                ("cylibrarian-tag:" + compact,),
+            )
+            cursor = await conn.execute(
+                """SELECT c.incoming,c.source,c.candidates,c.review_needed
+                   FROM tag_conflicts c JOIN items i ON i.id=c.item_id
+                   WHERE c.id=%s AND c.item_id=%s AND i.trashed_at IS NULL
+                   AND (i.classification != 'nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   FOR UPDATE OF c,i""",
+                (conflict_id, item_id, include_nsfw),
+            )
+            conflict = await cursor.fetchone()
+            if not conflict:
+                return {"found": False}
+            if candidate_name not in conflict["candidates"]:
+                raise ValueError("Select one of the proposed existing tags")
+            if tag_whitespace_key(candidate_name) == tag_whitespace_key("meta_series"):
+                raise ValueError("The series tag is reserved.")
+            cursor = await conn.execute(
+                "SELECT 1 FROM tags WHERE name=%s", (candidate_name,)
+            )
+            if not await cursor.fetchone():
+                raise ValueError("The selected tag no longer exists")
+            cursor = await conn.execute(
+                "SELECT 1 FROM tag_blocks WHERE whitespace_key=%s", (compact,)
+            )
+            if await cursor.fetchone():
+                raise ValueError("This tag is blocked")
+            await conn.execute(
+                """INSERT INTO tag_aliases (alias,target) VALUES (%s,%s)
+                   ON CONFLICT (alias) DO UPDATE SET target=EXCLUDED.target""",
+                (conflict["incoming"], candidate_name),
+            )
+            if conflict["source"] == "user":
+                await conn.execute(
+                    """DELETE FROM review_queue WHERE item_id=%s AND kind='tag'
+                       AND suggestion=%s AND source='user' AND status='rejected'""",
+                    (item_id, candidate_name),
+                )
+            await self._add_tags(conn, item_id, [candidate_name], conflict["source"])
+            if conflict["review_needed"]:
+                await self._add_review(
+                    conn, item_id, "tag", candidate_name, conflict["source"]
+                )
+            await conn.execute("DELETE FROM tag_conflicts WHERE id=%s", (conflict_id,))
+            return {"found": True}
 
     async def review_accept(self, item_id, review_id, include_nsfw=False):
         item_id = uuid.UUID(item_id)
@@ -2373,8 +2902,10 @@ class Store:
                 (item_id,),
             )
             cursor = await conn.execute(
-                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
-                   AND (classification != 'nsfw' OR %s) FOR SHARE""",
+                """SELECT id FROM items i WHERE id=%s AND trashed_at IS NULL
+                   AND (classification != 'nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   FOR SHARE""",
                 (item_id, include_nsfw),
             )
             if not await cursor.fetchone():
@@ -2402,8 +2933,10 @@ class Store:
                 (item_id,),
             )
             cursor = await conn.execute(
-                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
-                   AND (classification != 'nsfw' OR %s) FOR SHARE""",
+                """SELECT id FROM items i WHERE id=%s AND trashed_at IS NULL
+                   AND (classification != 'nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   FOR SHARE""",
                 (item_id, include_nsfw),
             )
             if not await cursor.fetchone():
@@ -2450,8 +2983,10 @@ class Store:
                 (item_id,),
             )
             cursor = await conn.execute(
-                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
-                   AND (classification != 'nsfw' OR %s) FOR UPDATE""",
+                """SELECT id FROM items i WHERE id=%s AND trashed_at IS NULL
+                   AND (classification != 'nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   FOR UPDATE""",
                 (item_id, include_nsfw),
             )
             if not await cursor.fetchone():
@@ -2459,9 +2994,11 @@ class Store:
             if "nsfw" in names:
                 await conn.execute(
                     """INSERT INTO analysis_jobs (item_id,status,reviewed_nsfw)
-                       VALUES (%s,'queued',true) ON CONFLICT (item_id)
+                       SELECT %s,'queued',true
+                       WHERE NOT EXISTS (SELECT 1 FROM series WHERE item_id=%s)
+                       ON CONFLICT (item_id)
                        DO UPDATE SET reviewed_nsfw=true,updated_at=now()""",
-                    (item_id,),
+                    (item_id, item_id),
                 )
                 await conn.execute(
                     "UPDATE items SET classification='nsfw' WHERE id=%s", (item_id,)
@@ -2471,13 +3008,26 @@ class Store:
                        WHERE item_id=%s AND kind='safety' AND status='pending'""",
                     (item_id,),
                 )
+            resolved = []
+            problems = {"blocked": [], "ambiguous": []}
+            for name in sorted(names, key=lambda value: value.replace("_", "")):
+                canonical, problem = await self._resolve_tag(
+                    conn, item_id, name, "user"
+                )
+                if problem:
+                    problems[problem].append(name)
+                elif canonical:
+                    resolved.append(canonical)
             await conn.execute(
                 """DELETE FROM review_queue WHERE item_id=%s AND kind='tag'
                    AND suggestion=ANY(%s::text[]) AND source='user' AND status='rejected'""",
-                (item_id, names),
+                (item_id, resolved),
             )
-            await self._add_tags(conn, item_id, names, "user")
-            return {"found": True}
+            await self._add_tags(conn, item_id, resolved, "user")
+            return {
+                "found": True,
+                **{key: value for key, value in problems.items() if value},
+            }
 
     async def review_remove_tag(self, item_id, name, include_nsfw=False):
         item_id = uuid.UUID(item_id)
@@ -2493,13 +3043,27 @@ class Store:
                 "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
                 (item_id,),
             )
+            if tag_whitespace_key(name) == tag_whitespace_key("meta_series"):
+                cursor = await conn.execute(
+                    "SELECT 1 FROM series WHERE item_id=%s", (item_id,)
+                )
+                if await cursor.fetchone():
+                    raise ValueError("The series tag cannot be removed.")
             cur = await conn.execute(
-                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
-                   AND (classification != 'nsfw' OR %s) FOR SHARE""",
+                """SELECT id FROM items i WHERE id=%s AND trashed_at IS NULL
+                   AND (classification != 'nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   FOR SHARE""",
                 (item_id, include_nsfw),
             )
             if not await cur.fetchone():
                 return {"found": False}
+            resolved, problem = await self._resolve_tag(
+                conn, item_id, name, "user", record_conflicts=False
+            )
+            if problem == "ambiguous":
+                raise ValueError("Select an exact existing tag spelling")
+            name = resolved or name
             await conn.execute(
                 """DELETE FROM item_tags it USING tags t
                    WHERE it.item_id=%s AND it.tag_id=t.id AND t.name=%s""",
@@ -2534,12 +3098,20 @@ class Store:
                 (item_id,),
             )
             cur = await conn.execute(
-                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
-                   AND (classification != 'nsfw' OR %s) FOR SHARE""",
+                """SELECT id FROM items i WHERE id=%s AND trashed_at IS NULL
+                   AND (classification != 'nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   FOR SHARE""",
                 (item_id, include_nsfw),
             )
             if not await cur.fetchone():
                 return {"found": False}
+            resolved, problem = await self._resolve_tag(
+                conn, item_id, name, "user", record_conflicts=False
+            )
+            if problem == "ambiguous":
+                raise ValueError("Select an exact existing tag spelling")
+            name = resolved or name
             cur = await conn.execute(
                 """UPDATE review_queue SET status='accepted', confidence=NULL
                    WHERE item_id=%s AND kind='tag' AND suggestion=%s AND status='pending'
@@ -2558,17 +3130,30 @@ class Store:
                 (item_id,),
             )
             cursor = await conn.execute(
-                """SELECT id FROM items WHERE id=%s AND trashed_at IS NULL
-                   AND (classification != 'nsfw' OR %s) FOR UPDATE""",
+                """SELECT id FROM items i WHERE id=%s AND trashed_at IS NULL
+                   AND (classification != 'nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   FOR UPDATE""",
                 (item_id, include_nsfw),
             )
             if not await cursor.fetchone():
                 return {"found": False}
+            if not nsfw:
+                cursor = await conn.execute(
+                    """SELECT EXISTS (
+                       SELECT 1 FROM series_members sm JOIN items child ON child.id=sm.item_id
+                       WHERE sm.series_id=%s AND child.classification='nsfw') AS blocked""",
+                    (item_id,),
+                )
+                if (await cursor.fetchone())["blocked"]:
+                    return {"found": True, "blocked_by_series": True}
             await conn.execute(
                 """INSERT INTO analysis_jobs (item_id, status, reviewed_nsfw)
-                   VALUES (%s, 'queued', %s) ON CONFLICT (item_id)
+                   SELECT %s, 'queued', %s
+                   WHERE NOT EXISTS (SELECT 1 FROM series WHERE item_id=%s)
+                   ON CONFLICT (item_id)
                    DO UPDATE SET reviewed_nsfw=EXCLUDED.reviewed_nsfw, updated_at=now()""",
-                (item_id, nsfw),
+                (item_id, nsfw, item_id),
             )
             await conn.execute(
                 "UPDATE items SET classification=%s WHERE id=%s",
@@ -2587,15 +3172,24 @@ class Store:
             raise ValueError("Invalid classification")
         async with await self.connect() as conn:
             cursor = await conn.execute(
-                """INSERT INTO analysis_jobs (item_id, status, reviewed_nsfw)
-                   SELECT id, 'queued', %s FROM items WHERE id=%s
-                   ON CONFLICT (item_id) DO UPDATE
-                   SET reviewed_nsfw=EXCLUDED.reviewed_nsfw,
-                       updated_at=now() RETURNING item_id""",
-                (nsfw, item_id),
+                """SELECT i.id,EXISTS(SELECT 1 FROM series s WHERE s.item_id=i.id) AS is_series
+                   FROM items i WHERE i.id=%s
+                   AND NOT EXISTS(SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   FOR UPDATE""",
+                (item_id,),
             )
-            if not await cursor.fetchone():
+            item = await cursor.fetchone()
+            if not item:
                 return {"found": False}
+            if not item["is_series"]:
+                await conn.execute(
+                    """INSERT INTO analysis_jobs (item_id, status, reviewed_nsfw)
+                       SELECT id, 'queued', %s FROM items WHERE id=%s
+                       ON CONFLICT (item_id) DO UPDATE
+                       SET reviewed_nsfw=EXCLUDED.reviewed_nsfw,
+                           updated_at=now() RETURNING item_id""",
+                    (nsfw, item_id),
+                )
             await conn.execute(
                 "UPDATE items SET classification=%s WHERE id=%s",
                 ("nsfw" if nsfw else "unknown", item_id),
@@ -2635,7 +3229,8 @@ class Store:
             cursor = await conn.execute(
                 """SELECT i.id, a.status, a.error FROM items i
                    LEFT JOIN analysis_jobs a ON a.item_id=i.id
-                   WHERE i.id=%s AND (i.classification != 'nsfw' OR %s)""",
+                   WHERE i.id=%s AND (i.classification != 'nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)""",
                 (item_id, include_nsfw),
             )
             item = await cursor.fetchone()
@@ -2661,6 +3256,7 @@ class Store:
             cursor = await conn.execute(
                 f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at
                    FROM items i WHERE i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
                    AND {SEARCH_MATCH}
                    ORDER BY i.created_at DESC LIMIT 10""",
                 (include_nsfw, terms, terms, patterns),
@@ -2752,6 +3348,7 @@ class Store:
         nsfw_only=False,
         collection_id=None,
         contributors=None,
+        item_kind="all",
     ):
         if (
             not isinstance(query, str)
@@ -2763,6 +3360,7 @@ class Store:
             or (nsfw_only and not include_nsfw)
             or not isinstance(tag, str)
             or len(tag) > 1024
+            or item_kind not in ("all", "media", "text")
             or (
                 contributors is not None
                 and (not isinstance(contributors, list) or len(contributors) > 100)
@@ -2777,10 +3375,28 @@ class Store:
         exclude_item = uuid.UUID(exclude_item) if exclude_item is not None else None
         collection_id = uuid.UUID(collection_id) if collection_id is not None else None
         filters = f"""i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
+                   AND (%s = 'all' OR
+                        (%s = 'text' AND (
+                            (i.kind='text' AND NOT EXISTS
+                              (SELECT 1 FROM series s WHERE s.item_id=i.id))
+                            OR EXISTS (SELECT 1 FROM series_members sm JOIN items child
+                              ON child.id=sm.item_id WHERE sm.series_id=i.id AND child.kind='text')))
+                        OR (%s = 'media' AND (
+                            (i.kind!='text' AND NOT EXISTS
+                              (SELECT 1 FROM series s WHERE s.item_id=i.id))
+                            OR EXISTS (SELECT 1 FROM series_members sm JOIN items child
+                              ON child.id=sm.item_id WHERE sm.series_id=i.id AND child.kind='file'))))
                    AND (NOT %s OR i.classification = 'nsfw')
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
                    AND (%s::uuid IS NULL OR EXISTS (
                        SELECT 1 FROM collection_items ci
-                       WHERE ci.item_id=i.id AND ci.collection_id=%s::uuid))
+                       WHERE ci.collection_id=%s::uuid
+                         AND (ci.item_id=i.id OR ci.item_id IN (
+                           SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id))
+                         AND NOT EXISTS (
+                           SELECT 1 FROM series_collection_overrides sco
+                           WHERE sco.series_id=i.id AND sco.collection_id=ci.collection_id
+                             AND NOT sco.included)))
                    AND (%s::uuid IS NULL OR i.id != %s::uuid)
                    AND (%s = '' OR EXISTS (
                        SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
@@ -2793,6 +3409,9 @@ class Store:
             terms, patterns = await search_terms(conn, query)
             parameters = (
                 include_nsfw,
+                item_kind,
+                item_kind,
+                item_kind,
                 nsfw_only,
                 collection_id,
                 collection_id,
@@ -2811,8 +3430,18 @@ class Store:
                 f"SELECT count(*) AS total FROM items i WHERE {filters}", parameters
             )
             total = (await cur.fetchone())["total"]
+            order = (
+                "lower(coalesce(td.title,i.name)),i.id"
+                if item_kind == "text"
+                else """CASE WHEN d.taken IS NULL AND d.exif IS NULL AND d.video IS NULL AND d.file_date IS NULL
+                            THEN 1 ELSE 0 END, date DESC, i.id DESC"""
+            )
             cur = await conn.execute(
                 f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
+                          EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id) AS is_series,
+                          coalesce(td.title,i.name) AS text_title,
+                          cover.name AS cover_name,cover.kind AS cover_kind,
+                          td.author,td.publish_date,
                           a.status AS analysis_status, (a.error IS NOT NULL) AS retry_pending,
                           COALESCE(d.taken, d.exif, d.video, d.file_date,
                               to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD')) AS date,
@@ -2833,10 +3462,15 @@ class Store:
                                                            WHEN 'ocr' THEN 1 ELSE 2 END,
                                            id LIMIT 3) m), '[]'::json) AS metadata
                    FROM items i LEFT JOIN analysis_jobs a ON a.item_id=i.id
+                   LEFT JOIN text_documents td ON td.item_id=i.id
+                   LEFT JOIN LATERAL (
+                       SELECT child.name,child.kind FROM series_members sm
+                       JOIN items child ON child.id=sm.item_id
+                       WHERE sm.series_id=i.id ORDER BY sm.position LIMIT 1
+                   ) cover ON true
                    {ITEM_DATES}
                    WHERE {filters}
-                   ORDER BY CASE WHEN d.taken IS NULL AND d.exif IS NULL AND d.video IS NULL AND d.file_date IS NULL
-                                 THEN 1 ELSE 0 END, date DESC, i.id DESC LIMIT 31 OFFSET %s""",
+                   ORDER BY {order} LIMIT 31 OFFSET %s""",
                 (*parameters, offset),
             )
             rows = await cur.fetchall()
@@ -2861,6 +3495,7 @@ class Store:
                 """SELECT DISTINCT ON (ic.contributor_key) ic.contributor
                    FROM item_contributors ic JOIN items i ON i.id=ic.item_id
                    WHERE i.trashed_at IS NULL AND (i.classification!='nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
                    AND (NOT %s OR i.classification='nsfw')
                    ORDER BY ic.contributor_key,ic.contributor""",
                 (include_nsfw, nsfw_only),
@@ -2880,11 +3515,21 @@ class Store:
         async with await self.connect() as conn:
             cur = await conn.execute(
                 f"""SELECT id, name, kind, content, sha256, size_bytes, classification,
-                          archived_at,
+                          archived_at, EXISTS
+                          (SELECT 1 FROM series s WHERE s.item_id=i.id) AS is_series,
+                          ((i.kind='text' AND NOT EXISTS
+                            (SELECT 1 FROM series s WHERE s.item_id=i.id))
+                           OR EXISTS (SELECT 1 FROM series_members sm JOIN items child
+                             ON child.id=sm.item_id WHERE sm.series_id=i.id AND child.kind='text')) AS has_text,
+                          ((i.kind!='text' AND NOT EXISTS
+                            (SELECT 1 FROM series s WHERE s.item_id=i.id))
+                           OR EXISTS (SELECT 1 FROM series_members sm JOIN items child
+                             ON child.id=sm.item_id WHERE sm.series_id=i.id AND child.kind='file')) AS has_media,
                           COALESCE(d.taken,d.exif,d.video,d.file_date,
                             to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD')) AS date
                    FROM items i {ITEM_DATES}
                    WHERE id=%s AND i.trashed_at IS NULL AND (classification != 'nsfw' OR %s)
+                     AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
                      AND (NOT %s OR classification='nsfw')""",
                 (item_id, include_nsfw, nsfw_only),
             )
@@ -2902,6 +3547,7 @@ class Store:
                     JOIN items i ON i.id=other.item_id
                     WHERE other.tag_id=t.id AND other.item_id<>%s AND i.trashed_at IS NULL
                       AND (i.classification != 'nsfw' OR %s)
+                      AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
                       AND (NOT %s OR i.classification='nsfw')) AS other_count
                    FROM tags t JOIN item_tags it ON it.tag_id=t.id
                    WHERE it.item_id=%s ORDER BY t.name""",
@@ -2946,6 +3592,17 @@ class Store:
                         name = entry.get("name")
                         if isinstance(name, str):
                             name = normalize_tag(name)
+                            resolved, problem = await self._resolve_tag(
+                                conn,
+                                item_id,
+                                name,
+                                "user",
+                                record_conflicts=False,
+                            )
+                            if problem == "blocked":
+                                continue
+                            if resolved:
+                                name = resolved
                         if (
                             isinstance(name, str)
                             and name != "nsfw"
@@ -3048,6 +3705,9 @@ class Store:
             "id": str(item["id"]),
             "name": item["name"],
             "kind": item["kind"],
+            "is_series": item["is_series"],
+            "has_text": item["has_text"],
+            "has_media": item["has_media"],
             "content": (item["content"] or "")[:4000],
             "content_truncated": len(item["content"] or "") > 4000,
             "sha256": item["sha256"],
@@ -3066,28 +3726,351 @@ class Store:
             "location": location,
         }
 
+    async def portal_text_read(self, item_id, page=None, offset=0, include_nsfw=False):
+        item_id = uuid.UUID(item_id)
+        if (
+            (page is not None and (type(page) is not int or page < 0))
+            or type(offset) is not int
+            or offset < 0
+            or type(include_nsfw) is not bool
+        ):
+            raise ValueError("Invalid text request")
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT coalesce(d.title,i.name) AS name,i.content,coalesce(d.author,'') AS author,
+                          coalesce(d.publish_date,'') AS publish_date,
+                          coalesce(d.description,'') AS description,
+                          EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id) AS is_series,
+                          (SELECT count(*) FROM text_pages p WHERE p.item_id=i.id) AS pages
+                   FROM items i LEFT JOIN text_documents d ON d.item_id=i.id
+                   WHERE i.id=%s AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL
+                     AND (i.kind='text' OR EXISTS (
+                       SELECT 1 FROM series_members sm JOIN items child ON child.id=sm.item_id
+                       WHERE sm.series_id=i.id AND child.kind='text'))
+                     AND (i.classification!='nsfw' OR %s)
+                     AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   FOR SHARE OF i""",
+                (item_id, include_nsfw),
+            )
+            item = await cursor.fetchone()
+            if not item:
+                return {"found": False}
+            cursor = await conn.execute(
+                "SELECT revision FROM text_documents WHERE item_id=%s", (item_id,)
+            )
+            revision = await cursor.fetchone()
+            if item["is_series"]:
+                cursor = await conn.execute(
+                    """SELECT coalesce(p.content,child.content,'') AS content
+                       FROM series_members sm JOIN items child ON child.id=sm.item_id
+                       LEFT JOIN text_pages p ON p.item_id=child.id
+                       WHERE sm.series_id=%s AND child.kind='text'
+                       ORDER BY sm.position,p.ordinal""",
+                    (item_id,),
+                )
+                pages = await cursor.fetchall()
+                count = len(pages)
+                if not count or (page is not None and page >= count):
+                    return {"found": False}
+                text = (
+                    "\n\n* * *\n\n".join(entry["content"] for entry in pages)
+                    if page is None
+                    else pages[page]["content"]
+                )
+            elif page is not None and page >= (item["pages"] or 1):
+                return {"found": False}
+            elif page is not None and item["pages"]:
+                count = item["pages"]
+                cursor = await conn.execute(
+                    "SELECT content FROM text_pages WHERE item_id=%s AND ordinal=%s",
+                    (item_id, page),
+                )
+                row = await cursor.fetchone()
+                if not row:
+                    return {"found": False}
+                text = row["content"]
+            else:
+                count = item["pages"] or 1
+                text = item["content"] or ""
+            return {
+                "found": True,
+                "title": item["name"],
+                "author": item["author"],
+                "publish_date": item["publish_date"],
+                "description": item["description"],
+                "revision": revision["revision"] if revision else 0,
+                "pages": count,
+                "content": text[offset : offset + 131072],
+                "next_offset": offset + 131072 if len(text) > offset + 131072 else None,
+            }
+
+    async def portal_text_update(
+        self,
+        item_id,
+        item_title=None,
+        author_name=None,
+        publish_date=None,
+        description=None,
+        page=None,
+        text=None,
+        include_nsfw=False,
+        edit_start=None,
+        edit_delete=None,
+        revision=None,
+    ):
+        item_id = uuid.UUID(item_id)
+        fields = (
+            (item_title, 200),
+            (author_name, 200),
+            (publish_date, 64),
+            (description, 4096),
+        )
+        if (
+            type(include_nsfw) is not bool
+            or any(
+                value is not None
+                and (
+                    not isinstance(value, str) or len(value) > limit or "\x00" in value
+                )
+                for value, limit in fields
+            )
+            or (item_title is not None and not item_title.strip())
+            or (
+                text is not None
+                and (
+                    not isinstance(text, str)
+                    or "\x00" in text
+                    or len(text.encode("utf-8")) > 256 * 1024
+                )
+            )
+            or (text is not None and (type(page) is not int or page < 0))
+            or (
+                edit_start is not None
+                and (
+                    type(edit_start) is not int
+                    or edit_start < 0
+                    or type(edit_delete) is not int
+                    or edit_delete < 0
+                    or type(revision) is not int
+                    or revision < 0
+                    or text is None
+                )
+            )
+            or (
+                edit_start is None and (edit_delete is not None or revision is not None)
+            )
+        ):
+            raise ValueError("Invalid text update")
+        async with await self.connect() as conn:
+            await conn.execute(
+                "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
+                (item_id,),
+            )
+            cursor = await conn.execute(
+                """SELECT name,content,sha256,kind,
+                          EXISTS (SELECT 1 FROM series WHERE item_id=items.id) AS is_series
+                   FROM items WHERE id=%s
+                   AND (kind='text' OR EXISTS (
+                     SELECT 1 FROM series_members sm JOIN items child ON child.id=sm.item_id
+                     WHERE sm.series_id=items.id AND child.kind='text'))
+                   AND archived_at IS NOT NULL AND trashed_at IS NULL
+                   AND (classification!='nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=items.id)
+                   FOR UPDATE""",
+                (item_id, include_nsfw),
+            )
+            item = await cursor.fetchone()
+            if not item:
+                return {"found": False}
+            await conn.execute(
+                "INSERT INTO text_documents (item_id) VALUES (%s) ON CONFLICT DO NOTHING",
+                (item_id,),
+            )
+            if edit_start is not None:
+                cursor = await conn.execute(
+                    "SELECT revision FROM text_documents WHERE item_id=%s", (item_id,)
+                )
+                if (await cursor.fetchone())["revision"] != revision:
+                    return {"found": True, "conflict": True}
+            await conn.execute(
+                """UPDATE text_documents SET title=coalesce(%s,title),
+                   author=coalesce(%s,author),
+                   publish_date=coalesce(%s,publish_date),description=coalesce(%s,description)
+                   WHERE item_id=%s""",
+                (
+                    (
+                        item_title.strip()
+                        if item_title is not None and item["kind"] != "text"
+                        else None
+                    ),
+                    author_name,
+                    publish_date,
+                    description,
+                    item_id,
+                ),
+            )
+            if author_name and author_name.strip():
+                await self._add_tags(
+                    conn, item_id, [f"author_{author_name.strip()}"], "user"
+                )
+            await conn.execute(
+                "UPDATE items SET name=coalesce(%s,name) WHERE id=%s",
+                (
+                    (
+                        item_title.strip()
+                        if item_title is not None and item["kind"] == "text"
+                        else None
+                    ),
+                    item_id,
+                ),
+            )
+            if text is not None:
+                edited_id = item_id
+                edited_item = item
+                if item["is_series"]:
+                    cursor = await conn.execute(
+                        """SELECT child.id,coalesce(p.ordinal,0) AS ordinal
+                           FROM series_members sm JOIN items child ON child.id=sm.item_id
+                           LEFT JOIN text_pages p ON p.item_id=child.id
+                           WHERE sm.series_id=%s AND child.kind='text'
+                           ORDER BY sm.position,p.ordinal
+                           LIMIT 1 OFFSET %s""",
+                        (item_id, page),
+                    )
+                    selected = await cursor.fetchone()
+                    if not selected:
+                        raise ValueError("Text page not found")
+                    edited_id, page = selected["id"], selected["ordinal"]
+                    cursor = await conn.execute(
+                        "SELECT name,content,sha256 FROM items WHERE id=%s FOR UPDATE",
+                        (edited_id,),
+                    )
+                    edited_item = await cursor.fetchone()
+                    await conn.execute(
+                        "INSERT INTO text_documents (item_id) VALUES (%s) ON CONFLICT DO NOTHING",
+                        (edited_id,),
+                    )
+                cursor = await conn.execute(
+                    "SELECT count(*) AS n FROM text_pages WHERE item_id=%s",
+                    (edited_id,),
+                )
+                if not (await cursor.fetchone())["n"]:
+                    await conn.execute(
+                        "INSERT INTO text_pages (item_id,ordinal,content) VALUES (%s,0,%s)",
+                        (edited_id, edited_item["content"] or ""),
+                    )
+                if edit_start is not None:
+                    cursor = await conn.execute(
+                        "SELECT content FROM text_pages WHERE item_id=%s AND ordinal=%s",
+                        (edited_id, page),
+                    )
+                    current = await cursor.fetchone()
+                    if not current:
+                        raise ValueError("Text page not found")
+                    previous = current["content"]
+                    if edit_start > len(previous) or edit_start + edit_delete > len(
+                        previous
+                    ):
+                        raise ValueError("Invalid text edit range")
+                    text = (
+                        previous[:edit_start]
+                        + text
+                        + previous[edit_start + edit_delete :]
+                    )
+                cursor = await conn.execute(
+                    "UPDATE text_pages SET content=%s WHERE item_id=%s AND ordinal=%s RETURNING ordinal",
+                    (text, edited_id, page),
+                )
+                if not await cursor.fetchone():
+                    raise ValueError("Text page not found")
+                cursor = await conn.execute(
+                    "SELECT content FROM text_pages WHERE item_id=%s ORDER BY ordinal",
+                    (edited_id,),
+                )
+                content = "\n\n* * *\n\n".join(
+                    row["content"] for row in await cursor.fetchall()
+                )
+                try:
+                    await conn.execute(
+                        "SELECT to_tsvector('simple', %s)",
+                        (
+                            (
+                                edited_item["name"]
+                                if item["is_series"]
+                                else item_title or item["name"]
+                            )
+                            + " "
+                            + content,
+                        ),
+                    )
+                except psycopg.errors.ProgramLimitExceeded as error:
+                    raise ValueError(
+                        "Text exceeds the full-text search limit."
+                    ) from error
+                digest, size = await self.store_blob(
+                    conn, {"kind": "text", "content": content}
+                )
+                await conn.execute(
+                    "UPDATE items SET content=%s,sha256=%s,size_bytes=%s WHERE id=%s",
+                    (content, digest, size, edited_id),
+                )
+                await conn.execute(
+                    "UPDATE text_documents SET revision=revision+1 WHERE item_id=%s",
+                    (edited_id,),
+                )
+                if item["is_series"]:
+                    await self.series._bump_revision(conn, item_id)
+                if edited_item["sha256"] and edited_item["sha256"] != digest:
+                    await conn.execute(
+                        "INSERT INTO pending_blob_deletions VALUES (%s) ON CONFLICT DO NOTHING",
+                        (edited_item["sha256"],),
+                    )
+        if text is not None:
+            await self._delete_pending_blobs()
+        return {"found": True}
+
     async def portal_collections(
-        self, include_nsfw=False, nsfw_only=False, item_id=None
+        self, include_nsfw=False, nsfw_only=False, item_id=None, item_kind="media"
     ):
         if (
             type(include_nsfw) is not bool
             or type(nsfw_only) is not bool
             or (nsfw_only and not include_nsfw)
+            or item_kind not in ("media", "text")
         ):
             raise ValueError("Invalid collection filter")
         item_id = uuid.UUID(item_id) if item_id is not None else None
         async with await self.connect() as conn:
             cur = await conn.execute(
-                """SELECT c.id,c.name,count(i.id) AS item_count,
+                """SELECT c.id,c.name,count(DISTINCT i.id) AS item_count,
                    bool_or(i.id=%s::uuid) AS contains_item
                    FROM collections c
                    LEFT JOIN collection_items ci ON ci.collection_id=c.id
-                   LEFT JOIN items i ON i.id=ci.item_id
+                   LEFT JOIN series_members sm ON sm.item_id=ci.item_id
+                   LEFT JOIN items i ON i.id=coalesce(sm.series_id,ci.item_id)
                      AND i.trashed_at IS NULL
                      AND (i.classification!='nsfw' OR %s)
                      AND (NOT %s OR i.classification='nsfw')
+                     AND (
+                       (c.kind='text' AND (
+                         (i.kind='text' AND NOT EXISTS
+                           (SELECT 1 FROM series s WHERE s.item_id=i.id))
+                         OR EXISTS (SELECT 1 FROM series_members members
+                           JOIN items child ON child.id=members.item_id
+                           WHERE members.series_id=i.id AND child.kind='text')))
+                       OR (c.kind='media' AND (
+                         (i.kind!='text' AND NOT EXISTS
+                           (SELECT 1 FROM series s WHERE s.item_id=i.id))
+                         OR EXISTS (SELECT 1 FROM series_members members
+                           JOIN items child ON child.id=members.item_id
+                           WHERE members.series_id=i.id AND child.kind='file'))))
+                     AND NOT EXISTS (
+                       SELECT 1 FROM series_collection_overrides sco
+                       WHERE sco.series_id=i.id AND sco.collection_id=c.id
+                         AND NOT sco.included)
+                   WHERE c.kind=%s
                    GROUP BY c.id ORDER BY lower(c.name),c.id""",
-                (item_id, include_nsfw, nsfw_only),
+                (item_id, include_nsfw, nsfw_only, item_kind),
             )
             rows = await cur.fetchall()
         return {"collections": [{**row, "id": str(row["id"])} for row in rows]}
@@ -3113,6 +4096,7 @@ class Store:
                    FROM tags t JOIN item_tags it ON it.tag_id=t.id
                    JOIN items i ON i.id=it.item_id
                    WHERE i.trashed_at IS NULL AND (i.classification!='nsfw' OR %s)
+                     AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
                      AND (NOT %s OR i.classification='nsfw')
                    GROUP BY t.id ORDER BY {order} LIMIT 101 OFFSET %s""",
                 (include_nsfw, nsfw_only, offset),
@@ -3120,35 +4104,85 @@ class Store:
             rows = await cur.fetchall()
         return {"tags": rows[:100], "more": len(rows) > 100}
 
-    async def portal_collection_create(self, name):
+    async def portal_collection_create(self, name, item_kind="media"):
         if (
             not isinstance(name, str)
             or not 1 <= len(name.strip()) <= 100
             or not name.strip().isprintable()
+            or item_kind not in ("media", "text")
         ):
             raise ValueError("Invalid collection name")
         collection_id = uuid.uuid4()
         async with await self.connect() as conn:
             await conn.execute(
-                "INSERT INTO collections (id,name) VALUES (%s,%s)",
-                (collection_id, name.strip()),
+                "INSERT INTO collections (id,name,kind) VALUES (%s,%s,%s)",
+                (collection_id, name.strip(), item_kind),
             )
         return {"id": str(collection_id)}
 
+    async def portal_collection_dissolve(
+        self, collection_id, confirmed=False, item_kind="media"
+    ):
+        collection_id = uuid.UUID(collection_id)
+        if (
+            type(confirmed) is not bool
+            or not confirmed
+            or item_kind not in ("media", "text")
+        ):
+            raise ValueError("Confirm collection dissolution.")
+        async with await self.connect() as conn:
+            cur = await conn.execute(
+                "DELETE FROM collections WHERE id=%s AND kind=%s RETURNING id",
+                (collection_id, item_kind),
+            )
+            return {"found": await cur.fetchone() is not None}
+
     async def portal_collection_change(
-        self, collection_id, item_id, add, include_nsfw=False
+        self, collection_id, item_id, add, include_nsfw=False, item_kind=None
     ):
         collection_id, item_id = uuid.UUID(collection_id), uuid.UUID(item_id)
-        if type(add) is not bool or type(include_nsfw) is not bool:
+        if (
+            type(add) is not bool
+            or type(include_nsfw) is not bool
+            or item_kind not in (None, "media", "text")
+        ):
             raise ValueError("Invalid collection change")
         async with await self.connect() as conn:
             cur = await conn.execute(
-                """SELECT c.id FROM collections c JOIN items i ON i.id=%s
-                   WHERE c.id=%s AND i.trashed_at IS NULL AND (i.classification!='nsfw' OR %s)""",
-                (item_id, collection_id, include_nsfw),
+                """SELECT kind,
+                   EXISTS (SELECT 1 FROM series_members sm JOIN items child ON child.id=sm.item_id
+                           WHERE sm.series_id=i.id AND child.kind='text') AS has_text,
+                   EXISTS (SELECT 1 FROM series_members sm JOIN items child ON child.id=sm.item_id
+                           WHERE sm.series_id=i.id AND child.kind='file') AS has_media,
+                   EXISTS (SELECT 1 FROM series WHERE item_id=i.id) AS is_series
+                   FROM items i WHERE id=%s AND trashed_at IS NULL
+                   AND (classification!='nsfw' OR %s)
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   FOR UPDATE""",
+                (item_id, include_nsfw),
             )
-            if not await cur.fetchone():
+            item = await cur.fetchone()
+            if not item:
                 return {"found": False}
+            actual_kind = item_kind or ("text" if item["kind"] == "text" else "media")
+            allowed = (
+                (item["has_text"] if actual_kind == "text" else item["has_media"])
+                if item["is_series"]
+                else actual_kind == ("text" if item["kind"] == "text" else "media")
+            )
+            cur = await conn.execute(
+                "SELECT id FROM collections WHERE id=%s AND kind=%s FOR KEY SHARE",
+                (collection_id, actual_kind),
+            )
+            if not allowed or not await cur.fetchone():
+                return {"found": False}
+            if item["is_series"]:
+                await conn.execute(
+                    """INSERT INTO series_collection_overrides(series_id,collection_id,included)
+                       VALUES (%s,%s,%s) ON CONFLICT (series_id,collection_id)
+                       DO UPDATE SET included=EXCLUDED.included""",
+                    (item_id, collection_id, add),
+                )
             if add:
                 await conn.execute(
                     """INSERT INTO collection_items (collection_id,item_id) VALUES (%s,%s)
@@ -3168,12 +4202,22 @@ class Store:
             raise ValueError("Invalid portal filter")
         async with await self.connect() as conn:
             cur = await conn.execute(
-                """SELECT name, kind, sha256, archived_at FROM items i
-                WHERE id=%s AND (trashed_at IS NOT NULL)=%s
-                  AND (classification != 'nsfw' OR %s)
+                """SELECT coalesce(cover.name,i.name) AS name, coalesce(cover.kind,i.kind) AS kind,
+                          coalesce(cover.sha256,i.sha256) AS sha256,
+                          coalesce(cover.archived_at,i.archived_at) AS archived_at
+                FROM items i LEFT JOIN LATERAL (
+                    SELECT child.name,child.kind,child.sha256,child.archived_at FROM series_members sm
+                    JOIN items child ON child.id=sm.item_id
+                    WHERE sm.series_id=i.id ORDER BY sm.position LIMIT 1
+                ) cover ON true
+                WHERE i.id=%s AND (i.trashed_at IS NOT NULL)=%s
+                  AND (i.classification != 'nsfw' OR %s)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM series_members sm JOIN items parent ON parent.id=sm.series_id
+                    WHERE sm.item_id=i.id AND parent.classification='nsfw' AND NOT %s)
                   AND NOT EXISTS (SELECT 1 FROM trash_purge_items p
                     WHERE p.item_id=i.id AND p.trashed_at=i.trashed_at)""",
-                (item_id, trash, include_nsfw),
+                (item_id, trash, include_nsfw, include_nsfw),
             )
             item = await cur.fetchone()
         if not item:
@@ -3199,20 +4243,27 @@ class Store:
                           (SELECT m.value->'photoTakenTime'->>'timestamp'
                            FROM metadata m WHERE m.item_id=i.id AND m.namespace='google_photos'
                            LIMIT 1) AS taken
-                   FROM items i JOIN image_fingerprints f ON f.item_id=i.id
-                   WHERE i.id=%s AND i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)""",
+                   FROM items i
+                   JOIN image_fingerprints f ON f.item_id=coalesce(
+                     (SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id
+                      ORDER BY sm.position LIMIT 1), i.id)
+                   WHERE i.id=%s AND i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
+                     AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)""",
                 (item_id, include_nsfw),
             )
             target = await cur.fetchone()
             if not target:
                 return {"found": False, "items": []}
             cur = await conn.execute(
-                """SELECT i.id, i.name, f.dhash,
+                """SELECT display.id, display.name, f.dhash,
                           (SELECT m.value->'photoTakenTime'->>'timestamp'
                            FROM metadata m WHERE m.item_id=i.id AND m.namespace='google_photos'
                            LIMIT 1) AS taken
                    FROM image_fingerprints f JOIN items i ON i.id=f.item_id
-                   WHERE i.id != %s AND i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
+                   LEFT JOIN series_members sm ON sm.item_id=i.id
+                   JOIN items display ON display.id=coalesce(sm.series_id,i.id)
+                   WHERE display.id != %s AND i.trashed_at IS NULL AND display.trashed_at IS NULL
+                     AND (display.classification != 'nsfw' OR %s)
                      AND (substr(f.dhash,1,16)=substr(%s,1,16)
                        OR substr(f.dhash,17,16)=substr(%s,17,16)
                        OR substr(f.dhash,33,16)=substr(%s,33,16)
@@ -3248,7 +4299,10 @@ class Store:
                     }
                 )
         matches.sort(key=lambda row: (row["distance"], not row["near_time"], row["id"]))
-        return {"found": True, "items": matches[:10]}
+        unique = {}
+        for match in matches:
+            unique.setdefault(match["id"], match)
+        return {"found": True, "items": list(unique.values())[:10]}
 
     async def job_status(self, job_id):
         try:
@@ -3273,7 +4327,8 @@ class Store:
         async with await self.connect() as conn:
             cur = await conn.execute(
                 """UPDATE ingest_jobs SET status='queued', error=NULL, updated_at=now()
-                   WHERE id=%s AND kind='url' AND status='failed' RETURNING id""",
+                   WHERE id=%s AND kind IN ('url','story','story_text')
+                     AND status='failed' RETURNING id""",
                 (job_id,),
             )
             return {"found": bool(await cur.fetchone())}

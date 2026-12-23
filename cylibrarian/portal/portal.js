@@ -4,6 +4,8 @@ const $ = (id) => document.getElementById(id);
 let offset = 0;
 let reviewSeen = [];
 let faceSeen = [];
+let faceOffset = 0;
+let faceRequest = 0;
 let progressTimer = null;
 let lastProgress = null;
 let passwordBypass = false;
@@ -19,14 +21,23 @@ let browseBusy = false;
 let trashOffset = 0;
 let trashRequest = 0;
 let contributorSelection = ["Serena"];
+const contributorSelections = {media: contributorSelection, text: []};
 let inboxSignature = null;
 let messageTimer = null;
+let libraryKind = "media";
+let textRequest = 0;
 
 function message(text) {
   clearTimeout(messageTimer);
   $("message").textContent = text;
   $("message").hidden = !text;
   if (text) messageTimer = setTimeout(() => { $("message").hidden = true; }, 7000);
+}
+function tagProblemMessage(result) {
+  const problems = [];
+  if (result.blocked?.length) problems.push(`Blocked tags: ${result.blocked.join(", ")}.`);
+  if (result.ambiguous?.length) problems.push(`Choose an existing spelling in Review: ${result.ambiguous.join(", ")}.`);
+  return problems.join(" ");
 }
 function node(tag, text) {
   const result = document.createElement(tag);
@@ -47,11 +58,13 @@ async function run(action) {
   }
 }
 function showLogin() {
+  textRequest++;
   clearInterval(progressTimer);
   progressTimer = null;
   lastProgress = null;
   $("app").hidden = true;
   $("logout").hidden = true;
+  $("nsfw-control").hidden = true;
   $("login").hidden = false;
   $("results").replaceChildren();
   browseSelected.clear();
@@ -63,6 +76,8 @@ function showLogin() {
   pendingSelected.clear();
   pendingRequest++;
   $("face").replaceChildren();
+  faceRequest++;
+  $("face-results").replaceChildren();
   $("status").textContent = "";
   $("archive-stats").textContent = "";
   $("analysis-eta").textContent = "";
@@ -106,7 +121,12 @@ function videoType(name) {
   return ["mp4", "m4v", "mov", "webm", "mkv", "avi", "mpg", "mpeg", "3gp", "mts", "m2ts", "wmv"].includes(name.toLowerCase().split(".").pop());
 }
 function panel(name) {
-  for (const id of ["browse", "item-page", "tag-page", "reviews", "pending-review", "faces", "ingest", "trash"]) $(id).hidden = id !== name;
+  if (name !== "item-page") textRequest++;
+  for (const id of ["browse", "item-page", "tag-page", "reviews", "pending-review", "faces", "face-gallery", "ingest", "trash"]) $(id).hidden = id !== name;
+  document.querySelectorAll("[data-panel]").forEach((entry) => {
+    if (entry.dataset.panel === name || (name === "item-page" && entry.dataset.panel === "browse")) entry.setAttribute("aria-current", "page");
+    else entry.removeAttribute("aria-current");
+  });
 }
 document.querySelectorAll("[data-panel]").forEach((entry) => {
   entry.addEventListener("click", () => {
@@ -116,6 +136,7 @@ document.querySelectorAll("[data-panel]").forEach((entry) => {
     if (entry.dataset.panel === "tag-page") run(loadTags);
     if (entry.dataset.panel === "trash") run(loadTrash);
     if (entry.dataset.panel === "pending-review") run(loadPending);
+    if (entry.dataset.panel === "face-gallery") run(loadFaceGallery);
   });
 });
 $("login-form").addEventListener("submit", (event) => {
@@ -130,6 +151,7 @@ $("login-form").addEventListener("submit", (event) => {
 async function startApp(showLogout) {
   $("login").hidden = true;
   $("logout").hidden = !showLogout;
+  $("nsfw-control").hidden = false;
   $("app").hidden = false;
   if (new URLSearchParams(location.search).get("nsfw") === "1") $("nsfw").checked = true;
   await browse();
@@ -177,8 +199,10 @@ $("back-to-browse").addEventListener("click", () => run(async () => {
   await browse();
 }));
 $("nsfw").addEventListener("change", () => run(async () => {
+  textRequest++;
   const tagsOpen = !$("tag-page").hidden;
   const pendingOpen = !$("pending-review").hidden;
+  const facesOpen = !$("face-gallery").hidden;
   offset = 0;
   tagOffset = 0;
   pendingOffset = 0;
@@ -188,14 +212,18 @@ $("nsfw").addEventListener("change", () => run(async () => {
   pendingCount();
   reviewSeen = [];
   faceSeen = [];
+  faceOffset = 0;
+  faceRequest++;
+  $("face-results").replaceChildren();
   $("detail").replaceChildren();
   $("review").replaceChildren();
   $("face").replaceChildren();
   await browse();
   history.pushState({}, "", browsePath());
-  panel(tagsOpen ? "tag-page" : pendingOpen ? "pending-review" : "browse");
+  panel(tagsOpen ? "tag-page" : pendingOpen ? "pending-review" : facesOpen ? "face-gallery" : "browse");
   if (tagsOpen) await loadTags();
   if (pendingOpen) await loadPending();
+  if (facesOpen) await loadFaceGallery();
 }));
 function pendingCount() {
   $("pending-count").textContent = `${pendingSelected.size} selected on this page.`;
@@ -258,7 +286,7 @@ $("pending-trash-selected").addEventListener("click", () => run(async () => {
   });
   await loadPending();
   await status();
-  message(`Moved ${result.moved} to Trash; ${result.skipped} no longer eligible or currently busy.`);
+  message(`Moved ${result.moved} to Trash; ${result.skipped} skipped.${result.blocked_by_collection ? ` ${result.blocked_by_collection} belong to collections; dissolve them first.` : " Skipped items may be ineligible or busy."}`);
 }));
 $("pending-previous").addEventListener("click", () => run(async () => { pendingOffset = Math.max(0, pendingOffset - 30); await loadPending(); }));
 $("pending-next").addEventListener("click", () => run(async () => { pendingOffset += 30; await loadPending(); }));
@@ -305,10 +333,11 @@ function browseCount() {
 async function browse(preserveSelection = false) {
   const request = ++browseRequest;
   if (!preserveSelection) browseSelected.clear();
-  $("results").replaceChildren(node("p", "Loading images."));
+  $("results").replaceChildren(node("p", libraryKind === "text" ? "Loading texts." : "Loading images."));
+  $("media-actions").hidden = libraryKind === "text";
   browseCount();
   const [collections, contributors] = await Promise.all([
-    api("collections", {include_nsfw: includeNsfw(), nsfw_only: includeNsfw()}),
+    api("collections", {include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), item_kind: libraryKind}),
     api("contributors", {include_nsfw: includeNsfw(), nsfw_only: includeNsfw()})
   ]);
   if (request !== browseRequest) return;
@@ -322,6 +351,7 @@ async function browse(preserveSelection = false) {
     checkbox.addEventListener("change", () => {
       contributorSelection = contributorSelection.filter((selected) => selected.toLowerCase() !== name.toLowerCase());
       if (checkbox.checked) contributorSelection.push(name);
+      contributorSelections[libraryKind] = contributorSelection;
       offset = 0;
       run(() => browse());
     });
@@ -337,8 +367,9 @@ async function browse(preserveSelection = false) {
     $("browse-collection").append(new Option(collection.name, collection.id));
   }
   $("collection-filter").value = selection;
+  $("collection-dissolve").disabled = !$("collection-filter").value;
   $("browse-collection").value = bulkCollection || "";
-  const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), collection_id: selection || null, tag: activeTag, exclude_item: excludedItem, contributors: contributorSelection});
+  const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), collection_id: selection || null, tag: activeTag, exclude_item: excludedItem, contributors: contributorSelection, item_kind: libraryKind});
   if (request !== browseRequest) return;
   const lastOffset = Math.max(0, (Math.ceil(data.total / 30) - 1) * 30);
   if (offset > lastOffset) { offset = lastOffset; await browse(preserveSelection); return; }
@@ -356,21 +387,32 @@ async function browse(preserveSelection = false) {
   target.replaceChildren();
   if (!data.items.length) target.append(node("p", "No items found."));
   const grid = node("div");
-  grid.className = "grid";
+  grid.className = libraryKind === "text" ? "text-list" : "grid";
   if (data.items.length) target.append(grid);
   const visibleImages = new Set();
   for (const item of data.items) {
+    if (libraryKind === "text") {
+      const row = node("article");
+      row.className = "text-row";
+      row.append(button(item.text_title || item.name, () => openItem(item.id)));
+      if (item.is_series) row.append(node("span", "Series"));
+      row.append(node("span", [item.author || "Unknown author", item.publish_date || ""].filter(Boolean).join(" · ")));
+      grid.append(row);
+      continue;
+    }
     const card = node("article");
     card.className = "item";
     const open = button("", () => openItem(item.id));
+    const coverName = item.cover_name || item.name;
+    const coverKind = item.cover_kind || item.kind;
     open.setAttribute("aria-label", `${item.name}${item.analysis_status === "queued" ? " — classification pending" : ""}`);
-    if (item.kind === "file" && item.archived_at && (imageType(item.name) || videoType(item.name))) {
+    if (coverKind === "file" && item.archived_at && (imageType(coverName) || videoType(coverName))) {
       const image = node("img");
-      image.alt = item.name;
+      image.alt = coverName;
       image.loading = "lazy";
       image.src = mediaUrl(item.id, true);
       open.append(image);
-      if (item.kind === "file" && videoType(item.name)) {
+      if (videoType(coverName)) {
         open.classList.add("video-thumbnail");
         const play = node("span", "\u25b6");
         play.className = "play-icon";
@@ -378,9 +420,16 @@ async function browse(preserveSelection = false) {
         open.setAttribute("aria-label", `Play video: ${item.name}`);
         open.append(play);
       }
-    } else open.textContent = item.kind === "file" ? "Open file" : item.name;
+    } else open.textContent = item.is_series ? item.name : item.kind === "file" ? "Open file" : item.name;
+    if (item.is_series) {
+      const badge = node("span");
+      badge.className = "series-badge";
+      badge.setAttribute("role", "img");
+      badge.setAttribute("aria-label", "Series");
+      open.append(badge);
+    }
     card.append(open);
-    if (item.kind === "file" && item.archived_at && imageType(item.name)) {
+    if (coverKind === "file" && item.archived_at && imageType(coverName)) {
       visibleImages.add(item.id);
       const label = node("label");
       label.className = "browse-choice";
@@ -443,6 +492,9 @@ async function browseApply(path, payload, verb) {
   const request = browseRequest;
   const includeNsfwValue = includeNsfw();
   let confirmed = 0;
+  let tagProblems = 0;
+  let blockedCollections = 0;
+  let blockedSeries = 0;
   let error = null;
   browseBusy = true;
   browseCount();
@@ -451,8 +503,11 @@ async function browseApply(path, payload, verb) {
       if (request !== browseRequest) break;
       try {
         const result = await api(path, {item_id, include_nsfw: includeNsfwValue, ...payload});
-        if (result.found) {
+        if (result.blocked_by_collection) blockedCollections++;
+        else if (result.blocked_by_series) blockedSeries++;
+        else if (result.found) {
           confirmed++;
+          if (tagProblemMessage(result)) tagProblems++;
           if (path === "item-trash") browseSelected.delete(item_id);
         }
       } catch (failure) {
@@ -466,7 +521,7 @@ async function browseApply(path, payload, verb) {
       catch (failure) { error = failure; if (failure.status === 401) showLogin(); }
     }
     const remaining = ids.length - confirmed;
-    message(`${verb} ${confirmed} image${confirmed === 1 ? "" : "s"}.${remaining ? ` ${remaining} not confirmed; check before retrying.` : ""}${error ? ` ${error.message}` : ""}`);
+    message(`${verb} ${confirmed} image${confirmed === 1 ? "" : "s"}.${tagProblems ? ` ${tagProblems} had blocked tags or require spelling review.` : ""}${blockedCollections ? ` ${blockedCollections} belong to collections; dissolve them first.` : ""}${blockedSeries ? ` ${blockedSeries} belong to series; dissolve them first.` : ""}${remaining ? ` ${remaining} not confirmed; check before retrying.` : ""}${error ? ` ${error.message}` : ""}`);
   } finally {
     browseBusy = false;
     browseCount();
@@ -481,7 +536,7 @@ $("browse-tag-form").addEventListener("submit", (event) => {
 $("browse-collection-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const collection = $("browse-collection").value;
-  if (collection) run(() => browseApply("collection-change", {collection_id: collection, add: true}, "Added"));
+  if (collection) run(() => browseApply("collection-change", {collection_id: collection, add: true, item_kind: libraryKind}, "Added"));
 });
 $("browse-trash-selected").addEventListener("click", () => {
   if (!browseSelected.size || !window.confirm(`Move ${browseSelected.size} selected images to Trash?`)) return;
@@ -503,37 +558,309 @@ function browsePages(current, last) {
   return result;
 }
 $("collection-filter").addEventListener("change", () => run(async () => { offset = 0; await browse(); }));
+$("collection-dissolve").addEventListener("click", () => run(async () => {
+  const collection_id = $("collection-filter").value;
+  if (!collection_id || !window.confirm("Dissolve this collection and remove all memberships, including hidden items? The items themselves will remain.")) return;
+  const result = await api("collection-dissolve", {collection_id, confirmed: true, item_kind: libraryKind});
+  if (!result.found) throw new Error("Collection not found.");
+  $("collection-filter").value = "";
+  offset = 0;
+  await browse();
+  message("Collection dissolved. Items remain in the archive.");
+}));
+$("mode-media").addEventListener("click", () => run(() => setLibraryKind("media")));
+$("mode-text").addEventListener("click", () => run(() => setLibraryKind("text")));
+async function setLibraryKind(kind) {
+  contributorSelections[libraryKind] = contributorSelection;
+  libraryKind = kind;
+  contributorSelection = contributorSelections[kind];
+  textRequest++;
+  $("mode-media").setAttribute("aria-pressed", String(kind === "media"));
+  $("mode-text").setAttribute("aria-pressed", String(kind === "text"));
+  $("collection-filter").value = "";
+  activeTag = "";
+  excludedItem = null;
+  offset = 0;
+  history.pushState({}, "", browsePath());
+  panel("browse");
+  await browse();
+}
 $("collection-create").addEventListener("submit", (event) => {
   event.preventDefault();
   run(async () => {
-    await api("collection-create", {name: $("collection-name").value});
+    await api("collection-create", {name: $("collection-name").value, item_kind: libraryKind});
     $("collection-name").value = "";
     await browse();
   });
 });
 $("contributors-all").addEventListener("click", () => {
   contributorSelection = [];
+  contributorSelections[libraryKind] = contributorSelection;
   offset = 0;
   run(() => browse());
 });
 $("previous").addEventListener("click", () => run(async () => { offset = Math.max(0, offset - 30); await browse(); }));
 $("next").addEventListener("click", () => run(async () => { offset += 30; await browse(); }));
-async function showItem(id) {
+async function textOptions(id, target, request) {
+  const details = await api("text-read", {item_id: id, page: 0, include_nsfw: includeNsfw()});
+  if (request !== textRequest || !details.found) return;
+  const section = node("section");
+  section.append(node("h3", "Text"));
+  const form = node("form");
+  for (const [labelText, key, value, max] of [
+    ["Title", "item_title", details.title, 200],
+    ["Author", "author_name", details.author, 200],
+    ["Publication date", "publish_date", details.publish_date, 64],
+    ["Description", "description", details.description, 4096]
+  ]) {
+    const label = node("label", labelText);
+    const field = node("input");
+    field.name = key;
+    field.value = value || "";
+    field.maxLength = max;
+    if (key === "item_title") field.required = true;
+    label.append(field);
+    form.append(label);
+  }
+  const save = node("button", "Save metadata");
+  save.type = "submit";
+  form.append(save);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    run(async () => {
+      const values = Object.fromEntries(new FormData(form));
+      const result = await api("text-update", {item_id: id, include_nsfw: includeNsfw(), ...values});
+      if (!result.found) throw new Error("Text not found.");
+      await showItem(id);
+      message("Metadata saved.");
+    });
+  });
+  section.append(form);
+  const pages = node("nav");
+  pages.setAttribute("aria-label", "Reading options");
+  if (details.pages > 1) pages.append(button("Read whole text", () => showTextReader(id, null)));
+  for (let page = 0; page < details.pages; page++) {
+    pages.append(button(details.pages === 1 ? "Read text" : `Page ${page + 1}`, () => showTextReader(id, page)));
+  }
+  section.append(pages);
+  target.append(section);
+}
+async function showTextReader(id, page) {
+  const request = ++textRequest;
+  const nsfw = includeNsfw();
+  const target = $("detail");
+  target.replaceChildren(node("p", "Loading text."));
+  let offset = 0;
+  let content = "";
+  let details;
+  let revision = null;
+  do {
+    details = await api("text-read", {item_id: id, page, offset, include_nsfw: nsfw});
+    if (request !== textRequest || nsfw !== includeNsfw()) return;
+    if (!details.found) { target.replaceChildren(node("p", "Text not found.")); return; }
+    if (revision !== null && revision !== details.revision) {
+      target.replaceChildren(node("p", "Text changed while loading. Open it again."));
+      return;
+    }
+    revision = details.revision;
+    content += details.content;
+    offset = details.next_offset;
+  } while (offset !== null);
+  target.replaceChildren();
+  const controls = node("nav");
+  controls.append(button("Back to text", () => showItem(id)));
+  if (page !== null && page > 0) controls.append(button("Previous page", () => showTextReader(id, page - 1)));
+  if (page !== null && page + 1 < details.pages) controls.append(button("Next page", () => showTextReader(id, page + 1)));
+  const reader = node("article");
+  reader.className = "reader";
+  let light = localStorage.getItem("canalave-reader-theme") === "light";
+  function applyTheme() { reader.classList.toggle("reader-light", light); }
+  controls.append(button("Toggle light/dark", async () => {
+    light = !light;
+    localStorage.setItem("canalave-reader-theme", light ? "light" : "dark");
+    applyTheme();
+  }));
+  target.append(controls, reader);
+  reader.append(node("h2", details.title));
+  if (details.author) reader.append(node("p", details.author));
+  const body = node("div", content);
+  body.className = "reader-body";
+  reader.append(body);
+  applyTheme();
+  if (page !== null) {
+    const edit = button("Edit page", async () => {
+      edit.disabled = true;
+      const editor = node("textarea");
+      editor.className = "reader-editor";
+      editor.value = content;
+      body.replaceWith(editor);
+      const save = button("Save page", async () => {
+        const before = Array.from(content);
+        const after = Array.from(editor.value);
+        let start = 0, end = 0;
+        while (start < before.length && start < after.length && before[start] === after[start]) start++;
+        while (end < before.length - start && end < after.length - start &&
+               before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
+        const change = after.slice(start, after.length - end).join("");
+        if (new TextEncoder().encode(change).length > 256 * 1024) throw new Error("This edit is too large; save it in smaller changes.");
+        const result = await api("text-update", {item_id: id, page, text: change, edit_start: start, edit_delete: before.length - start - end, revision, include_nsfw: includeNsfw()});
+        if (!result.found) throw new Error("Text not found.");
+        if (result.conflict) throw new Error("Text changed elsewhere. Reopen it before editing.");
+        await showTextReader(id, page);
+        message("Page saved.");
+      });
+      controls.append(save);
+    });
+    controls.append(edit);
+  }
+}
+async function chooseSeries(itemId) {
+  const dialog = node("dialog");
+  dialog.setAttribute("aria-label", "Choose a series");
+  const content = node("div");
+  dialog.append(node("h2", "Add to series"), content, button("Cancel", async () => dialog.close()));
+  document.body.append(dialog);
+  dialog.addEventListener("close", () => dialog.remove(), {once: true});
+  let page = 0;
+  async function load() {
+    content.replaceChildren(node("p", "Loading series."));
+    const data = await api("series-list", {offset: page, include_nsfw: includeNsfw()});
+    content.replaceChildren();
+    if (!data.items.length) content.append(node("p", "No editable series found."));
+    const grid = node("div");
+    grid.className = "grid";
+    for (const series of data.items) {
+      const card = node("article");
+      card.className = "item";
+      const select = button("", async () => {
+        const result = await api("series-add", {series_id: series.id, item_id: itemId, include_nsfw: includeNsfw()});
+        if (!result.found) throw new Error("The item or series is no longer available.");
+        dialog.close();
+        await openItem(series.id);
+      });
+      select.setAttribute("aria-label", `Add to ${series.name}`);
+      if (series.cover_kind === "file" && (imageType(series.cover_name) || videoType(series.cover_name))) {
+        const image = node("img");
+        image.alt = series.name;
+        image.loading = "lazy";
+        image.src = mediaUrl(series.id, true);
+        select.append(image);
+      } else select.textContent = series.name;
+      card.append(select);
+      grid.append(card);
+    }
+    content.append(grid);
+    const navigation = node("div");
+    navigation.className = "row";
+    if (page) navigation.append(button("Previous", async () => { page -= 30; await load(); }));
+    if (data.more) navigation.append(button("Next", async () => { page += 30; await load(); }));
+    content.append(navigation);
+  }
+  dialog.showModal();
+  await load();
+}
+
+async function showItem(id, pageIndex = 0) {
+  const request = ++textRequest;
   panel("item-page");
   const item = await api("item", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
+  if (request !== textRequest) return;
   const target = $("detail");
   const tagsOpen = target.dataset.itemId === id ? target.querySelector(".tag-section")?.open : true;
   target.replaceChildren();
   target.dataset.itemId = id;
   if (!item.found) { target.append(node("p", "Item not found.")); return; }
+  item.has_text ??= item.kind === "text";
+  item.has_media ??= item.kind !== "text";
+  const itemLibrary = (libraryKind === "text" ? item.has_text : item.has_media)
+    ? libraryKind : item.has_text ? "text" : "media";
+  if (libraryKind !== itemLibrary) {
+    contributorSelections[libraryKind] = contributorSelection;
+    libraryKind = itemLibrary;
+    contributorSelection = contributorSelections[itemLibrary];
+    $("collection-filter").value = "";
+  }
+  $("mode-media").setAttribute("aria-pressed", String(libraryKind === "media"));
+  $("mode-text").setAttribute("aria-pressed", String(libraryKind === "text"));
   const identity = node("details");
   identity.append(node("summary", "Metadata"), node("p", item.name), node("code", item.id));
   if (item.date) identity.append(node("p", `Date: ${item.date}`));
   if (item.contributors?.length) identity.append(node("p", `From: ${item.contributors.join(", ")}`));
   target.append(identity);
-  if (item.kind === "file") {
+  let series = null;
+  let seriesPage = null;
+  if (item.is_series) {
+    series = await api("series-get", {series_id: id, include_nsfw: includeNsfw()});
+    if (request !== textRequest) return;
+    if (!series.found || !series.pages.length) throw new Error("Series is no longer available.");
+    pageIndex = Math.max(0, Math.min(pageIndex, series.pages.length - 1));
+    seriesPage = series.pages[pageIndex];
+    const section = node("section");
+    section.className = "series-controls";
+    section.append(node("h3", `Series · Page ${pageIndex + 1} of ${series.pages.length}`));
+    const navigation = node("div");
+    navigation.className = "row";
+    const previous = button("Previous page", () => showItem(id, pageIndex - 1));
+    previous.disabled = pageIndex === 0;
+    const next = button("Next page", () => showItem(id, pageIndex + 1));
+    next.disabled = pageIndex === series.pages.length - 1;
+    navigation.append(previous, next);
+    section.append(navigation);
+    if (series.complete) {
+      section.append(node("p", "Series complete."));
+      section.append(button("Edit series", async () => {
+        await api("series-complete", {series_id: id, complete: false, include_nsfw: includeNsfw()});
+        await showItem(id, pageIndex);
+      }));
+    } else {
+      const edit = node("div");
+      edit.className = "row";
+      for (const [label, direction] of [["Move earlier", -1], ["Move later", 1]]) {
+        const move = button(label, async () => {
+          const ids = series.pages.map((page) => page.id);
+          [ids[pageIndex], ids[pageIndex + direction]] = [ids[pageIndex + direction], ids[pageIndex]];
+          await api("series-reorder", {series_id: id, item_ids: ids, include_nsfw: includeNsfw()});
+          await showItem(id, pageIndex + direction);
+        });
+        move.disabled = pageIndex + direction < 0 || pageIndex + direction >= series.pages.length;
+        edit.append(move);
+      }
+      edit.append(button("Remove page", async () => {
+        const result = await api("series-remove", {series_id: id, item_id: seriesPage.id, include_nsfw: includeNsfw()});
+        if (!result.found) throw new Error("Page is no longer in this series.");
+        if (result.dissolved) { history.pushState({}, "", browsePath()); panel("browse"); await browse(); }
+        else await showItem(id, pageIndex);
+      }));
+      edit.append(button("Mark complete", async () => {
+        await api("series-complete", {series_id: id, complete: true, include_nsfw: includeNsfw()});
+        await showItem(id, pageIndex);
+      }));
+      edit.append(button("Dissolve series", async () => {
+        if (!window.confirm("Dissolve this series? Pages keep their original tags and collections. Series-only tags and collections are discarded.")) return;
+        const result = await api("series-dissolve", {series_id: id, confirmed: true, include_nsfw: includeNsfw()});
+        if (!result.found) throw new Error("Series is no longer available.");
+        history.pushState({}, "", browsePath());
+        panel("browse");
+        await browse();
+      }));
+      section.append(edit);
+    }
+    target.append(section);
+  } else if ((item.kind === "file" || item.kind === "text") && item.archived) {
+    const actions = node("div");
+    actions.className = "row";
+    actions.append(button("Create series", async () => {
+      const result = await api("series-create", {item_id: id, include_nsfw: includeNsfw()});
+      if (!result.found) throw new Error("This item cannot be added to a series.");
+      await openItem(result.series_id);
+    }));
+    actions.append(button("Add to series", () => chooseSeries(id)));
+    target.append(actions);
+  }
+  if (!item.is_series && (item.kind === "file" || item.kind === "text")) {
     target.append(button("Move to trash", async () => {
       const result = await api("item-trash", {item_id: id, include_nsfw: includeNsfw()});
+      if (result.blocked_by_collection) throw new Error("Dissolve this item's collections before moving it to Trash.");
       if (!result.found) throw new Error("Item could not be moved to Trash.");
       target.replaceChildren();
       history.pushState({}, "", browsePath());
@@ -541,8 +868,14 @@ async function showItem(id) {
       await browse();
     }));
   }
-  if (item.content) target.append(node("pre", item.content));
-  if (item.content_truncated) target.append(node("p", "Text preview truncated."));
+  if (item.has_text) {
+    await textOptions(id, target, request);
+    if (request !== textRequest) return;
+  }
+  if (!item.has_text) {
+    if (item.content) target.append(node("pre", item.content));
+    if (item.content_truncated) target.append(node("p", "Text preview truncated."));
+  }
   const tagSection = node("details");
   tagSection.className = "tag-section";
   tagSection.open = tagsOpen ?? true;
@@ -553,7 +886,8 @@ async function showItem(id) {
     const bubble = node("span");
     bubble.className = "tag nsfw";
     const remove = button("×", async () => {
-      await api("classify", {item_id: id, nsfw: false, include_nsfw: true});
+      const result = await api("classify", {item_id: id, nsfw: false, include_nsfw: true});
+      if (result.blocked_by_series) throw new Error("Remove or reclassify NSFW pages before clearing this series.");
       target.replaceChildren();
       history.pushState({}, "", browsePath());
       panel("browse");
@@ -585,12 +919,14 @@ async function showItem(id) {
       accept.setAttribute("aria-label", `Accept ${tag}`);
       bubble.append(accept);
     }
-    const remove = button("×", async () => {
-      await api("tag-remove", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
-      await showItem(id);
-    });
-    remove.setAttribute("aria-label", `Remove ${tag}`);
-    bubble.append(remove);
+    if (!(item.is_series && tag === "meta_series")) {
+      const remove = button("×", async () => {
+        await api("tag-remove", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
+        await showItem(id, pageIndex);
+      });
+      remove.setAttribute("aria-label", `Remove ${tag}`);
+      bubble.append(remove);
+    }
     tags.append(bubble);
   }
   tagSection.append(tags);
@@ -606,9 +942,10 @@ async function showItem(id) {
   addTag.addEventListener("submit", (event) => {
     event.preventDefault();
     run(async () => {
-      await api("tag", {item_id: id, tag_name: input.value, include_nsfw: includeNsfw()});
+      const result = await api("tag", {item_id: id, tag_name: input.value, include_nsfw: includeNsfw()});
       await showItem(id);
       await browse();
+      message(tagProblemMessage(result));
     });
   });
   tagSection.append(addTag);
@@ -620,8 +957,9 @@ async function showItem(id) {
       const bubble = node("span");
       bubble.className = "tag";
       bubble.append(button(`✓ ${tag}`, async () => {
-        await api("tag", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
+        const result = await api("tag", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
         await showItem(id);
+        message(tagProblemMessage(result));
       }));
       const reject = button("×", async () => {
         await api("tag-remove", {item_id: id, tag_name: tag, include_nsfw: includeNsfw()});
@@ -634,13 +972,16 @@ async function showItem(id) {
     tagSection.append(suggestions);
   }
   target.append(tagSection);
-  const collections = await api("collections", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
-  if (collections.collections.length) {
+  for (const itemKind of ["media", "text"]) {
+    if (itemKind === "text" ? !item.has_text : !item.has_media) continue;
+    const collections = await api("collections", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), item_kind: itemKind});
+    if (request !== textRequest) return;
+    if (!collections.collections.length) continue;
     const list = node("div");
-    list.append(node("p", "Collections"));
+    list.append(node("p", item.has_text && item.has_media ? `${itemKind === "text" ? "Text" : "Media"} collections` : "Collections"));
     for (const collection of collections.collections) {
       list.append(button(`${collection.contains_item ? "Remove from" : "Add to"} ${collection.name}`, async () => {
-        await api("collection-change", {collection_id: collection.id, item_id: id, add: !collection.contains_item, include_nsfw: includeNsfw()});
+        await api("collection-change", {collection_id: collection.id, item_id: id, add: !collection.contains_item, include_nsfw: includeNsfw(), item_kind: itemKind});
         await showItem(id);
       }));
     }
@@ -660,9 +1001,10 @@ async function showItem(id) {
     identity.append(data);
   }
   if (item.metadata_more) identity.append(node("p", "Additional metadata records are not shown."));
-  if (item.kind === "file" && item.archived) {
-    const type = imageType(item.name) ? "img"
-      : videoType(item.name) ? "video" : null;
+  const mediaItem = seriesPage ? {...item, ...seriesPage} : item;
+  if (mediaItem.kind === "file" && item.archived) {
+    const type = imageType(mediaItem.name) ? "img"
+      : videoType(mediaItem.name) ? "video" : null;
     if (type) {
       const media = node(type);
       if (type === "img") media.alt = "Image preview";
@@ -674,7 +1016,22 @@ async function showItem(id) {
           media.replaceWith(notice);
         }, {once: true});
       }
-      media.src = mediaUrl(item.id, type === "img", type === "video");
+      media.src = mediaUrl(mediaItem.id, type === "img", type === "video");
+      if (series) {
+        let touch = null;
+        media.addEventListener("touchstart", (event) => {
+          if (event.touches.length === 1) touch = [event.touches[0].clientX, event.touches[0].clientY];
+        }, {passive: true});
+        media.addEventListener("touchend", (event) => {
+          if (!touch || event.changedTouches.length !== 1) return;
+          const dx = event.changedTouches[0].clientX - touch[0];
+          const dy = event.changedTouches[0].clientY - touch[1];
+          touch = null;
+          if (Math.abs(dx) < 50 || Math.abs(dx) <= Math.abs(dy) * 1.5) return;
+          const next = pageIndex + (dx < 0 ? 1 : -1);
+          if (next >= 0 && next < series.pages.length) run(() => showItem(id, next));
+        }, {passive: true});
+      }
       if (type === "img") {
         const frame = node("div");
         frame.className = "face-image";
@@ -746,9 +1103,9 @@ async function showItem(id) {
             const name = window.prompt("Face name (leave blank for review):");
             if (name === null) return;
             run(async () => {
-              const added = await api("face-add", {item_id: id, box: selection, include_nsfw: includeNsfw()});
+              const added = await api("face-add", {item_id: mediaItem.id, box: selection, include_nsfw: includeNsfw()});
               if (!added.found) throw new Error("Face could not be added.");
-              if (name.trim()) await api("face-assign", {face_id: added.face_id, name, include_nsfw: includeNsfw()});
+              if (name.trim()) await api("face-assign", {face_id: added.face_id, person_name: name, include_nsfw: includeNsfw()});
               message(name.trim() ? "Face added." : "Face added to review.");
             });
           };
@@ -756,7 +1113,7 @@ async function showItem(id) {
       } else target.append(media);
     }
     const link = node("a", "Open or download original");
-    link.href = mediaUrl(item.id);
+    link.href = mediaUrl(mediaItem.id);
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     const download = node("p");
@@ -826,6 +1183,20 @@ async function loadReview(id = null) {
     tags.append(bubble);
   }
   tagSection.append(tags);
+  for (const conflict of item.tag_conflicts || []) {
+    const choices = node("div");
+    choices.append(node("p", `Choose the existing tag for "${conflict.incoming}":`));
+    for (const candidate of conflict.candidates) {
+      choices.append(button(candidate, async () => {
+        const result = await api("tag-resolve", {
+          item_id: item.item_id, conflict_id: conflict.id, candidate_name: candidate, include_nsfw: includeNsfw()
+        });
+        if (!result.found) throw new Error("Tag conflict could not be resolved.");
+        await loadReview(item.item_id);
+      }));
+    }
+    tagSection.append(choices);
+  }
   for (const tag of item.suggestions) {
     tagSection.append(button(`Accept: ${tag.suggestion}`, async () => {
       await api("accept", {item_id: item.item_id, review_id: tag.id, include_nsfw: includeNsfw()});
@@ -842,7 +1213,7 @@ async function loadReview(id = null) {
       await loadReview();
       await browse();
       message("The item is no longer visible in this view.");
-    }
+    } else message(tagProblemMessage(result));
   }));
   if (item.suggestions.length) {
     tagSection.append(button("Confirm all tags", async () => {
@@ -865,7 +1236,9 @@ async function loadReview(id = null) {
   }));
   target.append(button("Skip", async () => { reviewSeen.push(item.item_id); await loadReview(); }));
   target.append(button("Move to trash", async () => {
-    await api("item-trash", {item_id: item.item_id, include_nsfw: includeNsfw()});
+    const result = await api("item-trash", {item_id: item.item_id, include_nsfw: includeNsfw()});
+    if (result.blocked_by_collection) throw new Error("Dissolve this item's collections before moving it to Trash.");
+    if (!result.found) throw new Error("Item could not be moved to Trash.");
     reviewSeen.push(item.item_id);
     await loadReview();
     await browse();
@@ -944,7 +1317,7 @@ async function loadFace() {
   if (face.suggested) target.append(node("p", `Suggested: ${face.suggested}`));
   preview(target, face.preview);
   async function assign(name) {
-    await api("face-assign", {face_id: face.face_id, name, include_nsfw: includeNsfw()});
+    await api("face-assign", {face_id: face.face_id, person_name: name, include_nsfw: includeNsfw()});
     faceSeen.push(face.face_id);
     await loadFace();
   }
@@ -955,6 +1328,71 @@ async function loadFace() {
   }));
   target.append(button("Skip", async () => { faceSeen.push(face.face_id); await loadFace(); }));
 }
+
+async function loadFaceGallery() {
+  const request = ++faceRequest;
+  const target = $("face-results");
+  target.replaceChildren(node("p", "Loading faces."));
+  const data = await api("face-gallery", {
+    query: $("face-query").value.trim(),
+    status: $("face-status").value,
+    offset: faceOffset,
+    include_nsfw: includeNsfw(),
+    nsfw_only: includeNsfw()
+  });
+  if (request !== faceRequest) return;
+  if (!data.faces.length && faceOffset > 0) {
+    faceOffset = Math.max(0, faceOffset - 20);
+    return loadFaceGallery();
+  }
+  target.replaceChildren();
+  if (!data.faces.length) target.append(node("p", "No matching faces."));
+  for (const face of data.faces) {
+    const card = node("article");
+    card.className = "face-card";
+    preview(card, face.preview);
+    if (!face.preview) card.append(node("p", "Preview unavailable."));
+    card.append(
+      node("strong", face.person_name || (face.suggested ? `Suggested: ${face.suggested}` : "Unassigned")),
+      node("p", `${face.status} · ${face.name}`)
+    );
+    card.append(button("View photo", () => openItem(face.item_id)));
+    card.append(button("Assign person", async () => {
+      const name = window.prompt("Assign this face to:", face.person_name || face.suggested || "");
+      if (name === null) return;
+      if (!name.trim() || name.trim().length > 64) { message("Enter a name of 1–64 characters."); return; }
+      const result = await api("face-assign", {face_id: face.face_id, person_name: name, include_nsfw: includeNsfw()});
+      if (!result.found) message("Face is no longer available.");
+      await loadFaceGallery();
+    }));
+    if (face.person_id) card.append(button("Rename person", async () => {
+      const name = window.prompt("Rename this person across all their faces:", face.person_name);
+      if (name === null) return;
+      if (!name.trim() || name.trim().length > 64) { message("Enter a name of 1–64 characters."); return; }
+      if (!window.confirm("Rename this person across the entire archive, including hidden and trashed items?")) return;
+      const result = await api("face-rename", {person_id: face.person_id, person_name: name, include_nsfw: includeNsfw()});
+      if (result.conflict) { message("A person with that name already exists. People were not merged."); return; }
+      if (!result.found) message("Person is no longer available.");
+      await loadFaceGallery();
+    }));
+    card.append(button("Remove face", async () => {
+      if (!window.confirm("Permanently remove this face record? This cannot be undone. The photo remains, and reanalysis may detect the face again.")) return;
+      const result = await api("face-remove", {face_id: face.face_id, include_nsfw: includeNsfw()});
+      if (!result.found) message("Face is no longer available.");
+      await loadFaceGallery();
+    }));
+    target.append(card);
+  }
+  $("face-previous").hidden = faceOffset === 0;
+  $("face-next").hidden = !data.more;
+}
+$("face-filter").addEventListener("submit", (event) => {
+  event.preventDefault();
+  faceOffset = 0;
+  run(loadFaceGallery);
+});
+$("face-previous").addEventListener("click", () => run(async () => { faceOffset = Math.max(0, faceOffset - 20); await loadFaceGallery(); }));
+$("face-next").addEventListener("click", () => run(async () => { faceOffset += 20; await loadFaceGallery(); }));
 
 function duration(seconds) {
   if (seconds == null) return "Unavailable";
