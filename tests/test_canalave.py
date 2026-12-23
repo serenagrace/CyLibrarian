@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 import pwd
 import shutil
@@ -14,7 +15,7 @@ import psycopg
 import pytest
 from cynthia.utils.config import Config
 from cynthia.utils.ipc import DaemonOperationError, DaemonUnavailable
-from discord import app_commands
+from discord import Embed, app_commands
 from host_support import cynthia_host, cynthia_ipc
 
 from cylibrarian.cog import LibrarianCog
@@ -1129,6 +1130,14 @@ def test_interrupted_ingest_requires_explicit_recovery():
         await daemon._coordinate_ingest()
         assert daemon.ingest_recovery_required
         assert not daemon.ingest_permit.is_set()
+        daemon.context.notify.assert_awaited_once()
+        notice = daemon.context.notify.await_args
+        assert notice.kwargs == {"alert": True}
+        embed = Embed.from_dict(json.loads(json.dumps(notice.args[0])))
+        assert embed.title == "Canalave ingest"
+        assert "/ingest recover" in embed.description
+        assert "server_cleared" in embed.description
+        assert "/library ingest_recover" not in embed.description
         with pytest.raises(ValueError):
             await daemon.ingest_recover(False)
         assert await daemon.ingest_recover(True) == {"recovered": True}

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import psycopg
 from cynthia.daemons.service import ServiceDaemon
+from cynthia.utils.embeds import make_embed
 from cynthia.utils.ipc import DaemonOperationError, DaemonUnavailable, IPCError
 
 from .faces import Faces
@@ -781,8 +782,12 @@ class LibrarianDaemon(ServiceDaemon):
             if status["paused"]:
                 self.ingest_recovery_required = True
                 await self.context.notify(
-                    "Canalave found an interrupted ingest. Check that its previous "
-                    "model server has stopped, then use /library ingest_recover.",
+                    make_embed(
+                        "Canalave ingest",
+                        "Canalave found an interrupted ingest. Check that its previous "
+                        "model server has stopped, then use `/ingest recover` with "
+                        "`server_cleared` set to true.",
+                    ).to_dict(),
                     alert=True,
                 )
         if self.ingest_recovery_required:
