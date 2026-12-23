@@ -13,6 +13,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       CYNTHIA_RELEASE_TAG: ${{ vars.CYNTHIA_RELEASE_TAG }}
+      CYNTHIA_CANDIDATE_CORE_SHA: ${{ vars.CYNTHIA_CANDIDATE_CORE_SHA }}
+      CI_PLUGIN_REF: ${{ github.head_ref || github.ref_name }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -25,13 +27,20 @@ jobs:
           echo "$(pg_config --bindir)" >> "$GITHUB_PATH"
       - name: Install an actual Cynthia release and CyLibrarian
         run: |
-          tag="$CYNTHIA_RELEASE_TAG"
-          if [ -z "$tag" ]; then
-            tag=$(gh release view --repo serenagrace/cynthia --json tagName --jq .tagName)
+          if [[ "$CI_PLUGIN_REF" == candidate/* ]]; then
+            [[ "$CYNTHIA_CANDIDATE_CORE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Set CYNTHIA_CANDIDATE_CORE_SHA to a full commit SHA."; exit 1; }
+            python -m pip install "cynthia @ git+https://github.com/serenagrace/cynthia.git@$CYNTHIA_CANDIDATE_CORE_SHA"
+            api_ref="$CI_PLUGIN_REF"
+          else
+            tag="$CYNTHIA_RELEASE_TAG"
+            if [ -z "$tag" ]; then
+              tag=$(gh release view --repo serenagrace/cynthia --json tagName --jq .tagName)
+            fi
+            gh release view "$tag" --repo serenagrace/cynthia >/dev/null
+            python -m pip install "cynthia @ git+https://github.com/serenagrace/cynthia.git@$tag"
+            api_ref=v2.0.0
           fi
-          gh release view "$tag" --repo serenagrace/cynthia >/dev/null
-          python -m pip install "cynthia @ git+https://github.com/serenagrace/cynthia.git@$tag"
-          python -m pip install "cyapi @ git+https://github.com/serenagrace/cyapi.git@v2.0.0"
+          python -m pip install "cyapi @ git+https://github.com/serenagrace/cyapi.git@$api_ref"
           python -m pip install -e ".[dev]"
           python -m pip check
       - name: Check formatting
