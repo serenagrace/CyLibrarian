@@ -256,6 +256,7 @@ class LibrarianDaemon(ServiceDaemon):
             self.disk_usage_bytes = None
             self.disk_usage_checked = 0.0
             self.disk_usage_task = None
+            self.ingest_status_task = None
             self.gpu_check_lock = asyncio.Lock()
             self.gpu_reserve_until = 0.0
             self.gpu_oom_last_warning = None
@@ -535,6 +536,16 @@ class LibrarianDaemon(ServiceDaemon):
         return await self.inbox.set_state(state)
 
     async def ingest_status(self):
+        task = self.ingest_status_task
+        if task is None:
+            task = self.ingest_status_task = asyncio.create_task(self._ingest_status())
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done() and self.ingest_status_task is task:
+                self.ingest_status_task = None
+
+    async def _ingest_status(self):
         result = await self.inbox.status()
         result["gpu_enabled"] = bool(self.runtime.gpu)
         result["connected_workers"] = self.remote_worker.connected()
@@ -1213,6 +1224,9 @@ class LibrarianDaemon(ServiceDaemon):
 
     async def shutdown(self):
         try:
+            if self.ingest_status_task is not None:
+                self.ingest_status_task.cancel()
+                await asyncio.gather(self.ingest_status_task, return_exceptions=True)
             await self.remote_worker.close()
             await self.runtime.close()
             await self._command(

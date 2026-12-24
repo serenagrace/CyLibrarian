@@ -40,7 +40,8 @@ can share analysis work.
 **How do I manage faces?** The portal's Faces page filters existing records by
 person and assignment status. You can reassign or remove a face, or rename a
 person across the archive. Removing a face does not delete its photo; later
-reanalysis may detect it again. The NSFW-only switch is in the header.
+reanalysis may detect it again. The NSFW-only switch is in the header. It starts
+off at each login and changes only when toggled, not from links or browser history.
 
 **How do series work?** Create a series from an archived item and add other
 items in the portal. A series can contain media files and text documents.

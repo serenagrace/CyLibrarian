@@ -9,9 +9,11 @@ import subprocess
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
 import httpx
+import psycopg
 import pytest
 from cyapi.web import WebHost
 from cynthia.utils.config import Config
@@ -26,6 +28,183 @@ from cylibrarian.web import create_router
 
 ORIGIN = "https://canalave.test"
 PASSWORD = "synthetic-password-for-test"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js is required")
+def test_portal_login_toggle_history_and_status_requests():
+    script = Path(__file__).parents[1] / "cylibrarian" / "portal" / "portal.js"
+    subprocess.run(
+        [
+            "node",
+            "-e",
+            r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const deadline = setTimeout(() => { console.error("Portal test did not finish"); process.exitCode = 1; }, 5000);
+const elements = new Map();
+const events = {};
+function element(id) {
+  if (!elements.has(id)) elements.set(id, {
+    checked: false, hidden: true, value: "", options: [],
+    listeners: {}, replaceChildren() {}, append() {}, removeAttribute() {},
+    setAttribute() {}, addEventListener(name, callback) { this.listeners[name] = callback; }
+  });
+  return elements.get(id);
+}
+const context = vm.createContext({
+  document: {getElementById: element, querySelectorAll: () => []},
+  window: {addEventListener: (name, callback) => { events[name] = callback; }},
+  location: new URL("https://canalave.test/canalave/?nsfw=1&keep=yes"),
+  history: {replaceState: (_, __, path) => {
+    context.location = new URL(path, context.location);
+  }, pushState() {}},
+  URL, URLSearchParams, console,
+  fetch: () => new Promise(() => {}),
+  setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {}
+});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
+context.element = element;
+context.events = events;
+context.assert = assert;
+context.done = () => clearTimeout(deadline);
+vm.runInContext(`
+(async () => {
+  run = (action) => action();
+  browseCount = pendingCount = () => {};
+  openCurrentPath = async () => {};
+  let releaseBrowse;
+  browse = () => new Promise(resolve => { releaseBrowse = resolve; });
+  let calls = 0, releaseStatus;
+  updateStatus = () => { calls++; return new Promise(resolve => { releaseStatus = resolve; }); };
+  element("nsfw").checked = true;
+  const starting = startApp(true);
+  assert.equal(element("nsfw").checked, false);
+  assert.equal(location.search, "?keep=yes");
+  assert.equal(calls, 1, "status must not wait for browse");
+  assert.equal(status(), status(), "polls must share the in-flight request");
+  assert.equal(calls, 1);
+  releaseStatus();
+  releaseBrowse();
+  await starting;
+  browse = async () => {};
+  location.search = "?nsfw=1";
+  await events.popstate();
+  assert.equal(element("nsfw").checked, false, "history must not enable NSFW");
+  element("nsfw").checked = true;
+  await element("nsfw").listeners.change();
+  assert.equal(includeNsfw(), true, "explicit toggle must still work");
+  location.search = "";
+  await events.popstate();
+  assert.equal(includeNsfw(), true, "history must not override explicit choice");
+  showLogin();
+  assert.equal(includeNsfw(), false, "logout or session expiry must reset NSFW");
+  updateStatus = async () => { throw new Error("synthetic timeout"); };
+  await assert.rejects(status(), /synthetic timeout/);
+  updateStatus = async () => { calls++; };
+  await status();
+  assert.equal(calls, 2, "failed polls must allow retry");
+  element("nsfw").checked = true;
+  location.search = "?nsfw=1";
+  await startApp(false);
+  assert.equal(includeNsfw(), false, "password-bypass login must also reset NSFW");
+  done();
+})().catch(error => { done(); console.error(error); process.exitCode = 1; });
+`, context);
+""",
+            str(script),
+        ],
+        check=True,
+        timeout=10,
+    )
+
+
+def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
+    async def run():
+        await daemon.initialize()
+        try:
+            async with await daemon.store.connect() as conn:
+                await conn.execute("""INSERT INTO items(id,kind,name,classification)
+                       SELECT md5(n::text)::uuid,'file','photo.jpg','unknown'
+                       FROM generate_series(1,500) n""")
+                await conn.execute(
+                    """INSERT INTO metadata(item_id,namespace,key,value,source)
+                       SELECT id,'image','capture_date','"2020-01-01"'::jsonb,'test'
+                       FROM items"""
+                )
+                await conn.execute("ANALYZE")
+            plans = []
+            execute = psycopg.AsyncConnection.execute
+
+            async def inspect(conn, query, params=None, **kwargs):
+                result = await execute(conn, query, params, **kwargs)
+                if isinstance(query, str) and "AS date_source" in query:
+                    plan = await execute(
+                        conn, "EXPLAIN (ANALYZE,FORMAT JSON) " + query, params
+                    )
+                    plans.append((await plan.fetchone())["QUERY PLAN"][0]["Plan"])
+                return result
+
+            monkeypatch.setattr(psycopg.AsyncConnection, "execute", inspect)
+            listing = await daemon.store.portal_list()
+            assert listing["total"] == 500
+            assert len(listing["items"]) == 30
+            assert all(item["date"] == "2020-01-01" for item in listing["items"])
+
+            def scans(plan):
+                if plan.get("Relation Name") in {"metadata", "sources"}:
+                    yield plan["Actual Loops"]
+                for child in plan.get("Plans", []):
+                    yield from scans(child)
+
+            assert plans
+            assert max(scans(plans[0])) <= 31
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_ingest_status_shares_reads_and_recovers(daemon, monkeypatch):
+    async def run():
+        await daemon.initialize()
+        try:
+            original = daemon.inbox.status
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delayed():
+                started.set()
+                await release.wait()
+                return await original()
+
+            status = AsyncMock(side_effect=delayed)
+            monkeypatch.setattr(daemon.inbox, "status", status)
+            cancelled = asyncio.create_task(daemon.ingest_status())
+            await started.wait()
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            waiting = [asyncio.create_task(daemon.ingest_status()) for _ in range(5)]
+            release.set()
+            results = await asyncio.gather(*waiting)
+            assert status.await_count == 1
+            assert all(result == results[0] for result in results)
+            assert (await daemon.ingest_status())["state"] == results[0]["state"]
+            assert status.await_count == 2
+            await daemon.ingest_state("paused")
+            assert (await daemon.ingest_status())["state"] == "paused"
+            assert status.await_count == 3
+            await daemon.ingest_state("running")
+            status.side_effect = RuntimeError("synthetic database failure")
+            with pytest.raises(RuntimeError, match="synthetic database failure"):
+                await daemon.ingest_status()
+            status.side_effect = original
+            assert (await daemon.ingest_status())["state"] == "running"
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
 
 
 def test_exif_geolocation(tmp_path):

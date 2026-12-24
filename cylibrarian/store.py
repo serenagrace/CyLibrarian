@@ -64,6 +64,65 @@ ITEM_DATES = """LEFT JOIN LATERAL (
        ORDER BY s.imported_at LIMIT 1) AS file_date
 ) d ON true"""
 
+PORTAL_DATES = """photo_dates AS (
+    SELECT DISTINCT ON (m.item_id) m.item_id,
+        to_char(to_timestamp((m.value->'photoTakenTime'->>'timestamp')::numeric)
+                AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS taken
+    FROM metadata m WHERE m.namespace='google_photos'
+      AND CASE WHEN m.value->'photoTakenTime'->>'timestamp' ~ '^[0-9]{1,12}$'
+        THEN (m.value->'photoTakenTime'->>'timestamp')::numeric
+          BETWEEN 0 AND 253402300799 ELSE false END
+    ORDER BY m.item_id,m.id
+), capture_dates AS (
+    SELECT DISTINCT ON (m.item_id,m.namespace) m.item_id,m.namespace,
+        m.value #>> '{}' AS date
+    FROM metadata m WHERE m.namespace IN ('image','video') AND m.key='capture_date'
+      AND jsonb_typeof(m.value)='string'
+    ORDER BY m.item_id,m.namespace,m.id
+), file_dates AS (
+    SELECT DISTINCT ON (s.item_id) s.item_id,
+        to_char(to_timestamp((s.metadata->'member'->>'mtime')::numeric)
+                AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS file_date
+    FROM sources s WHERE CASE
+      WHEN s.metadata->'member'->>'mtime' ~ '^[0-9]{1,12}([.][0-9]{1,6})?$'
+        THEN (s.metadata->'member'->>'mtime')::numeric
+          BETWEEN 0 AND 253402300799 ELSE false END
+    ORDER BY s.item_id,s.imported_at
+)"""
+
+PORTAL_SEARCH = """related AS (
+    SELECT id AS owner,id AS item_id FROM candidates
+    UNION ALL SELECT c.id,sm.item_id FROM candidates c
+        JOIN series_members sm ON sm.series_id=c.id
+), documents AS (
+    SELECT c.id,to_tsvector('simple',coalesce(c.name,'') || ' ' || coalesce(c.content,'')) AS vector
+        FROM candidates c
+    UNION ALL SELECT r.owner,to_tsvector('simple',coalesce(i.name,'') || ' ' || coalesce(i.content,''))
+        FROM related r JOIN items i ON i.id=r.item_id WHERE r.owner!=r.item_id
+    UNION ALL SELECT c.id,to_tsvector('simple',replace(t.name,'_',' '))
+        FROM candidates c JOIN item_tags it ON it.item_id=c.id JOIN tags t ON t.id=it.tag_id
+    UNION ALL SELECT r.owner,jsonb_to_tsvector('simple',m.value,'"string"'::jsonb)
+        FROM related r JOIN metadata m ON m.item_id=r.item_id
+        WHERE m.namespace IN ('google_photos','ocr','web')
+    UNION ALL SELECT r.owner,to_tsvector('simple',p.name)
+        FROM related r JOIN faces f ON f.item_id=r.item_id JOIN people p ON p.id=f.person_id
+    UNION ALL SELECT r.owner,to_tsvector('simple',
+        coalesce(d.title,'') || ' ' || d.author || ' ' || d.description || ' ' ||
+        d.publish_date || ' ' || d.site)
+        FROM related r JOIN text_documents d ON d.item_id=r.item_id
+), words AS (
+    SELECT id,array_agg(DISTINCT word) AS words
+    FROM documents CROSS JOIN LATERAL unnest(tsvector_to_array(vector)) AS word GROUP BY id
+), filtered AS MATERIALIZED (
+    SELECT c.* FROM candidates c JOIN words w ON w.id=c.id
+    WHERE cardinality(%s::text[]) > 0 AND NOT EXISTS (
+        SELECT 1 FROM unnest(%s::text[],%s::text[]) AS q(term,pattern)
+        WHERE NOT EXISTS (SELECT 1 FROM unnest(w.words) AS word
+            WHERE strpos(word,q.term)>0
+               OR (q.pattern!='' AND length(word)<=255 AND word ~ q.pattern))
+    )
+)"""
+
 SEARCH_VECTOR = """(
     to_tsvector('simple', coalesce(i.name, '') || ' ' || coalesce(i.content, ''))
     || to_tsvector('simple', coalesce((
@@ -3404,7 +3463,7 @@ class Store:
                    AND (cardinality(%s::text[]) = 0 OR EXISTS (
                        SELECT 1 FROM item_contributors ic WHERE ic.item_id=i.id
                        AND ic.contributor_key=ANY(%s::text[])))
-                   AND (%s = '' OR {SEARCH_MATCH})"""
+                   """
         async with await self.connect() as conn:
             terms, patterns = await search_terms(conn, query)
             parameters = (
@@ -3421,33 +3480,46 @@ class Store:
                 tag,
                 contributors,
                 contributors,
-                query,
-                terms,
-                terms,
-                patterns,
             )
-            cur = await conn.execute(
-                f"SELECT count(*) AS total FROM items i WHERE {filters}", parameters
+            search = (
+                PORTAL_SEARCH
+                if query
+                else "filtered AS MATERIALIZED (SELECT * FROM candidates)"
             )
-            total = (await cur.fetchone())["total"]
+            if query:
+                parameters += (terms, terms, patterns)
             order = (
                 "lower(coalesce(td.title,i.name)),i.id"
                 if item_kind == "text"
-                else """CASE WHEN d.taken IS NULL AND d.exif IS NULL AND d.video IS NULL AND d.file_date IS NULL
+                else """CASE WHEN p.taken IS NULL AND exif.date IS NULL AND video.date IS NULL AND f.file_date IS NULL
                             THEN 1 ELSE 0 END, date DESC, i.id DESC"""
             )
             cur = await conn.execute(
-                f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
+                f"""WITH candidates AS MATERIALIZED (
+                       SELECT i.* FROM items i WHERE {filters}
+                   ), {search}, {PORTAL_DATES},
+                   page AS MATERIALIZED (
+                       SELECT i.*,
+                           COALESCE(p.taken,exif.date,video.date,f.file_date,
+                               to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD')) AS date,
+                           CASE WHEN p.taken IS NOT NULL OR exif.date IS NOT NULL OR video.date IS NOT NULL THEN 'capture'
+                                WHEN f.file_date IS NOT NULL THEN 'file' ELSE 'ingest' END AS date_source
+                       FROM filtered i LEFT JOIN text_documents td ON td.item_id=i.id
+                       LEFT JOIN photo_dates p ON p.item_id=i.id
+                       LEFT JOIN capture_dates exif ON exif.item_id=i.id AND exif.namespace='image'
+                       LEFT JOIN capture_dates video ON video.item_id=i.id AND video.namespace='video'
+                       LEFT JOIN file_dates f ON f.item_id=i.id
+                       ORDER BY {order} LIMIT 31 OFFSET %s
+                   )
+                   SELECT totals.total, result.* FROM (SELECT count(*) AS total FROM filtered) totals
+                   LEFT JOIN LATERAL (
+                   SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
                           EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id) AS is_series,
                           coalesce(td.title,i.name) AS text_title,
                           cover.name AS cover_name,cover.kind AS cover_kind,
                           td.author,td.publish_date,
                           a.status AS analysis_status, (a.error IS NOT NULL) AS retry_pending,
-                          COALESCE(d.taken, d.exif, d.video, d.file_date,
-                              to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD')) AS date,
-                          CASE WHEN d.taken IS NOT NULL OR d.exif IS NOT NULL OR d.video IS NOT NULL THEN 'capture'
-                               WHEN d.file_date IS NOT NULL THEN 'file'
-                               ELSE 'ingest' END AS date_source,
+                          i.date,i.date_source,
                           ARRAY(SELECT DISTINCT t.name FROM item_tags it
                                 JOIN tags t ON t.id=it.tag_id
                                 WHERE it.item_id=i.id ORDER BY t.name LIMIT 10) AS tags,
@@ -3461,19 +3533,33 @@ class Store:
                                   ORDER BY CASE namespace WHEN 'google_photos' THEN 0
                                                            WHEN 'ocr' THEN 1 ELSE 2 END,
                                            id LIMIT 3) m), '[]'::json) AS metadata
-                   FROM items i LEFT JOIN analysis_jobs a ON a.item_id=i.id
+                   FROM page i LEFT JOIN analysis_jobs a ON a.item_id=i.id
                    LEFT JOIN text_documents td ON td.item_id=i.id
                    LEFT JOIN LATERAL (
                        SELECT child.name,child.kind FROM series_members sm
                        JOIN items child ON child.id=sm.item_id
                        WHERE sm.series_id=i.id ORDER BY sm.position LIMIT 1
                    ) cover ON true
-                   {ITEM_DATES}
-                   WHERE {filters}
-                   ORDER BY {order} LIMIT 31 OFFSET %s""",
+                   ORDER BY {
+                       "lower(coalesce(td.title,i.name)),i.id"
+                       if item_kind == "text"
+                       else "CASE WHEN i.date_source='ingest' THEN 1 ELSE 0 END,i.date DESC,i.id DESC"
+                   }
+                   ) result ON true
+                   ORDER BY {
+                       "lower(coalesce(result.text_title,result.name)),result.id"
+                       if item_kind == "text"
+                       else "CASE WHEN result.date_source='ingest' THEN 1 ELSE 0 END,result.date DESC,result.id DESC"
+                   }""",
                 (*parameters, offset),
             )
             rows = await cur.fetchall()
+            total = rows[0]["total"]
+            rows = [
+                {key: value for key, value in row.items() if key != "total"}
+                for row in rows
+                if row["id"] is not None
+            ]
         return {
             "items": [
                 {**row, "id": str(row["id"]), "archived_at": bool(row["archived_at"])}

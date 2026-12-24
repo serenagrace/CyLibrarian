@@ -26,6 +26,7 @@ let inboxSignature = null;
 let messageTimer = null;
 let libraryKind = "media";
 let textRequest = 0;
+let statusRequest = null;
 
 function message(text) {
   clearTimeout(messageTimer);
@@ -58,6 +59,7 @@ async function run(action) {
   }
 }
 function showLogin() {
+  $("nsfw").checked = false;
   textRequest++;
   clearInterval(progressTimer);
   progressTimer = null;
@@ -149,18 +151,22 @@ $("login-form").addEventListener("submit", (event) => {
   });
 });
 async function startApp(showLogout) {
+  $("nsfw").checked = false;
+  const url = new URL(location.href);
+  url.searchParams.delete("nsfw");
+  history.replaceState({}, "", url.pathname + url.search + url.hash);
   $("login").hidden = true;
   $("logout").hidden = !showLogout;
   $("nsfw-control").hidden = false;
   $("app").hidden = false;
-  if (new URLSearchParams(location.search).get("nsfw") === "1") $("nsfw").checked = true;
-  await browse();
-  await openCurrentPath();
-  await status();
   clearInterval(progressTimer);
   progressTimer = setInterval(() => status().catch((error) => {
     if (error.status === 401) showLogin();
   }), 15000);
+  await Promise.all([
+    browse().then(openCurrentPath),
+    status()
+  ]);
 }
 run(async () => {
   const response = await fetch("/canalave/api/session-mode", {credentials: "same-origin", cache: "no-store"});
@@ -189,7 +195,6 @@ async function openCurrentPath() {
   else panel("browse");
 }
 window.addEventListener("popstate", () => run(async () => {
-  $("nsfw").checked = new URLSearchParams(location.search).get("nsfw") === "1";
   await browse();
   await openCurrentPath();
 }));
@@ -1413,7 +1418,13 @@ function diskSize(bytes) {
   return `${bytes.toFixed(1)} ${units[unit]}`;
 }
 
-async function status() {
+function status() {
+  if (!statusRequest) {
+    statusRequest = updateStatus().finally(() => { statusRequest = null; });
+  }
+  return statusRequest;
+}
+async function updateStatus() {
   const data = await api("status");
   $("archive-stats").textContent = `Archived files (including Trash): ${data.archived_files ?? "Unavailable"}; Canalave disk usage: ${diskSize(data.disk_usage_bytes)}.`;
   $("analysis-eta").textContent = `Analysis queue ETA: ${duration(data.analysis_eta_seconds)} (current queue only; excludes future imports).`;
