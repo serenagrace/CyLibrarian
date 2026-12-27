@@ -1251,6 +1251,9 @@ def test_analysis_processing_time_excludes_queue_and_batch_waits(
                 file.write(image.getvalue())
             item = await daemon.submit("file", stage["token"], "photo.png", False, {})
             await daemon.store.process_next()
+            await daemon.submit("text", "queued note", "note", False, {})
+            await daemon.store.process_next()
+            await daemon.inbox.set_state("running")
             clock = [0]
             monkeypatch.setattr(
                 "cylibrarian.store.time", SimpleNamespace(monotonic=lambda: clock[0])
@@ -1311,6 +1314,16 @@ def test_analysis_processing_time_excludes_queue_and_batch_waits(
                     (item["item_id"],),
                 )
                 assert (await cursor.fetchone())["status"] == "complete"
+            status = await daemon.ingest_status()
+            assert status["queued_analysis"] == 1
+            if measured_checkpoint:
+                assert status["average_ingest_uptime_seconds"] == 8
+                assert status["average_analysis_seconds"] == 8
+                assert status["analysis_eta_seconds"] == 8
+            else:
+                assert status["average_ingest_uptime_seconds"] is None
+                assert status["analysis_eta_seconds"] is None
+                assert status["analysis_eta_reason"] == "No timed analysis samples"
         finally:
             await daemon.shutdown()
 
