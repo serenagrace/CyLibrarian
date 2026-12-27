@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import os
@@ -37,6 +38,54 @@ async def discover(inbox, approve=True):
     if approve:
         for job in (await inbox.pending())["jobs"]:
             assert (await inbox.approve(job["id"]))["approved"]
+
+
+def test_inbox_discovers_regular_mobile_named_files(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            (daemon.root / "ingest-inbox" / ".mobile-holiday.jpg").write_bytes(b"photo")
+            await discover(daemon.inbox, approve=False)
+            jobs = (await daemon.inbox.pending())["jobs"]
+            assert [job["name"] for job in jobs] == [".mobile-holiday.jpg"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_mobile_status_recognizes_processed_archive_before_analysis(
+    daemon, monkeypatch
+):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            data = b"photo in archive"
+            digest = hashlib.sha256(data).hexdigest()
+            archive(daemon.inbox.inbox / "photos.tgz", [("photo.jpg", data)])
+            await discover(daemon.inbox, approve=False)
+            assert not (await daemon.inbox.mobile_status(digest, "Mobile"))["found"]
+            job = (await daemon.inbox.pending())["jobs"][0]
+            assert (await daemon.inbox.approve(job["id"], "Archive"))["approved"]
+            await daemon.inbox.process_next()
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute("SELECT status FROM analysis_jobs")
+                assert (await cursor.fetchone())["status"] == "queued"
+            assert (await daemon.inbox.mobile_status(digest, "Mobile"))["found"]
+            item = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            assert set(
+                (await daemon.store.portal_item(item["id"]))["contributors"]
+            ) == {
+                "Archive",
+                "Mobile",
+            }
+            assert (await daemon.inbox.status())["duplicate_files"] == 0
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
 
 
 def test_inbox_imports_text_as_text_and_retains_source(daemon, monkeypatch):
@@ -242,12 +291,21 @@ def test_contributors_survive_duplicate_archives(daemon, monkeypatch):
         await daemon.initialize()
         try:
             folder = daemon.root / "ingest-inbox"
-            for name, contributor in (("one.tgz", "Serena"), ("two.tgz", "Mom")):
+            for name, contributor in (
+                ("one.tgz", "Serena"),
+                ("two.tgz", "Mom"),
+                ("three.tgz", "Serena"),
+            ):
                 archive(folder / name, [("photo.jpg", b"same photo")])
                 await discover(daemon.inbox, approve=False)
                 job = (await daemon.inbox.pending())["jobs"][0]
                 assert (await daemon.inbox.approve(job["id"], contributor))["approved"]
                 await daemon.inbox.process_next()
+                assert (await daemon.inbox.status())["duplicate_files"] == {
+                    "one.tgz": 0,
+                    "two.tgz": 1,
+                    "three.tgz": 2,
+                }[name]
             serena = (await daemon.store.portal_list(contributors=["Serena"]))["items"]
             mom = (await daemon.store.portal_list(contributors=["Mom"]))["items"]
             both = (await daemon.store.portal_list(contributors=["Serena", "Mom"]))[
@@ -258,6 +316,56 @@ def test_contributors_survive_duplicate_archives(daemon, monkeypatch):
             assert set(
                 (await daemon.store.portal_item(serena[0]["id"]))["contributors"]
             ) == {"Serena", "Mom"}
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_duplicate_counter_upgrade_and_retention(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            archive(
+                daemon.root / "ingest-inbox" / "duplicates.tgz",
+                [
+                    ("photo.jpg", b"same photo"),
+                    ("copy.jpg", b"same photo"),
+                    ("third.jpg", b"same photo"),
+                    ("unique.jpg", b"unique photo"),
+                    ("photo.jpg.json", b'{"title":"photo.jpg"}'),
+                ],
+            )
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            assert (await daemon.inbox.status())["duplicate_files"] == 2
+            await daemon.store.initialize()
+            await daemon.store.initialize()
+            assert (await daemon.inbox.status())["duplicate_files"] == 2
+            async with await daemon.store.connect() as conn:
+                await conn.execute("DELETE FROM ingest_statistics")
+            await daemon.store.initialize()
+            assert (await daemon.inbox.status())["duplicate_files"] == 0
+            archive(
+                daemon.root / "ingest-inbox" / "new-duplicate.tgz",
+                [("copy.jpg", b"same photo")],
+            )
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            assert (await daemon.inbox.status())["duplicate_files"] == 1
+            items = (await daemon.store.portal_list())["items"]
+            for item in items:
+                assert (await daemon.store.review_trash(item["id"]))["found"]
+            assert (await daemon.store.trash_empty(confirmed=True))["deleted"] == 2
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT count(*) AS n FROM item_cleanup_backups"
+                )
+                assert (await cursor.fetchone())["n"] == 0
+            await daemon.store.initialize()
+            assert (await daemon.inbox.status())["duplicate_files"] == 1
         finally:
             await daemon.shutdown()
 
@@ -391,8 +499,8 @@ def test_status_counts_files_and_estimates_current_analysis_queue(daemon):
                     (uuid.UUID(ids[0]),),
                 )
                 await conn.execute(
-                    """INSERT INTO analysis_metrics (item_id,kind,duration_seconds)
-                       VALUES (%s,'image',10)""",
+                    """INSERT INTO analysis_metrics (item_id,kind,duration_seconds,processing_seconds)
+                       VALUES (%s,'image',10,10)""",
                     (uuid.UUID(ids[0]),),
                 )
                 await conn.execute(
@@ -400,17 +508,18 @@ def test_status_counts_files_and_estimates_current_analysis_queue(daemon):
                        VALUES (%s,'image',100,%s - interval '1 second')""",
                     (uuid.UUID(ids[2]), daemon.started_at),
                 )
+            assert (await daemon.ingest_status())["average_analysis_seconds"] == 10
             await daemon.store.review_trash(ids[2])
             if daemon.disk_usage_task is not None:
                 await daemon.disk_usage_task
-            daemon.work_seconds = 20
+            daemon.work_seconds = 1000
             status = await daemon.ingest_status()
             assert status["archived_files"] == 3
             assert status["queued_files"] == 1
             assert status["processed_files"] == 1
             assert status["queued_analysis"] == 2
             assert status["average_analysis_seconds"] == 10
-            assert status["average_ingest_uptime_seconds"] == 20
+            assert status["average_ingest_uptime_seconds"] == 10
             assert status["analysis_eta_seconds"] == 20
             assert status["disk_usage_bytes"] > 0
             assert status["submission_jobs"] == {"complete": 4}
@@ -697,12 +806,14 @@ def test_legacy_duplicates_merge_sources_metadata_and_review_state(daemon, monke
             monkeypatch.setattr(daemon.store, "_delete_item", fail_after_merge)
             with pytest.raises(RuntimeError, match="synthetic merge failure"):
                 await daemon.store.initialize()
+            assert (await daemon.inbox.status())["duplicate_files"] == 0
             assert (
                 len((await daemon.store.portal_list(include_nsfw=True))["items"]) == 2
             )
             monkeypatch.setattr(daemon.store, "_delete_item", delete_item)
             await daemon.store.initialize()
             await daemon.store.initialize()
+            assert (await daemon.inbox.status())["duplicate_files"] == 0
             assert [
                 item["id"]
                 for item in (await daemon.store.portal_list(include_nsfw=True))["items"]

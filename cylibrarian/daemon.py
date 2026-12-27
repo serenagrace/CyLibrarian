@@ -434,6 +434,8 @@ class LibrarianDaemon(ServiceDaemon):
             "ingest_retry": self.ingest_retry,
             "inbox_pending": self.inbox.pending,
             "inbox_approve": self.inbox.approve,
+            "mobile_status": self.inbox.mobile_status,
+            "mobile_queue": self.inbox.mobile_queue,
             "ingest_gpu_enable": self.ingest_gpu_enable,
             "ingest_cpu_enable": self.ingest_cpu_enable,
             "prepare_gpu_workload": self.prepare_gpu_workload,
@@ -552,10 +554,13 @@ class LibrarianDaemon(ServiceDaemon):
         result["remote_worker_statistics"] = self.remote_worker.status()
         async with await self.store.connect() as conn:
             cursor = await conn.execute(
-                "SELECT count(*) AS count FROM analysis_metrics WHERE completed_at >= %s",
+                """SELECT avg(processing_seconds) AS seconds FROM analysis_metrics
+                   WHERE completed_at >= %s AND NOT remote""",
                 (self.started_at,),
             )
-            completed = (await cursor.fetchone())["count"]
+            result["average_ingest_uptime_seconds"] = (await cursor.fetchone())[
+                "seconds"
+            ]
         now = time.monotonic()
         task = self.disk_usage_task
         if task is not None and task.done():
@@ -575,9 +580,6 @@ class LibrarianDaemon(ServiceDaemon):
         result["disk_usage_bytes"] = self.disk_usage_bytes
         result["active_seconds"] = self.work_seconds + (
             now - self.work_started if self.work_started is not None else 0
-        )
-        result["average_ingest_uptime_seconds"] = (
-            result["active_seconds"] / completed if completed else None
         )
         average = result["average_analysis_seconds"]
         queued = result["queued_analysis"]

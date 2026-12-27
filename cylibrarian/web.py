@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -20,10 +21,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from PIL import Image
 
+from .inbox import IMAGE_SUFFIXES
 from .media import MediaError, VideoCache
 from .portal_auth import load_credentials, verify_password
 from .remote_auth import load_token
 from .remote_worker import MAX_IMAGE_BYTES
+from .store import contributor_name
 from .tagger import image_preview
 
 PRIVATE_NETWORKS = tuple(
@@ -265,7 +268,13 @@ def create_router(context):
                 operation,
                 timeout=(
                     120
-                    if operation in {"trash_empty", "worker_claim", "worker_complete"}
+                    if operation
+                    in {
+                        "trash_empty",
+                        "worker_claim",
+                        "worker_complete",
+                        "mobile_queue",
+                    }
                     else 15
                 ),
                 **arguments,
@@ -290,7 +299,14 @@ def create_router(context):
             "guidance": ("worker_guidance", {"client", "lease", "first", "second"}),
             "complete": (
                 "worker_complete",
-                {"client", "lease", "visual", "refined_first", "refined_second"},
+                {
+                    "client",
+                    "lease",
+                    "visual",
+                    "refined_first",
+                    "refined_second",
+                    "processing_seconds",
+                },
             ),
             "release": ("worker_release", {"client", "lease"}),
             "release_many": ("worker_release_many", {"client", "leases"}),
@@ -466,6 +482,83 @@ def create_router(context):
             media_type="application/json",
             headers=SECURITY_HEADERS,
         )
+
+    @router.post("/canalave/mobile/status")
+    async def mobile_status(request: Request, token=Depends(session_check)):
+        check_origin(request)
+        body = await json_body(request)
+        digest = body.get("sha256")
+        if (
+            not {"sha256"} <= set(body) <= {"sha256", "contributor"}
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise HTTPException(400)
+        try:
+            contributor = (
+                contributor_name(body["contributor"]) if "contributor" in body else None
+            )
+        except ValueError:
+            raise HTTPException(400) from None
+        result = await call("mobile_status", digest=digest, contributor=contributor)
+        return Response(
+            json.dumps(result), media_type="application/json", headers=SECURITY_HEADERS
+        )
+
+    @router.post("/canalave/mobile/upload")
+    async def mobile_upload(request: Request, token=Depends(session_check)):
+        check_origin(request)
+        digest = request.headers.get("x-content-sha256", "")
+        try:
+            filename = base64.b64decode(
+                request.headers.get("x-filename", ""), validate=True
+            ).decode("utf-8")
+            contributor = contributor_name(
+                base64.b64decode(
+                    request.headers.get("x-contributor", ""), validate=True
+                ).decode("utf-8")
+            )
+            if (
+                not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not filename
+                or filename != Path(filename).name
+                or not filename.isprintable()
+                or len(filename.encode("utf-8")) > 160
+                or Path(filename).suffix.lower() not in IMAGE_SUFFIXES
+            ):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            raise HTTPException(400) from None
+        stage = await call("prepare_upload")
+        path = root / "staging" / stage["token"]
+        hasher = hashlib.sha256()
+        size = 0
+        try:
+            with path.open("wb") as file:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > 100 * 1024 * 1024:
+                        raise HTTPException(413)
+                    hasher.update(chunk)
+                    await asyncio.to_thread(file.write, chunk)
+                await asyncio.to_thread(file.flush)
+                await asyncio.to_thread(os.fsync, file.fileno())
+            if not size or hasher.hexdigest() != digest:
+                raise HTTPException(400)
+            result = await call(
+                "mobile_queue",
+                token=stage["token"],
+                digest=digest,
+                filename=filename,
+                contributor=contributor,
+            )
+            return Response(
+                json.dumps(result),
+                media_type="application/json",
+                headers=SECURITY_HEADERS,
+            )
+        finally:
+            path.unlink(missing_ok=True)
 
     operations = {
         "browse": (

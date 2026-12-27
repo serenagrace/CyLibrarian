@@ -43,6 +43,81 @@ def test_desktop_rejects_mismatched_analysis_protocol():
         )
 
 
+@pytest.mark.parametrize("supports_timing", [True, False])
+def test_desktop_processing_time_excludes_download(monkeypatch, supports_timing):
+    async def run():
+        clock = [0]
+        monkeypatch.setattr(
+            "cylibrarian.remote_client.time",
+            SimpleNamespace(monotonic=lambda: clock[0]),
+            raising=False,
+        )
+
+        class Model:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def analyze(self, *args, **kwargs):
+                clock[0] += 2
+                return "model", {"safety": "safe", "tags": []}
+
+        def visual(*args):
+            clock[0] += 4
+            return {}
+
+        monkeypatch.setattr("cylibrarian.remote_client.Tagger", Model)
+        worker = DesktopWorker(
+            "https://canalave.test", "a" * 64, SimpleNamespace(analyze=visual), 4, None
+        )
+        worker.heartbeat = AsyncMock()
+
+        async def image(*args):
+            clock[0] += 1000
+
+        worker.image = image
+        completed = []
+
+        async def call(session, operation, **kwargs):
+            if operation == "guidance":
+                clock[0] += 3
+                return {}
+            completed.append(kwargs)
+            return {"complete": True}
+
+        worker.call = call
+        await worker.process(
+            None,
+            {
+                "lease": str(uuid.uuid4()),
+                "protocol": analysis_protocol(),
+                "processing_timing": supports_timing,
+                "kind": "image",
+                "preview": "",
+                "first_model": "one",
+                "second_model": "two",
+            },
+        )
+        if supports_timing:
+            assert completed[0]["processing_seconds"] == 11
+        else:
+            assert "processing_seconds" not in completed[0]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("seconds", [-1, True, float("nan"), float("inf"), 10**400])
+def test_remote_rejects_invalid_processing_duration(seconds):
+    from cylibrarian.remote_worker import RemoteWorker
+
+    worker = RemoteWorker(None, True)
+    with pytest.raises(ValueError, match="Invalid processing duration"):
+        asyncio.run(
+            worker.complete(
+                str(uuid.uuid4()), str(uuid.uuid4()), {}, processing_seconds=seconds
+            )
+        )
+
+
 def test_desktop_gpu_budget(monkeypatch):
     monkeypatch.setattr(
         "cylibrarian.remote_client.subprocess.run",
@@ -277,27 +352,32 @@ def test_worker_display_noninteractive_deduplicates_warnings():
 def test_batch_worker_respects_memory_limit_and_groups_model_passes(monkeypatch):
     async def run():
         calls = []
+        completed = []
+        clock = [0]
+        monkeypatch.setattr(
+            "cylibrarian.remote_client.time",
+            SimpleNamespace(monotonic=lambda: clock[0]),
+            raising=False,
+        )
 
         class Model:
             def __init__(self, first, *args, **kwargs):
                 self.model = first
 
             async def analyze(self, kind, content, preview, **kwargs):
+                clock[0] += 2
                 calls.append((self.model, preview))
                 return self.model, {"safety": "safe", "tags": []}
+
+        def visual(image, preview):
+            clock[0] += 4
+            return {"tags": [], "ocr": "", "faces": [], "similarity_hash": None}
 
         monkeypatch.setattr("cylibrarian.remote_client.Tagger", Model)
         worker = BatchWorker(
             "https://canalave.test",
             "a" * 64,
-            SimpleNamespace(
-                analyze=lambda image, preview: {
-                    "tags": [],
-                    "ocr": "",
-                    "faces": [],
-                    "similarity_hash": None,
-                }
-            ),
+            SimpleNamespace(analyze=visual),
             4,
             None,
             None,
@@ -308,6 +388,7 @@ def test_batch_worker_respects_memory_limit_and_groups_model_passes(monkeypatch)
             {
                 "lease": str(uuid.uuid4()),
                 "protocol": analysis_protocol(),
+                "processing_timing": True,
                 "kind": "image",
                 "preview": str(index),
                 "size_bytes": 3,
@@ -320,9 +401,13 @@ def test_batch_worker_respects_memory_limit_and_groups_model_passes(monkeypatch)
 
         async def call(session, operation, **kwargs):
             if operation == "claim":
+                clock[0] += 100
                 return {"job": next(queue)}
             if operation == "guidance":
+                clock[0] += 3
                 return {}
+            if operation == "complete":
+                completed.append(kwargs)
             return {"complete": True, "released": 1}
 
         worker.call = call
@@ -331,8 +416,10 @@ def test_batch_worker_respects_memory_limit_and_groups_model_passes(monkeypatch)
         assert len(batch) == 2 and worker.cached_bytes == 8
         assert await worker.prefetch(None) == []
         assert worker.cached_bytes == 8
+        clock[0] += 1000
         await worker.analyze_batch(None, batch)
         assert calls == [("one", "0"), ("one", "1"), ("two", "0"), ("two", "1")]
+        assert [result["processing_seconds"] for result in completed] == [11, 11]
         assert worker.cached_bytes == 0 and not worker.leases
 
     asyncio.run(run())
@@ -590,17 +677,22 @@ def test_remote_worker_leases_and_completes_without_local_duplication(daemon):
                 "faces": [],
                 "similarity_hash": None,
             }
-            daemon.remote_worker.jobs[uuid.UUID(lease)]["started"] -= 10
-            result = await daemon.remote_worker.complete(client, lease, visual)
+            daemon.remote_worker.jobs[uuid.UUID(lease)]["started"] -= 1000
+            result = await daemon.remote_worker.complete(
+                client, lease, visual, processing_seconds=2
+            )
             assert result == {"complete": True}
             status = (await daemon.ingest_status())["remote_worker_statistics"]
             workers = {worker["id"]: worker for worker in status["workers"]}
             assert status["files_processed"] == 1
-            assert status["average_seconds"] >= 10
+            assert 2 <= status["average_seconds"] < 5
             assert workers[client]["files_processed"] == 1
             assert workers[client]["average_seconds"] == status["average_seconds"]
             assert workers[other_client]["files_processed"] == 0
             assert workers[other_client]["average_seconds"] is None
+            assert (await daemon.ingest_status())[
+                "average_ingest_uptime_seconds"
+            ] is None
             detail = await daemon.store.portal_item(first["item_id"])
             assert set(detail["tags"]) >= {"garden", "flower"}
             assert any(
@@ -626,7 +718,7 @@ def test_remote_worker_leases_and_completes_without_local_duplication(daemon):
                 other_client, other_job["lease"], baseline, baseline
             )
             await daemon.remote_worker.complete(
-                other_client, other_job["lease"], visual
+                other_client, other_job["lease"], visual, processing_seconds=4
             )
             status = daemon.remote_worker.status()
             workers = {worker["id"]: worker for worker in status["workers"]}
@@ -640,6 +732,23 @@ def test_remote_worker_leases_and_completes_without_local_duplication(daemon):
                 )
                 / 2
             )
+            third, _ = await add_image(daemon, "green")
+            untimed = (await daemon.remote_worker.claim(other_client))["job"]
+            await daemon.remote_worker.guidance(
+                other_client, untimed["lease"], baseline, baseline
+            )
+            await daemon.remote_worker.complete(other_client, untimed["lease"], visual)
+            assert daemon.remote_worker.status()["files_processed"] == 3
+            assert (
+                daemon.remote_worker.status()["average_seconds"]
+                == status["average_seconds"]
+            )
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT count(*) AS n FROM analysis_metrics WHERE item_id=%s",
+                    (third["item_id"],),
+                )
+                assert (await cursor.fetchone())["n"] == 0
             assert data
             assert second
         finally:

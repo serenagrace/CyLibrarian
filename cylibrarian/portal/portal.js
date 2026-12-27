@@ -1481,11 +1481,12 @@ async function updateStatus() {
     `Connected desktop workers: ${data.connected_workers ?? 0}`,
     `Inbox jobs: ${jobs}`,
     `Submission jobs: ${submissions}`,
+    `Duplicate files discarded: ${data.duplicate_files ?? "Unavailable"} (metadata retained)`,
     `Files queued for analysis: ${data.queued_files ?? "Unavailable"}`,
     `Files analyzed or skipped: ${data.processed_files ?? "Unavailable"}`,
     `Active ingest time since startup: ${duration(data.active_seconds)}`,
     `Average analysis time: ${duration(data.average_analysis_seconds)}`,
-    `Active ingest time per completed analysis this uptime: ${duration(data.average_ingest_uptime_seconds)}`,
+    `Average local processing time this uptime: ${duration(data.average_ingest_uptime_seconds)}`,
     ...remoteStats,
     ...(recent.length ? ["Recent inbox jobs:", ...recent] : []),
     ...(recentSubmissions.length ? ["Recent submission jobs:", ...recentSubmissions] : [])
@@ -1525,7 +1526,7 @@ async function loadInboxPending(force = false) {
     const form = node("form");
     const label = node("label", `${job.name} (${diskSize(job.size_bytes)}) — Contributor `);
     const input = node("input");
-    input.value = "Serena";
+    input.value = job.contributor || "Serena";
     input.maxLength = 100;
     input.required = true;
     label.append(input);

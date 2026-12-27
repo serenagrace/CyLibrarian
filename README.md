@@ -21,6 +21,13 @@ Submit with `/canalave text`, `/canalave file`, or `/canalave url`.
 Use `/canalave search`, `/library`, and `/ingest` for search, review, and ingest controls.
 Inbox files require approval before import.
 
+The Android client can submit photos through the private HTTPS portal. Mobile
+uploads use the same portal authentication and network restrictions, preserve
+the supplied contributor, and remain in the inbox until approved. A matching
+archived or pending photo gains the contributor without another upload or
+duplicate count. Configure any reverse proxy to accept request bodies up to
+100 MiB and allow upload time.
+
 ## FAQ
 
 **How are texts handled?** Text documents have a separate library tab, reader,
@@ -46,6 +53,20 @@ The top-right Menu contains NSFW, Ingest, and Log out controls. Texts show only
 Browse and Trash navigation. Media selection supports photos and videos.
 Ingest progress updates do not reload the current browse page; search or navigate
 to refresh the listing.
+
+**Are duplicate imports tracked?** Ingest shows a cumulative duplicate-files
+discarded count. Exact-byte duplicates share one file; their contributors,
+sources, and recognized metadata remain attached. The counter survives restarts
+and emptying Trash. It starts at zero on upgrade because historical cleanup
+records do not reliably distinguish queued imports from other merges.
+
+**What do average ingest times measure?** Completed photos contribute their
+actual processing durations, not queue, prefetch, or buffer time. Batch timing
+sums each photo's processing passes without waits for other photos. The local
+uptime average excludes remote work; remote averages use measured worker
+processing plus server finalization. Update desktop workers for timing reports.
+Older workers still complete jobs, but untimed jobs and legacy timing records
+do not contribute to averages.
 
 **How do series work?** Create a series from an archived item and add other
 items in the portal. A series can contain media files and text documents.

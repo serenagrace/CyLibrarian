@@ -2717,7 +2717,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "document.querySelector('#archive-stats').textContent.includes('12') && "
                                     "document.querySelector('#archive-stats').textContent.includes('2.0 KiB') && "
                                     "document.querySelector('#analysis-eta').textContent.includes('10s') && "
-                                    "document.querySelector('#status').textContent.includes('analysis this uptime: 13s') && "
+                                    "document.querySelector('#status').textContent.includes('Average local processing time this uptime: 13s') && "
                                     "document.querySelector('#status').textContent.includes('Connected desktop workers: 2') && "
                                     "document.querySelector('#progress-label').textContent.includes('0/1')"
                                 ):
