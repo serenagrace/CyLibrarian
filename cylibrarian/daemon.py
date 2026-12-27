@@ -247,6 +247,7 @@ class LibrarianDaemon(ServiceDaemon):
                 self.ingest_permit.set()
             self.ingest_active = 0
             self.analysis_active = False
+            self.prefer_deletion = False
             self.local_batch = set()
             self.remote_worker = RemoteWorker(self, remote_enabled)
             self.work_active = 0
@@ -458,6 +459,8 @@ class LibrarianDaemon(ServiceDaemon):
             "portal_collection_create": self.store.portal_collection_create,
             "portal_collection_dissolve": self.store.portal_collection_dissolve,
             "portal_collection_change": self.store.portal_collection_change,
+            "deletion_list": self.store.deletion_list,
+            "deletion_decide": self.store.deletion_decide,
             "series_create": self.store.series.create,
             "series_add": self.store.series.add,
             "series_get": self.store.series.get,
@@ -491,10 +494,17 @@ class LibrarianDaemon(ServiceDaemon):
         return {"token": token, "path": str(path)}
 
     async def submit(
-        self, kind, value, item_name, nsfw, provenance, contributor="Serena"
+        self,
+        kind,
+        value,
+        item_name,
+        nsfw,
+        provenance,
+        contributor="Serena",
+        source_kind="discord",
     ):
         return await self.store.submit(
-            kind, value, item_name, nsfw, provenance, contributor
+            kind, value, item_name, nsfw, provenance, contributor, source_kind
         )
 
     async def search(self, query, include_nsfw=False):
@@ -709,6 +719,13 @@ class LibrarianDaemon(ServiceDaemon):
         collection_id=None,
         contributors=None,
         item_kind="all",
+        date_from=None,
+        date_to=None,
+        include_tags=None,
+        exclude_tags=None,
+        chronological=False,
+        timeline=False,
+        deletion_suggested=False,
     ):
         return await self.store.portal_list(
             query,
@@ -720,6 +737,13 @@ class LibrarianDaemon(ServiceDaemon):
             collection_id,
             contributors,
             item_kind,
+            date_from,
+            date_to,
+            include_tags,
+            exclude_tags,
+            chronological,
+            timeline,
+            deletion_suggested,
         )
 
     async def portal_item(self, item_id, include_nsfw=False, nsfw_only=False):
@@ -757,6 +781,10 @@ class LibrarianDaemon(ServiceDaemon):
                        WHERE j.status='queued' AND i.trashed_at IS NULL
                      UNION ALL SELECT 1 FROM analysis_jobs a JOIN items i ON i.id=a.item_id
                        WHERE a.status='queued' AND i.trashed_at IS NULL
+                     UNION ALL SELECT 1 FROM deletion_checks d JOIN items i ON i.id=d.item_id
+                       WHERE d.status='queued' AND d.next_attempt_at<=now() AND i.trashed_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                       AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)
                      UNION ALL SELECT 1 FROM inbox_jobs
                        WHERE status='processing' OR (status='queued' AND approved)
                    ) AS pending""")
@@ -779,6 +807,17 @@ class LibrarianDaemon(ServiceDaemon):
                        AND (a.remote_lease_until IS NULL OR a.remote_lease_until <= clock_timestamp())
                        AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL
                        AND i.kind IN ('text','file')
+                   ) AS pending""")
+            return (await cur.fetchone())["pending"]
+
+    async def _has_deletion_work(self):
+        async with await self.store.connect() as conn:
+            cur = await conn.execute("""SELECT EXISTS (
+                     SELECT 1 FROM deletion_checks d JOIN items i ON i.id=d.item_id
+                     WHERE d.status='queued' AND d.next_attempt_at<=now()
+                       AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                       AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)
                    ) AS pending""")
             return (await cur.fetchone())["pending"]
 
@@ -1142,7 +1181,9 @@ class LibrarianDaemon(ServiceDaemon):
                 ):
                     await asyncio.sleep(1)
                     continue
-                if not await self._has_analysis_work():
+                analysis = await self._has_analysis_work()
+                deletion = await self._has_deletion_work()
+                if not analysis and not deletion:
                     await asyncio.sleep(1)
                     continue
                 if not self.ingest_permit.is_set():
@@ -1152,15 +1193,34 @@ class LibrarianDaemon(ServiceDaemon):
                 try:
                     with self._track_work():
                         await self._check_gpu_memory()
-                        if isinstance(self.tagger, EnsembleTagger):
+                        if deletion and (not analysis or self.prefer_deletion):
+                            try:
+                                for _ in range(self.analysis_batch_size):
+                                    if (
+                                        not self.ns.run
+                                        or not self.ingest_permit.is_set()
+                                        or await self.inbox.state() != "running"
+                                    ):
+                                        break
+                                    if not await self.store.deletion_check_next(
+                                        getattr(self.tagger, "first", self.tagger)
+                                    ):
+                                        break
+                            finally:
+                                await self.runtime.close()
+                            self.prefer_deletion = False
+                            notify = False
+                        elif isinstance(self.tagger, EnsembleTagger):
                             try:
                                 notify = await self._analyze_batch()
                             finally:
                                 await self.runtime.close()
+                            self.prefer_deletion = True
                         else:
                             notify = await self.store.analyze_next(
                                 self.tagger, self.vision, self.faces
                             )
+                            self.prefer_deletion = True
                 finally:
                     self.analysis_active = False
                     self.ingest_active -= 1

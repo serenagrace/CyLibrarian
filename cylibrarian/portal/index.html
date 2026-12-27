@@ -10,22 +10,19 @@
 <body>
   <header class="site-header">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">C</span>
-      <div><h1>Canalave</h1><p>Archive workspace</p></div>
+      <button id="sidebar-toggle" class="icon-button" aria-label="Open navigation" aria-expanded="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+      <div><h1 id="page-title">Canalave</h1></div>
     </div>
     <div class="header-actions">
       <details id="portal-menu" class="portal-menu" hidden>
         <summary aria-label="Portal menu">Menu</summary>
         <div class="portal-menu-content">
-          <label id="nsfw-control" class="nsfw-control menu-control" title="Show only items marked NSFW" hidden>
-            <span>NSFW only</span>
-            <input id="nsfw" type="checkbox" role="switch" aria-label="Browse NSFW only" autocomplete="off">
-            <span class="switch-track" aria-hidden="true"></span>
-          </label>
           <button type="button" data-panel="ingest">Ingest</button>
           <button id="logout" hidden>Log out</button>
         </div>
       </details>
+      <button id="filter-toggle" class="icon-button" aria-label="Filters" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8z"/></svg></button>
+      <button id="search-toggle" class="icon-button" aria-label="Search" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg></button>
     </div>
   </header>
   <main>
@@ -38,19 +35,51 @@
       </form>
     </section>
     <div id="app" hidden>
-      <nav aria-label="Library type">
+      <aside id="sidebar" class="sidebar" aria-label="Navigation" hidden>
+        <div class="sidebar-sections">
+        <details open><summary>Photos</summary>
+          <button data-side="photos-browse">Browse</button>
+          <button data-side="archive">Archive</button>
+          <button data-side="collections">Collections</button>
+          <button data-side="contributors">Contributors</button>
+          <button data-side="tags">Tags</button>
+          <button data-side="face-gallery">Faces</button>
+          <button data-side="photos-trash">Trash</button>
+        </details>
+        <details><summary>Text</summary>
+          <button data-side="text-browse">Browse</button>
+          <button data-side="text-trash">Trash</button>
+        </details>
+        <details><summary>Review</summary>
+          <button data-side="pending-review">Pending</button>
+          <button data-side="reviews">Tag Review</button>
+          <button data-side="faces">Face Review</button>
+          <button data-side="deletion-review">Suggested Deletions</button>
+        </details>
+        </div>
+        <div class="sidebar-bottom">
+          <button data-side="ingest"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6M10 22h4M8 14c-1.3-1.1-2-2.7-2-4a6 6 0 1 1 12 0c0 1.3-.7 2.9-2 4-.7.6-1 1.2-1 2H9c0-.8-.3-1.4-1-2z"/></svg>Ingest</button>
+          <button data-side="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2h4l.5 2.3a8 8 0 0 1 1.8.8l2-1.2 2.8 2.8-1.2 2a8 8 0 0 1 .8 1.8L23 11v3l-2.3.5a8 8 0 0 1-.8 1.8l1.2 2-2.8 2.8-2-1.2a8 8 0 0 1-1.8.8L14 23h-4l-.5-2.3a8 8 0 0 1-1.8-.8l-2 1.2-2.8-2.8 1.2-2a8 8 0 0 1-.8-1.8L1 14v-3l2.3-.5a8 8 0 0 1 .8-1.8l-1.2-2 2.8-2.8 2 1.2a8 8 0 0 1 1.8-.8z"/><circle cx="12" cy="12.5" r="3"/></svg>Settings</button>
+          <label id="nsfw-control" class="nsfw-control" title="Include items marked NSFW" hidden>
+            <span>Include NSFW</span>
+            <input id="nsfw" type="checkbox" role="switch" aria-label="Include NSFW items" autocomplete="off">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+      </aside>
+      <nav aria-label="Library type" class="legacy-nav">
         <button id="mode-media" type="button" aria-pressed="true">Media</button>
         <button id="mode-text" type="button" aria-pressed="false">Texts</button>
       </nav>
-      <p class="notice">Images display automatically and may contain explicit content, even after classification.</p>
-      <section class="progress-panel" aria-label="Ingest progress">
+      <p class="notice">Images may contain explicit content, even after classification.</p>
+      <section class="progress-panel" aria-label="Ingest progress" hidden>
         <h2>Ingest progress</h2>
         <progress id="progress" max="1" value="0"></progress>
         <p id="progress-label">Loading progress…</p>
         <p id="archive-stats">Loading archive statistics…</p>
         <p id="analysis-eta">Loading analysis ETA…</p>
       </section>
-      <nav aria-label="Portal sections">
+      <nav aria-label="Portal sections" class="legacy-nav">
         <button data-panel="browse">Browse</button>
         <button data-panel="tag-page">Tags</button>
         <button data-panel="reviews">Tag review</button>
@@ -61,10 +90,11 @@
       </nav>
       <section id="browse">
         <h2>Browse archive</h2>
-        <form id="search-form">
+        <form id="search-form" hidden>
           <label>Search <input id="query" maxlength="200" placeholder="Names, tags, OCR, metadata"></label>
           <button type="submit">Search</button>
         </form>
+        <div class="legacy-filters">
         <form id="collection-create"><label>New collection <input id="collection-name" maxlength="100" required></label><button>Create</button></form>
         <label>Collection <select id="collection-filter"><option value="">All collections</option></select></label>
         <button id="collection-dissolve" type="button" disabled>Dissolve selected collection</button>
@@ -72,8 +102,9 @@
           <button type="button" id="contributors-all">Show everyone</button>
           <div id="contributors"></div>
         </details>
+        </div>
         <div id="tag-filter"></div>
-        <div id="media-actions">
+        <details id="media-actions"><summary>Selection tools</summary>
         <div class="row">
           <button type="button" id="browse-select-all">Select media on page</button>
           <button type="button" id="browse-clear">Clear selection</button>
@@ -88,10 +119,44 @@
           <label>Collection <select id="browse-collection"><option value="">Choose collection</option></select></label>
           <button type="submit" id="browse-collection-selected">Add selected to collection</button>
         </form>
-        </div>
+        </details>
         <div id="results"></div>
+        <div id="load-more" aria-hidden="true"></div>
+        <div id="date-rail" class="date-rail" hidden aria-label="Browse by date">
+          <div id="date-years"></div>
+          <button id="date-handle" type="button" aria-label="Drag to browse photos by date"></button>
+        </div>
         <nav class="row" aria-label="Browse pages"><button id="previous" hidden>Previous</button><span id="page-numbers" class="row"></span><button id="next" hidden>Next</button></nav>
       </section>
+      <section id="collection-page" hidden><h2>Collections</h2>
+        <form id="new-collection"><label>Name <input id="new-collection-name" maxlength="100" required></label><button>Create</button></form>
+        <div id="collection-list"></div>
+      </section>
+      <section id="contributor-page" hidden><h2>Contributors</h2><div id="contributor-list"></div></section>
+      <section id="deletion-review" hidden><h2>Suggested deletions</h2>
+        <p>Suggestions stay in the library until you choose Keep, Archive, or Delete.</p>
+        <p id="deletion-progress" aria-live="polite"></p>
+        <div id="deletion-items" class="grid"></div>
+        <nav class="row"><button id="deletion-previous" type="button" hidden>Previous</button><button id="deletion-next" type="button" hidden>Next</button></nav>
+      </section>
+      <section id="settings-page" hidden><h2>Settings</h2>
+        <p>Images may contain explicit content, even after classification.</p>
+        <label><input id="settings-nsfw" type="checkbox"> Include NSFW items</label>
+        <p>Use the menu at the top right to sign out.</p>
+        <label>Appearance <select id="appearance"><option value="system">Match system</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+        <label>Accent colors <select id="accent-colors"><option value="canalave">Canalave</option><option value="system">System</option></select></label>
+        <p>System accent colors depend on your browser and device.</p>
+      </section>
+      <dialog id="filters-dialog"><form id="filters-form">
+        <h2>Filters</h2>
+        <label>Start date <input id="date-from" type="date"></label>
+        <label>End date <input id="date-to" type="date"></label>
+        <label>Include all tags <input id="include-tags" placeholder="Comma separated"></label>
+        <label>Exclude tags <input id="exclude-tags" placeholder="Comma separated"></label>
+        <label>Contributors <input id="filter-contributors" placeholder="Comma separated"></label>
+        <label><input id="suggested-only" type="checkbox"> Suggested deletions only</label>
+        <div class="row"><button type="button" id="filters-clear">Clear</button><button type="button" id="filters-cancel">Cancel</button><button>Apply</button></div>
+      </form></dialog>
       <section id="item-page" hidden>
         <button id="back-to-browse">Back to browse</button>
         <article id="detail"></article>

@@ -11,7 +11,7 @@ import re
 import tempfile
 import time
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -378,6 +378,18 @@ ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS remote_lease uuid;
 ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS remote_lease_until timestamptz;
 CREATE INDEX IF NOT EXISTS analysis_jobs_ready_idx
     ON analysis_jobs (status, next_attempt_at);
+CREATE TABLE IF NOT EXISTS deletion_checks (
+    item_id uuid PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    status text NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued','clear','suggested','kept','archived','deleted')),
+    reason text NOT NULL DEFAULT '',
+    model text,
+    error text,
+    next_attempt_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS deletion_checks_ready_idx
+    ON deletion_checks (status, next_attempt_at);
 CREATE TABLE IF NOT EXISTS review_queue (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     item_id uuid NOT NULL REFERENCES items(id),
@@ -399,6 +411,10 @@ CREATE TABLE IF NOT EXISTS collections (
 );
 ALTER TABLE collections ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'media'
     CHECK (kind IN ('media', 'text'));
+ALTER TABLE collections ADD COLUMN IF NOT EXISTS system_role text
+    CHECK (system_role IN ('archive', 'favorites'));
+CREATE UNIQUE INDEX IF NOT EXISTS collections_system_role_idx ON collections (system_role)
+    WHERE system_role IS NOT NULL;
 CREATE TABLE IF NOT EXISTS collection_items (
     collection_id uuid NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
     item_id uuid NOT NULL REFERENCES items(id),
@@ -570,6 +586,12 @@ class Store:
             if version is not None and version not in (1, 2):
                 raise RuntimeError("Unsupported Canalave schema version")
             await conn.execute(SCHEMA)
+            for role, name in (("archive", "Archive"), ("favorites", "Favorites")):
+                await conn.execute(
+                    """INSERT INTO collections (id,name,kind,system_role)
+                       VALUES (%s,%s,'media',%s) ON CONFLICT DO NOTHING""",
+                    (uuid.uuid4(), name, role),
+                )
             await conn.execute("""ALTER TABLE analysis_metrics
                    ADD COLUMN IF NOT EXISTS processing_seconds double precision,
                    ADD COLUMN IF NOT EXISTS remote boolean NOT NULL DEFAULT false""")
@@ -652,6 +674,12 @@ class Store:
                    FROM items i WHERE a.item_id=i.id AND a.status='skipped'
                      AND i.kind='file' AND i.archived_at IS NOT NULL
                      AND i.name ~* '[.](crw|svg|jfif|wmv)$'""")
+            await conn.execute("""INSERT INTO deletion_checks (item_id)
+                   SELECT i.id FROM items i JOIN analysis_jobs a ON a.item_id=i.id
+                   WHERE i.kind='file' AND i.archived_at IS NOT NULL AND a.status='complete'
+                     AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                     AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)
+                   ON CONFLICT DO NOTHING""")
         await self._delete_pending_blobs()
 
     async def _delete_pending_blobs(self):
@@ -796,7 +824,9 @@ class Store:
                 (eligible,),
             )
             cursor = await conn.execute(
-                "SELECT count(DISTINCT item_id) AS n FROM collection_items WHERE item_id=ANY(%s::uuid[])",
+                """SELECT count(DISTINCT ci.item_id) AS n FROM collection_items ci
+                   JOIN collections c ON c.id=ci.collection_id
+                   WHERE ci.item_id=ANY(%s::uuid[]) AND c.system_role IS NULL""",
                 (eligible,),
             )
             blocked = (await cursor.fetchone())["n"]
@@ -804,7 +834,9 @@ class Store:
                 """UPDATE items SET trashed_at=now() WHERE id=ANY(%s::uuid[])
                    AND trashed_at IS NULL AND (classification!='nsfw' OR %s)
                    AND (NOT %s OR classification='nsfw')
-                   AND NOT EXISTS (SELECT 1 FROM collection_items ci WHERE ci.item_id=items.id)
+                   AND NOT EXISTS (SELECT 1 FROM collection_items ci
+                       JOIN collections c ON c.id=ci.collection_id
+                       WHERE ci.item_id=items.id AND c.system_role IS NULL)
                    AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=items.id)
                    AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=items.id)
                    RETURNING id""",
@@ -843,7 +875,8 @@ class Store:
                 if await cursor.fetchone():
                     return {"found": False, "blocked_by_series": True}
                 cursor = await conn.execute(
-                    "SELECT 1 FROM collection_items WHERE item_id=%s LIMIT 1",
+                    """SELECT 1 FROM collection_items ci JOIN collections c ON c.id=ci.collection_id
+                       WHERE ci.item_id=%s AND c.system_role IS NULL LIMIT 1""",
                     (item_id,),
                 )
                 if await cursor.fetchone():
@@ -855,13 +888,14 @@ class Store:
             )
             return {"found": await cursor.fetchone() is not None}
 
-    async def trash_list(self, include_nsfw=False, query="", offset=0):
+    async def trash_list(self, include_nsfw=False, query="", offset=0, item_kind="all"):
         if (
             type(include_nsfw) is not bool
             or not isinstance(query, str)
             or len(query) > 200
             or type(offset) is not int
             or not 0 <= offset <= 1000000
+            or item_kind not in ("all", "media", "text")
         ):
             raise ValueError("Invalid trash filter")
         async with await self.connect() as conn:
@@ -870,11 +904,23 @@ class Store:
                 f"""SELECT i.id,i.name,i.kind,i.archived_at FROM items i
                    WHERE i.trashed_at IS NOT NULL
                    AND (i.classification!='nsfw' OR %s)
+                   AND (%s='all' OR (%s='text' AND i.kind='text')
+                        OR (%s='media' AND i.kind!='text'))
                    AND (%s = '' OR {SEARCH_MATCH})
                    AND NOT EXISTS (SELECT 1 FROM trash_purge_items p
                        WHERE p.item_id=i.id AND p.trashed_at=i.trashed_at)
                    ORDER BY i.trashed_at DESC,i.id DESC LIMIT 31 OFFSET %s""",
-                (include_nsfw, query.strip(), terms, terms, patterns, offset),
+                (
+                    include_nsfw,
+                    item_kind,
+                    item_kind,
+                    item_kind,
+                    query.strip(),
+                    terms,
+                    terms,
+                    patterns,
+                    offset,
+                ),
             )
             rows = await cursor.fetchall()
             return {
@@ -1378,9 +1424,22 @@ class Store:
                 (list(remove),),
             )
 
-    async def submit(self, kind, value, name, nsfw, provenance, contributor="Serena"):
+    async def submit(
+        self,
+        kind,
+        value,
+        name,
+        nsfw,
+        provenance,
+        contributor="Serena",
+        source_kind="discord",
+    ):
         contributor = contributor_name(contributor)
-        if kind not in {"file", "text", "url"} or not isinstance(nsfw, bool):
+        if (
+            kind not in {"file", "text", "url"}
+            or not isinstance(nsfw, bool)
+            or source_kind not in {"discord", "android"}
+        ):
             raise ValueError("Invalid submission")
         if not isinstance(value, str) or not value or not isinstance(name, str):
             raise ValueError("Invalid submission")
@@ -1427,7 +1486,7 @@ class Store:
                 (
                     source_id,
                     item_id,
-                    "discord",
+                    source_kind,
                     value if kind == "url" else None,
                     json.dumps(provenance),
                 ),
@@ -1465,7 +1524,7 @@ class Store:
                           i.kind AS item_kind, i.name,
                           CASE WHEN j.kind IN ('story','story_text') THEN
                             (SELECT s.reference FROM sources s WHERE s.item_id=i.id
-                             AND s.kind='discord' ORDER BY s.imported_at LIMIT 1)
+                             AND s.kind IN ('discord','android') ORDER BY s.imported_at LIMIT 1)
                           ELSE i.content END AS content
                    FROM ingest_jobs j JOIN items i ON i.id = j.item_id
                    WHERE j.status = 'queued' AND i.trashed_at IS NULL ORDER BY j.created_at
@@ -2119,6 +2178,172 @@ class Store:
         details, preview = image
         return kind, details, preview
 
+    async def deletion_check_next(self, tagger):
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT d.item_id, i.name, i.sha256 FROM deletion_checks d
+                   JOIN items i ON i.id=d.item_id
+                   WHERE d.status='queued' AND d.next_attempt_at<=now()
+                     AND i.trashed_at IS NULL AND i.archived_at IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                     AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)
+                   ORDER BY d.next_attempt_at,i.created_at,i.id
+                   FOR UPDATE OF d SKIP LOCKED LIMIT 1"""
+            )
+            item = await cursor.fetchone()
+            if not item:
+                return False
+            try:
+                digest = item["sha256"]
+                if not isinstance(digest, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", digest
+                ):
+                    raise ValueError("Invalid media digest")
+                path = self.root / "blobs" / digest[:2] / digest
+                preview = await asyncio.to_thread(image_preview, path, item["name"])
+                kind = "image"
+                if preview is None:
+                    from .video import video_preview
+
+                    preview = await asyncio.to_thread(
+                        video_preview, path, item["name"], 2
+                    )
+                    kind = "video"
+                if preview is None:
+                    raise ValueError("Media preview unavailable")
+                model, result = await tagger.deletion_candidate(kind, preview[1])
+                if (
+                    not isinstance(model, str)
+                    or not isinstance(result, dict)
+                    or type(result.get("suggest")) is not bool
+                    or not isinstance(result.get("reason"), str)
+                    or len(result["reason"]) > 300
+                ):
+                    raise ValueError("Invalid deletion review response")
+            except (
+                AnalysisUnavailable,
+                OSError,
+                ValueError,
+                Image.DecompressionBombError,
+                Image.DecompressionBombWarning,
+            ):
+                await conn.execute(
+                    """UPDATE deletion_checks SET error='Media check unavailable; will retry.',
+                       next_attempt_at=now()+interval '5 minutes',updated_at=now()
+                       WHERE item_id=%s""",
+                    (item["item_id"],),
+                )
+                return True
+            await conn.execute(
+                """UPDATE deletion_checks SET status=%s,reason=%s,model=%s,
+                   error=NULL,updated_at=now() WHERE item_id=%s AND status='queued'
+                   AND NOT EXISTS (SELECT 1 FROM series_members sm
+                                   WHERE sm.item_id=deletion_checks.item_id)""",
+                (
+                    "suggested" if result["suggest"] else "clear",
+                    result["reason"].strip(),
+                    model,
+                    item["item_id"],
+                ),
+            )
+            return True
+
+    async def deletion_list(self, offset=0, include_nsfw=False):
+        if (
+            type(offset) is not int
+            or not 0 <= offset <= 1000000
+            or type(include_nsfw) is not bool
+        ):
+            raise ValueError("Invalid deletion review request")
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT i.id,i.name,d.reason FROM deletion_checks d
+                   JOIN items i ON i.id=d.item_id
+                   WHERE d.status='suggested' AND i.trashed_at IS NULL
+                     AND (i.classification!='nsfw' OR %s)
+                     AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                     AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)
+                   ORDER BY d.updated_at,i.id LIMIT 31 OFFSET %s""",
+                (include_nsfw, offset),
+            )
+            rows = await cursor.fetchall()
+            cursor = await conn.execute(
+                """SELECT count(*) FILTER (WHERE d.status='queued') AS queued,
+                          count(*) FILTER (WHERE d.status='queued' AND d.error IS NOT NULL) AS retrying
+                   FROM deletion_checks d JOIN items i ON i.id=d.item_id
+                   WHERE i.trashed_at IS NULL AND (i.classification!='nsfw' OR %s)
+                     AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                     AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)""",
+                (include_nsfw,),
+            )
+            progress = await cursor.fetchone()
+        return {
+            "items": [{**row, "id": str(row["id"])} for row in rows[:30]],
+            "more": len(rows) > 30,
+            "queued": progress["queued"],
+            "retrying": progress["retrying"],
+        }
+
+    async def deletion_decide(self, item_id, decision, include_nsfw=False):
+        item_id = uuid.UUID(item_id)
+        if (
+            decision not in ("keep", "archive", "delete")
+            or type(include_nsfw) is not bool
+        ):
+            raise ValueError("Invalid deletion review decision")
+        async with await self.connect() as conn:
+            await conn.execute(
+                "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
+                (item_id,),
+            )
+            cursor = await conn.execute(
+                """SELECT i.id FROM items i WHERE i.id=%s AND i.trashed_at IS NULL
+                     AND (i.classification!='nsfw' OR %s)
+                   FOR UPDATE""",
+                (item_id, include_nsfw),
+            )
+            item = await cursor.fetchone()
+            if not item:
+                return {"found": False}
+            cursor = await conn.execute(
+                """SELECT EXISTS (SELECT 1 FROM series_members WHERE item_id=%s)
+                   OR EXISTS (SELECT 1 FROM series WHERE item_id=%s) AS in_series""",
+                (item_id, item_id),
+            )
+            if (await cursor.fetchone())["in_series"]:
+                return {"found": False}
+            cursor = await conn.execute(
+                "SELECT status FROM deletion_checks WHERE item_id=%s FOR UPDATE",
+                (item_id,),
+            )
+            check = await cursor.fetchone()
+            if not check or check["status"] != "suggested":
+                return {"found": False}
+            if decision == "archive":
+                cursor = await conn.execute(
+                    """INSERT INTO collection_items (collection_id,item_id)
+                       SELECT id,%s FROM collections WHERE system_role='archive'
+                       ON CONFLICT (collection_id,item_id) DO UPDATE SET item_id=excluded.item_id
+                       RETURNING item_id""",
+                    (item_id,),
+                )
+                if not await cursor.fetchone():
+                    return {"found": False}
+            elif decision == "delete":
+                await conn.execute(
+                    "UPDATE items SET trashed_at=now() WHERE id=%s", (item_id,)
+                )
+            await conn.execute(
+                "UPDATE deletion_checks SET status=%s,updated_at=now() WHERE item_id=%s",
+                (
+                    {"keep": "kept", "archive": "archived", "delete": "deleted"}[
+                        decision
+                    ],
+                    item_id,
+                ),
+            )
+            return {"found": True}
+
     @staticmethod
     def _checkpoint_key(item, tagger):
         payload = [
@@ -2551,6 +2776,14 @@ class Store:
                    remote_lease_until=NULL, updated_at=now() WHERE item_id=%s""",
                 (model, result["safety"], item["item_id"]),
             )
+            if kind in {"image", "video"}:
+                await conn.execute(
+                    """INSERT INTO deletion_checks (item_id)
+                       SELECT %s WHERE NOT EXISTS (
+                           SELECT 1 FROM series_members WHERE item_id=%s)
+                       ON CONFLICT DO NOTHING""",
+                    (item["item_id"], item["item_id"]),
+                )
             if result["safety"] == "nsfw" and item["reviewed_nsfw"] is None:
                 await conn.execute(
                     "UPDATE items SET classification='nsfw' WHERE id=%s",
@@ -3469,14 +3702,25 @@ class Store:
         collection_id=None,
         contributors=None,
         item_kind="all",
+        date_from=None,
+        date_to=None,
+        include_tags=None,
+        exclude_tags=None,
+        chronological=False,
+        timeline=False,
+        deletion_suggested=False,
     ):
         if (
             not isinstance(query, str)
             or len(query) > 200
             or type(offset) is not int
-            or not 0 <= offset <= 1000000
+            or not 0 <= offset <= 2147483647
             or type(include_nsfw) is not bool
             or type(nsfw_only) is not bool
+            or type(chronological) is not bool
+            or type(timeline) is not bool
+            or type(deletion_suggested) is not bool
+            or (timeline and (not chronological or item_kind != "media"))
             or (nsfw_only and not include_nsfw)
             or not isinstance(tag, str)
             or len(tag) > 1024
@@ -3485,11 +3729,39 @@ class Store:
                 contributors is not None
                 and (not isinstance(contributors, list) or len(contributors) > 100)
             )
+            or any(
+                values is not None
+                and (
+                    not isinstance(values, list)
+                    or len(values) > 100
+                    or any(
+                        not isinstance(value, str) or not 1 <= len(value) <= 64
+                        for value in values
+                    )
+                )
+                for values in (include_tags, exclude_tags)
+            )
         ):
             raise ValueError("Invalid portal search")
+        for value in (date_from, date_to):
+            if value is not None:
+                try:
+                    if (
+                        not isinstance(value, str)
+                        or date.fromisoformat(value).isoformat() != value
+                    ):
+                        raise ValueError
+                except ValueError:
+                    raise ValueError("Invalid portal date") from None
+        if date_from is not None and date_to is not None and date_from > date_to:
+            raise ValueError("Invalid portal date range")
         contributors = [
             contributor_name(name).casefold() for name in (contributors or [])
         ]
+        include_tags = [normalize_tag(value) for value in (include_tags or [])]
+        exclude_tags = [normalize_tag(value) for value in (exclude_tags or [])]
+        if any(not value for value in include_tags + exclude_tags):
+            raise ValueError("Invalid portal tag filter")
         query = query.strip()
         tag = normalize_tag(tag)
         exclude_item = uuid.UUID(exclude_item) if exclude_item is not None else None
@@ -3508,6 +3780,19 @@ class Store:
                               ON child.id=sm.item_id WHERE sm.series_id=i.id AND child.kind='file'))))
                    AND (NOT %s OR i.classification = 'nsfw')
                    AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   AND (NOT %s OR EXISTS (
+                       SELECT 1 FROM deletion_checks dc WHERE
+                         dc.item_id=i.id AND dc.status='suggested'
+                         AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)))
+                   AND (%s::uuid IS NOT NULL OR NOT EXISTS (
+                       SELECT 1 FROM collection_items ci JOIN collections c ON c.id=ci.collection_id
+                       WHERE c.system_role='archive'
+                         AND (ci.item_id=i.id OR ci.item_id IN (
+                             SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id))
+                         AND NOT EXISTS (
+                             SELECT 1 FROM series_collection_overrides sco
+                             WHERE sco.series_id=i.id AND sco.collection_id=ci.collection_id
+                               AND NOT sco.included)))
                    AND (%s::uuid IS NULL OR EXISTS (
                        SELECT 1 FROM collection_items ci
                        WHERE ci.collection_id=%s::uuid
@@ -3524,6 +3809,14 @@ class Store:
                    AND (cardinality(%s::text[]) = 0 OR EXISTS (
                        SELECT 1 FROM item_contributors ic WHERE ic.item_id=i.id
                        AND ic.contributor_key=ANY(%s::text[])))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM unnest(%s::text[]) wanted
+                       WHERE NOT EXISTS (
+                           SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
+                           WHERE it.item_id=i.id AND t.name=wanted))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
+                       WHERE it.item_id=i.id AND t.name=ANY(%s::text[]))
                    """
         async with await self.connect() as conn:
             terms, patterns = await search_terms(conn, query)
@@ -3533,6 +3826,8 @@ class Store:
                 item_kind,
                 item_kind,
                 nsfw_only,
+                deletion_suggested,
+                collection_id,
                 collection_id,
                 collection_id,
                 exclude_item,
@@ -3541,6 +3836,8 @@ class Store:
                 tag,
                 contributors,
                 contributors,
+                include_tags,
+                exclude_tags,
             )
             search = (
                 PORTAL_SEARCH
@@ -3556,30 +3853,72 @@ class Store:
             order = (
                 "lower(coalesce(td.title,i.name)),i.id"
                 if item_kind == "text"
-                else """CASE WHEN p.taken IS NULL AND exif.date IS NULL AND video.date IS NULL AND f.file_date IS NULL
-                            THEN 1 ELSE 0 END, date DESC, i.id DESC"""
+                else (
+                    "i.date DESC, i.id DESC"
+                    if chronological
+                    else "CASE WHEN i.date_source='ingest' THEN 1 ELSE 0 END, i.date DESC, i.id DESC"
+                )
+            )
+            result_order = (
+                "lower(coalesce(result.text_title,result.name)),result.id"
+                if item_kind == "text"
+                else (
+                    "result.date DESC,result.id DESC"
+                    if chronological
+                    else "CASE WHEN result.date_source='ingest' THEN 1 ELSE 0 END,result.date DESC,result.id DESC"
+                )
+            )
+            timeline_sql = (
+                """, (SELECT COALESCE(json_agg(row_to_json(years) ORDER BY years.year DESC),
+                                      '[]'::json)
+                      FROM (SELECT left(date, 4) AS year, count(*) AS count
+                            FROM date_filtered GROUP BY left(date, 4)) years) AS timeline"""
+                if timeline
+                else ""
             )
             cur = await conn.execute(
                 f"""WITH candidates AS MATERIALIZED (
                        SELECT {candidate_columns} FROM items i WHERE {filters}
                    ), {search}, {PORTAL_DATES},
-                   page AS MATERIALIZED (
+                   dated AS MATERIALIZED (
                        SELECT i.*,
                            COALESCE(p.taken,exif.date,video.date,f.file_date,
                                to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD')) AS date,
                            CASE WHEN p.taken IS NOT NULL OR exif.date IS NOT NULL OR video.date IS NOT NULL THEN 'capture'
                                 WHEN f.file_date IS NOT NULL THEN 'file' ELSE 'ingest' END AS date_source
-                       FROM filtered i LEFT JOIN text_documents td ON td.item_id=i.id
+                       FROM filtered i
                        LEFT JOIN photo_dates p ON p.item_id=i.id
                        LEFT JOIN capture_dates exif ON exif.item_id=i.id AND exif.namespace='image'
                        LEFT JOIN capture_dates video ON video.item_id=i.id AND video.namespace='video'
                        LEFT JOIN file_dates f ON f.item_id=i.id
+                   ), date_filtered AS MATERIALIZED (
+                       SELECT * FROM dated WHERE (%s::text IS NULL OR date >= %s::text)
+                           AND (%s::text IS NULL OR date <= %s::text)
+                   ), page AS MATERIALIZED (
+                       SELECT i.* FROM date_filtered i
+                       LEFT JOIN text_documents td ON td.item_id=i.id
                        ORDER BY {order} LIMIT 31 OFFSET %s
                    )
-                   SELECT totals.total, result.* FROM (SELECT count(*) AS total FROM filtered) totals
+                   SELECT totals.total {timeline_sql}, result.* FROM (SELECT count(*) AS total FROM date_filtered) totals
                    LEFT JOIN LATERAL (
                    SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
                           EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id) AS is_series,
+                          EXISTS (SELECT 1 FROM collection_items ci
+                              JOIN collections c ON c.id=ci.collection_id
+                              WHERE c.system_role='favorites'
+                                AND (ci.item_id=i.id OR ci.item_id IN (
+                                    SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id))
+                                AND NOT EXISTS (SELECT 1 FROM series_collection_overrides sco
+                                    WHERE sco.series_id=i.id AND sco.collection_id=ci.collection_id
+                                      AND NOT sco.included)) AS favorite,
+                          EXISTS (SELECT 1 FROM collection_items ci
+                              JOIN collections c ON c.id=ci.collection_id
+                              WHERE c.system_role='archive'
+                                AND (ci.item_id=i.id OR ci.item_id IN (
+                                    SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id))
+                                AND NOT EXISTS (SELECT 1 FROM series_collection_overrides sco
+                                    WHERE sco.series_id=i.id AND sco.collection_id=ci.collection_id
+                                      AND NOT sco.included)) AS in_archive,
                           coalesce(td.title,i.name) AS text_title,
                           cover.name AS cover_name,cover.kind AS cover_kind,
                           td.author,td.publish_date,
@@ -3605,27 +3944,24 @@ class Store:
                        JOIN items child ON child.id=sm.item_id
                        WHERE sm.series_id=i.id ORDER BY sm.position LIMIT 1
                    ) cover ON true
-                   ORDER BY {
-                       "lower(coalesce(td.title,i.name)),i.id"
-                       if item_kind == "text"
-                       else "CASE WHEN i.date_source='ingest' THEN 1 ELSE 0 END,i.date DESC,i.id DESC"
-                   }
+                   ORDER BY {order}
                    ) result ON true
-                   ORDER BY {
-                       "lower(coalesce(result.text_title,result.name)),result.id"
-                       if item_kind == "text"
-                       else "CASE WHEN result.date_source='ingest' THEN 1 ELSE 0 END,result.date DESC,result.id DESC"
-                   }""",
-                (*parameters, offset),
+                   ORDER BY {result_order}""",
+                (*parameters, date_from, date_from, date_to, date_to, offset),
             )
             rows = await cur.fetchall()
             total = rows[0]["total"]
+            years = rows[0]["timeline"] if timeline else None
             rows = [
-                {key: value for key, value in row.items() if key != "total"}
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key not in ("total", "timeline")
+                }
                 for row in rows
                 if row["id"] is not None
             ]
-        return {
+        result = {
             "items": [
                 {**row, "id": str(row["id"]), "archived_at": bool(row["archived_at"])}
                 for row in rows[:30]
@@ -3633,6 +3969,9 @@ class Store:
             "more": len(rows) > 30,
             "total": total,
         }
+        if timeline:
+            result["timeline"] = years
+        return result
 
     async def portal_contributors(self, include_nsfw=False, nsfw_only=False):
         if (
@@ -4193,7 +4532,7 @@ class Store:
         item_id = uuid.UUID(item_id) if item_id is not None else None
         async with await self.connect() as conn:
             cur = await conn.execute(
-                """SELECT c.id,c.name,count(DISTINCT i.id) AS item_count,
+                """SELECT c.id,c.name,c.system_role,count(DISTINCT i.id) AS item_count,
                    bool_or(i.id=%s::uuid) AS contains_item
                    FROM collections c
                    LEFT JOIN collection_items ci ON ci.collection_id=c.id
@@ -4283,7 +4622,8 @@ class Store:
             raise ValueError("Confirm collection dissolution.")
         async with await self.connect() as conn:
             cur = await conn.execute(
-                "DELETE FROM collections WHERE id=%s AND kind=%s RETURNING id",
+                """DELETE FROM collections WHERE id=%s AND kind=%s
+                   AND system_role IS NULL RETURNING id""",
                 (collection_id, item_kind),
             )
             return {"found": await cur.fetchone() is not None}

@@ -83,7 +83,8 @@ vm.runInContext(`
   assert(calls.slice(0, 3).every(call => call.signal.aborted), "superseded requests must abort");
   assert.equal(calls[5].body.tag, "");
   assert.equal(calls[5].body.offset, 30);
-  assert.equal(calls[5].body.nsfw_only, true);
+  assert.equal(calls[5].body.include_nsfw, true);
+  assert.equal(calls[5].body.nsfw_only, false);
   calls[3].resolve({collections: []});
   calls[4].resolve({contributors: ["Serena"]});
   calls[5].resolve({total: 60, more: false, items: [

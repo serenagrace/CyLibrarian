@@ -29,12 +29,29 @@ let statusRequest = null;
 let browseController = null;
 let sessionRevision = 0;
 let navigationRevision = 0;
+let lastCollections = [];
+let deletionOffset = 0;
+let timelineYears = [];
+let timelineTotal = 0;
+let timelineStart = 0;
+let timelineEnd = 0;
+let moreLoading = false;
+let timelineTimer = null;
+let currentBrowsePayload = null;
+let viewerMessage = null;
 
 function message(text) {
   clearTimeout(messageTimer);
   $("message").textContent = text;
   $("message").hidden = !text;
-  if (text) messageTimer = setTimeout(() => { $("message").hidden = true; }, 7000);
+  if (viewerMessage?.isConnected) {
+    viewerMessage.textContent = text;
+    viewerMessage.hidden = !text;
+  }
+  if (text) messageTimer = setTimeout(() => {
+    $("message").hidden = true;
+    if (viewerMessage?.isConnected) viewerMessage.hidden = true;
+  }, 7000);
 }
 function tagProblemMessage(result) {
   const problems = [];
@@ -53,8 +70,8 @@ function button(text, action) {
   result.addEventListener("click", () => run(action));
   return result;
 }
-async function run(action) {
-  try { message(""); await action(); }
+async function run(action, clearMessage = true) {
+  try { if (clearMessage) message(""); await action(); }
   catch (error) {
     if (error.name === "AbortError") return;
     if (error.status === 401) showLogin();
@@ -68,7 +85,12 @@ function showLogin() {
   statusRequest = null;
   $("portal-menu").hidden = true;
   $("portal-menu").open = false;
+  $("sidebar").hidden = true;
+  $("sidebar-toggle").hidden = true;
+  $("filter-toggle").hidden = true;
+  $("search-toggle").hidden = true;
   $("nsfw").checked = false;
+  $("settings-nsfw").checked = false;
   textRequest++;
   clearInterval(progressTimer);
   progressTimer = null;
@@ -134,7 +156,15 @@ function videoType(name) {
 function panel(name) {
   navigationRevision++;
   if (name !== "item-page") textRequest++;
-  for (const id of ["browse", "item-page", "tag-page", "reviews", "pending-review", "faces", "face-gallery", "ingest", "trash"]) $(id).hidden = id !== name;
+  for (const id of ["browse", "item-page", "tag-page", "reviews", "pending-review", "faces", "face-gallery", "ingest", "trash", "collection-page", "contributor-page", "deletion-review", "settings-page"]) $(id).hidden = id !== name;
+  $("filter-toggle").hidden = name !== "browse";
+  $("search-toggle").hidden = name !== "browse";
+  $("date-rail").hidden = name !== "browse" || libraryKind !== "media";
+  const titles = {"browse": libraryKind === "text" ? "Text" : "Photos", "collection-page": "Collections",
+    "contributor-page": "Contributors", "tag-page": "Tags", "reviews": "Tag Review",
+    "pending-review": "Pending", "faces": "Face Review", "face-gallery": "Faces",
+    "ingest": "Ingest", "trash": "Trash", "settings-page": "Settings", "deletion-review": "Suggested Deletions"};
+  $("page-title").textContent = titles[name] || "Canalave";
   document.querySelectorAll("[data-panel]").forEach((entry) => {
     if (entry.dataset.panel === name || (name === "item-page" && entry.dataset.panel === "browse")) entry.setAttribute("aria-current", "page");
     else entry.removeAttribute("aria-current");
@@ -170,6 +200,7 @@ async function startApp(showLogout) {
   sessionRevision++;
   statusRequest = null;
   $("nsfw").checked = false;
+  $("settings-nsfw").checked = false;
   const url = new URL(location.href);
   url.searchParams.delete("nsfw");
   history.replaceState({}, "", url.pathname + url.search + url.hash);
@@ -177,6 +208,7 @@ async function startApp(showLogout) {
   $("logout").hidden = !showLogout;
   $("nsfw-control").hidden = false;
   $("app").hidden = false;
+  $("sidebar-toggle").hidden = false;
   $("portal-menu").hidden = false;
   libraryNavigation();
   panel("browse");
@@ -226,8 +258,10 @@ $("back-to-browse").addEventListener("click", () => run(async () => {
   await browse();
 }));
 $("nsfw").addEventListener("change", () => run(async () => {
+  $("settings-nsfw").checked = $("nsfw").checked;
   textRequest++;
   const navigation = navigationRevision;
+  const settingsOpen = !$("settings-page").hidden;
   const tagsOpen = !$("tag-page").hidden;
   const pendingOpen = !$("pending-review").hidden;
   const facesOpen = !$("face-gallery").hidden;
@@ -248,7 +282,7 @@ $("nsfw").addEventListener("change", () => run(async () => {
   $("face").replaceChildren();
   if (!await browse() || navigation !== navigationRevision) return;
   history.pushState({}, "", browsePath());
-  panel(tagsOpen ? "tag-page" : pendingOpen ? "pending-review" : facesOpen ? "face-gallery" : "browse");
+  panel(settingsOpen ? "settings-page" : tagsOpen ? "tag-page" : pendingOpen ? "pending-review" : facesOpen ? "face-gallery" : "browse");
   if (tagsOpen) await loadTags();
   if (pendingOpen) await loadPending();
   if (facesOpen) await loadFaceGallery();
@@ -262,7 +296,7 @@ async function loadPending() {
   pendingSelected.clear();
   pendingCount();
   $("pending-images").replaceChildren(node("p", "Loading pending images."));
-  const data = await api("pending-images", {offset: pendingOffset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
+  const data = await api("pending-images", {offset: pendingOffset, include_nsfw: includeNsfw(), nsfw_only: false});
   if (request !== pendingRequest) return;
   if (!data.items.length && pendingOffset > 0) {
     pendingOffset = Math.max(0, pendingOffset - 30);
@@ -310,7 +344,7 @@ $("pending-clear").addEventListener("click", () => {
 $("pending-trash-selected").addEventListener("click", () => run(async () => {
   if (!pendingSelected.size || !window.confirm(`Move ${pendingSelected.size} selected images to Trash?`)) return;
   const result = await api("pending-trash", {
-    item_ids: [...pendingSelected], include_nsfw: includeNsfw(), nsfw_only: includeNsfw()
+    item_ids: [...pendingSelected], include_nsfw: includeNsfw(), nsfw_only: false
   });
   await loadPending();
   await status();
@@ -319,7 +353,7 @@ $("pending-trash-selected").addEventListener("click", () => run(async () => {
 $("pending-previous").addEventListener("click", () => run(async () => { pendingOffset = Math.max(0, pendingOffset - 30); await loadPending(); }));
 $("pending-next").addEventListener("click", () => run(async () => { pendingOffset += 30; await loadPending(); }));
 async function loadTags() {
-  const data = await api("tags", {offset: tagOffset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), sort: $("tag-order").value});
+  const data = await api("tags", {offset: tagOffset, include_nsfw: includeNsfw(), nsfw_only: false, sort: $("tag-order").value});
   const list = $("tag-list");
   list.replaceChildren();
   if (!data.tags.length) list.append(node("p", "No tags found."));
@@ -366,7 +400,9 @@ async function browse(preserveSelection = false) {
   const kind = libraryKind;
   const selection = $("collection-filter").value;
   const bulkCollection = $("browse-collection").value;
-  const payload = {query: $("query").value, offset, include_nsfw: nsfw, nsfw_only: nsfw, collection_id: selection || null, tag: activeTag, exclude_item: excludedItem, contributors: [...contributorSelection], item_kind: kind};
+  const csv = (id) => $(id).value.split(",").map(value => value.trim()).filter(Boolean);
+  const filterContributors = csv("filter-contributors");
+  const payload = {query: $("query").value, offset, include_nsfw: nsfw, nsfw_only: false, collection_id: selection || null, tag: activeTag, exclude_item: excludedItem, contributors: filterContributors.length ? filterContributors : [...contributorSelection], item_kind: kind, date_from: $("date-from").value || null, date_to: $("date-to").value || null, include_tags: csv("include-tags"), exclude_tags: csv("exclude-tags"), deletion_suggested: $("suggested-only").checked, chronological: kind === "media", timeline: kind === "media"};
   if (!preserveSelection) browseSelected.clear();
   $("results").replaceChildren(node("p", libraryKind === "text" ? "Loading texts." : "Loading media."));
   $("media-actions").hidden = libraryKind === "text";
@@ -374,8 +410,8 @@ async function browse(preserveSelection = false) {
   let collections, contributors, data;
   try {
     [collections, contributors, data] = await Promise.all([
-      api("collections", {include_nsfw: nsfw, nsfw_only: nsfw, item_kind: kind}, controller.signal),
-      api("contributors", {include_nsfw: nsfw, nsfw_only: nsfw}, controller.signal),
+      api("collections", {include_nsfw: nsfw, nsfw_only: false, item_kind: kind}, controller.signal),
+      api("contributors", {include_nsfw: nsfw, nsfw_only: false}, controller.signal),
       api("browse", payload, controller.signal)
     ]);
   } catch (error) {
@@ -384,6 +420,13 @@ async function browse(preserveSelection = false) {
     throw error;
   }
   if (request !== browseRequest) return false;
+  lastCollections = collections.collections;
+  currentBrowsePayload = payload;
+  timelineYears = data.timeline || [];
+  timelineTotal = data.total;
+  timelineStart = offset;
+  timelineEnd = offset + data.items.length;
+  moreLoading = false;
   const lastOffset = Math.max(0, (Math.ceil(data.total / 30) - 1) * 30);
   if (offset > lastOffset) { offset = lastOffset; return browse(preserveSelection); }
   const contributorOptions = $("contributors");
@@ -410,7 +453,7 @@ async function browse(preserveSelection = false) {
     $("browse-collection").append(new Option(collection.name, collection.id));
   }
   $("collection-filter").value = selection;
-  $("collection-dissolve").disabled = !$("collection-filter").value;
+  $("collection-dissolve").disabled = !$("collection-filter").value || !!collections.collections.find(c => c.id === selection && c.system_role);
   $("browse-collection").value = bulkCollection || "";
   const filter = $("tag-filter");
   filter.replaceChildren();
@@ -426,13 +469,36 @@ async function browse(preserveSelection = false) {
   target.replaceChildren();
   if (!data.items.length) target.append(node("p", "No items found."));
   const grid = node("div");
-  grid.className = libraryKind === "text" ? "text-list" : "grid";
+  grid.className = "grid";
   if (data.items.length) target.append(grid);
   const visibleMedia = new Set();
-  for (const item of data.items) {
+  renderBrowseItems(grid, data.items, visibleMedia);
+  for (const id of browseSelected) if (!visibleMedia.has(id)) browseSelected.delete(id);
+  browseCount();
+  $("previous").hidden = offset === 0;
+  $("next").hidden = !data.more;
+  const pages = $("page-numbers");
+  pages.replaceChildren();
+  const current = Math.floor(offset / 30) + 1;
+  for (const page of browsePages(current, Math.ceil(data.total / 30))) {
+    if (page === null) { pages.append(node("span", "\u2026")); continue; }
+    const control = button(String(page), async () => { offset = (page - 1) * 30; await browse(); });
+    control.setAttribute("aria-label", `Page ${page}`);
+    if (page === current) {
+      control.setAttribute("aria-current", "page");
+      control.disabled = true;
+    }
+    pages.append(control);
+  }
+  updateDateRail();
+  if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(maybeLoadMore);
+  return true;
+}
+function renderBrowseItems(grid, items, visibleMedia = new Set(), firstIndex = timelineStart + grid.children.length) {
+  for (const item of items) {
     if (libraryKind === "text") {
       const row = node("article");
-      row.className = "text-row";
+      row.className = "text-row text-card";
       row.append(button(item.text_title || item.name, () => openItem(item.id)));
       if (item.is_series) row.append(node("span", "Series"));
       row.append(node("span", [item.author || "Unknown author", item.publish_date || ""].filter(Boolean).join(" · ")));
@@ -441,6 +507,8 @@ async function browse(preserveSelection = false) {
     }
     const card = node("article");
     card.className = "item";
+    card.dataset.date = item.date || "";
+    card.dataset.index = String(firstIndex++);
     const open = button("", () => openItem(item.id));
     const coverName = item.cover_name || item.name;
     const coverKind = item.cover_kind || item.kind;
@@ -468,6 +536,20 @@ async function browse(preserveSelection = false) {
       open.append(badge);
     }
     card.append(open);
+    const favorites = lastCollections.find(collection => collection.system_role === "favorites");
+    if (favorites) {
+      const star = button(item.favorite ? "\u2605" : "\u2606", async () => {
+        const result = await api("collection-change", {collection_id: favorites.id,
+          item_id: item.id, add: !item.favorite, item_kind: "media", include_nsfw: includeNsfw()});
+        if (!result.found) throw new Error("Could not change Favorites.");
+        item.favorite = !item.favorite;
+        star.textContent = item.favorite ? "\u2605" : "\u2606";
+        star.setAttribute("aria-label", item.favorite ? "Remove from Favorites" : "Add to Favorites");
+      });
+      star.className = "favorite-star";
+      star.setAttribute("aria-label", item.favorite ? "Remove from Favorites" : "Add to Favorites");
+      card.append(star);
+    }
     if (coverKind === "file" && item.archived_at && (imageType(coverName) || videoType(coverName))) {
       visibleMedia.add(item.id);
       const label = node("label");
@@ -494,25 +576,132 @@ async function browse(preserveSelection = false) {
     }
     grid.append(card);
   }
-  for (const id of browseSelected) if (!visibleMedia.has(id)) browseSelected.delete(id);
-  browseCount();
-  $("previous").hidden = offset === 0;
-  $("next").hidden = !data.more;
-  const pages = $("page-numbers");
-  pages.replaceChildren();
-  const current = Math.floor(offset / 30) + 1;
-  for (const page of browsePages(current, Math.ceil(data.total / 30))) {
-    if (page === null) { pages.append(node("span", "\u2026")); continue; }
-    const control = button(String(page), async () => { offset = (page - 1) * 30; await browse(); });
-    control.setAttribute("aria-label", `Page ${page}`);
-    if (page === current) {
-      control.setAttribute("aria-current", "page");
-      control.disabled = true;
-    }
-    pages.append(control);
-  }
-  return true;
 }
+function updateDateRail(index = timelineStart, date = "") {
+      const rail = $("date-rail");
+      if (libraryKind !== "media" || !timelineYears.length || !timelineTotal) {
+        rail.hidden = true;
+        return;
+      }
+      rail.hidden = false;
+      const years = $("date-years");
+      years.replaceChildren();
+      let count = 0;
+      let last = -10;
+      for (const year of timelineYears) {
+        const position = 100 * count / Math.max(1, timelineTotal - 1);
+        if (position - last >= 4) {
+          const label = node("span", year.year);
+          label.style.top = `${Math.min(100, position)}%`;
+          years.append(label);
+          last = position;
+        }
+        count += year.count;
+      }
+      const handle = $("date-handle");
+      handle.style.top = `${100 * Math.min(index, timelineTotal - 1) / Math.max(1, timelineTotal - 1)}%`;
+      handle.textContent = date ? date.slice(0, 7) : timelineYears.find((year, i) =>
+        index < timelineYears.slice(0, i + 1).reduce((sum, entry) => sum + entry.count, 0))?.year || "";
+    }
+
+    async function loadMoreBrowse() {
+      if (moreLoading || !currentBrowsePayload || timelineEnd >= timelineTotal || $("browse").hidden) return;
+      moreLoading = true;
+      const request = browseRequest;
+      try {
+        const data = await api("browse", {...currentBrowsePayload, offset: timelineEnd, timeline: false}, browseController.signal);
+        if (request !== browseRequest || $("browse").hidden) return;
+        const grid = $("results").querySelector(".grid");
+        if (!grid) return;
+        renderBrowseItems(grid, data.items);
+        timelineEnd += data.items.length;
+        if (!data.items.length) timelineEnd = timelineTotal;
+        browseCount();
+        if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(maybeLoadMore);
+      } finally {
+        if (request === browseRequest) moreLoading = false;
+      }
+    }
+
+    let railDragging = false;
+    let railHideTimer = null;
+    let railJumpTimer = null;
+    function showDateRail() {
+      if ($("date-rail").hidden || $("browse").hidden) return;
+      $("date-rail").classList.add("active");
+      clearTimeout(railHideTimer);
+      railHideTimer = setTimeout(() => {
+        if (!railDragging) $("date-rail").classList.remove("active");
+      }, 2200);
+    }
+    let previousScroll = 0;
+    function maybeLoadMore() {
+      if (!$("browse").hidden && !moreLoading && timelineEnd < timelineTotal &&
+          $("load-more").getBoundingClientRect().top < window.innerHeight + 600)
+        run(loadMoreBrowse, false);
+    }
+    async function loadPreviousBrowse() {
+      if (moreLoading || !currentBrowsePayload || timelineStart <= 0 || $("browse").hidden) return;
+      moreLoading = true;
+      const request = browseRequest;
+      const start = Math.max(0, timelineStart - 30);
+      try {
+        const data = await api("browse", {...currentBrowsePayload, offset: start, timeline: false}, browseController.signal);
+        if (request !== browseRequest || $("browse").hidden) return;
+        const grid = $("results").querySelector(".grid");
+        if (!grid) return;
+        const oldHeight = grid.getBoundingClientRect().height;
+        const temporary = node("div");
+        renderBrowseItems(temporary, data.items, new Set(), start);
+        grid.prepend(...temporary.children);
+        timelineStart = start;
+        window.scrollBy(0, grid.getBoundingClientRect().height - oldHeight);
+        browseCount();
+      } finally {
+        if (request === browseRequest) moreLoading = false;
+      }
+    }
+    window.addEventListener("scroll", () => {
+      if ($("browse").hidden) return;
+      const grid = $("results").querySelector(".grid");
+      if (grid && libraryKind === "media") {
+        const visible = [...grid.children].find(entry => entry.getBoundingClientRect().bottom > 80);
+        if (visible) updateDateRail(Number(visible.dataset.index), visible.dataset.date);
+        showDateRail();
+      }
+      if (window.scrollY < previousScroll && window.scrollY < 300 && timelineStart > 0)
+        run(loadPreviousBrowse, false);
+      previousScroll = window.scrollY;
+      maybeLoadMore();
+    }, {passive: true});
+    $("date-rail").addEventListener("pointerdown", (event) => {
+      if (!timelineTotal) return;
+      railDragging = true;
+      $("date-rail").setPointerCapture(event.pointerId);
+      moveDateRail(event);
+    });
+    $("date-rail").addEventListener("pointermove", (event) => {
+      if (railDragging) moveDateRail(event);
+    });
+    $("date-rail").addEventListener("pointerup", (event) => {
+      if (!railDragging) return;
+      railDragging = false;
+      moveDateRail(event);
+      showDateRail();
+    });
+    $("date-rail").addEventListener("pointercancel", () => { railDragging = false; showDateRail(); });
+    function moveDateRail(event) {
+      const rect = $("date-rail").getBoundingClientRect();
+      const fraction = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+      const index = Math.floor(fraction * Math.max(0, timelineTotal - 1));
+      updateDateRail(index);
+      clearTimeout(railJumpTimer);
+      railJumpTimer = setTimeout(() => run(async () => {
+        offset = Math.floor(index / 30) * 30;
+        await browse();
+        window.scrollTo({top: 0});
+      }), railDragging ? 150 : 0);
+    }
 $("browse-select-all").addEventListener("click", () => {
   $("results").querySelectorAll('input[type="checkbox"]').forEach((entry) => {
     entry.checked = true;
@@ -804,7 +993,7 @@ async function chooseSeries(itemId) {
 async function showItem(id, pageIndex = 0) {
   const request = ++textRequest;
   panel("item-page");
-  const item = await api("item", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: includeNsfw()});
+  const item = await api("item", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: false});
   if (request !== textRequest) return;
   const target = $("detail");
   const tagsOpen = target.dataset.itemId === id ? target.querySelector(".tag-section")?.open : true;
@@ -1013,10 +1202,12 @@ async function showItem(id, pageIndex = 0) {
     tagSection.append(suggestions);
   }
   target.append(tagSection);
+  let mediaCollections = [];
   for (const itemKind of ["media", "text"]) {
     if (itemKind === "text" ? !item.has_text : !item.has_media) continue;
-    const collections = await api("collections", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), item_kind: itemKind});
+    const collections = await api("collections", {item_id: id, include_nsfw: includeNsfw(), nsfw_only: false, item_kind: itemKind});
     if (request !== textRequest) return;
+    if (itemKind === "media") mediaCollections = collections.collections;
     if (!collections.collections.length) continue;
     const list = node("div");
     list.append(node("p", item.has_text && item.has_media ? `${itemKind === "text" ? "Text" : "Media"} collections` : "Collections"));
@@ -1161,7 +1352,130 @@ async function showItem(id, pageIndex = 0) {
     download.append(link);
     target.append(download);
   }
-  target.scrollIntoView({behavior: "smooth", block: "start"});
+  if (mediaItem.kind === "file" && item.archived && (imageType(mediaItem.name) || videoType(mediaItem.name))) {
+    showMediaViewer(target, item, mediaItem, series, pageIndex, mediaCollections);
+  } else target.scrollIntoView({behavior: "smooth", block: "start"});
+}
+
+function showMediaViewer(target, item, mediaItem, series, pageIndex, collections) {
+  const iconPaths = {
+    Copy: "M9 9h11v11H9z M15 9V4H4v11h5",
+    Download: "M12 3v12 M7 10l5 5 5-5 M4 18v2h16v-2",
+    "Add to": "M3 6h6l2 2h10v12H3z M12 11v6 M9 14h6",
+    Trash: "M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 11v5 M14 11v5"
+  };
+  function viewerIcon(element, label) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    path.setAttribute("d", iconPaths[label]);
+    svg.append(path);
+    element.prepend(svg);
+    return element;
+  }
+  const details = node("dialog");
+  details.className = "viewer-details";
+  const closeDetails = button("Close", async () => details.close());
+  while (target.firstChild) details.append(target.firstChild);
+  viewerMessage = node("p");
+  viewerMessage.hidden = true;
+  viewerMessage.setAttribute("role", "status");
+  details.prepend(closeDetails, viewerMessage);
+
+  const viewer = node("div");
+  viewer.className = "media-viewer";
+  const top = node("div");
+  top.className = "viewer-top";
+  top.append(button("Back", async () => {
+    history.pushState({}, "", browsePath());
+    panel("browse");
+    await browse();
+  }));
+  const date = node("strong", item.date || item.name);
+  top.append(date);
+  const favorites = collections.find(collection => collection.system_role === "favorites");
+  if (favorites) {
+    const star = button(favorites.contains_item ? "\u2605" : "\u2606", async () => {
+      const result = await api("collection-change", {collection_id: favorites.id, item_id: item.id,
+        add: !favorites.contains_item, include_nsfw: includeNsfw(), item_kind: "media"});
+      if (!result.found) throw new Error("Could not change Favorites.");
+      favorites.contains_item = !favorites.contains_item;
+      star.textContent = favorites.contains_item ? "\u2605" : "\u2606";
+      star.setAttribute("aria-label", favorites.contains_item ? "Remove from Favorites" : "Add to Favorites");
+    });
+    star.setAttribute("aria-label", favorites.contains_item ? "Remove from Favorites" : "Add to Favorites");
+    top.append(star);
+  }
+  const menu = node("details");
+  menu.className = "viewer-menu";
+  const summary = node("summary", "\u22ee");
+  summary.setAttribute("aria-label", "Item options");
+  const options = node("div");
+  const openDetails = async () => { menu.open = false; details.showModal(); };
+  options.append(button("Metadata and tags", openDetails), button("Collections and series", openDetails));
+  const archive = collections.find(collection => collection.system_role === "archive");
+  if (archive) options.append(button(archive.contains_item ? "Remove from Archive" : "Archive", async () => {
+    const changed = await api("collection-change", {collection_id: archive.id, item_id: item.id,
+      add: !archive.contains_item, include_nsfw: includeNsfw(), item_kind: "media"});
+    if (!changed.found) throw new Error("Could not change Archive.");
+    archive.contains_item = !archive.contains_item;
+    await showItem(item.id, pageIndex);
+  }));
+  menu.append(summary, options);
+  top.append(menu);
+  viewer.append(top);
+  const center = node("div");
+  center.className = "viewer-center";
+  const type = imageType(mediaItem.name) ? "img" : "video";
+  const media = node(type);
+  if (type === "img") media.alt = mediaItem.name;
+  else { media.controls = true; media.preload = "metadata"; }
+  media.src = mediaUrl(mediaItem.id, false, type === "video");
+  center.append(media);
+  viewer.append(center);
+  const actions = node("nav");
+  actions.className = "viewer-actions";
+  if (series && pageIndex > 0) actions.append(button("Previous", () => showItem(item.id, pageIndex - 1)));
+  if (series && pageIndex + 1 < series.pages.length) actions.append(button("Next", () => showItem(item.id, pageIndex + 1)));
+  actions.append(viewerIcon(button("Copy", async () => {
+    if (!navigator.clipboard || typeof ClipboardItem === "undefined") throw new Error("Copy is not supported by this browser.");
+    const response = await fetch(mediaUrl(mediaItem.id), {credentials: "same-origin", cache: "no-store"});
+    if (!response.ok) throw new Error("Could not copy this file.");
+    const blob = await response.blob();
+    try {
+      await navigator.clipboard.write([new ClipboardItem({[blob.type]: blob})]);
+    } catch (error) {
+      if (!blob.type.startsWith("image/") || typeof createImageBitmap === "undefined") throw error;
+      const bitmap = await createImageBitmap(blob);
+      try {
+        const canvas = node("canvas");
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        canvas.getContext("2d").drawImage(bitmap, 0, 0);
+        const png = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+        if (!png) throw new Error("Could not copy this image.");
+        await navigator.clipboard.write([new ClipboardItem({"image/png": png})]);
+      } finally {
+        bitmap.close();
+      }
+    }
+    message("Copied to clipboard.");
+  }), "Copy"));
+  const download = node("a", "Download");
+  download.href = mediaUrl(mediaItem.id);
+  download.download = mediaItem.name;
+  actions.append(viewerIcon(download, "Download"), viewerIcon(button("Add to", openDetails), "Add to"));
+  if (!item.is_series) actions.append(viewerIcon(button("Trash", async () => {
+    if (!window.confirm("Move this item to Trash?")) return;
+    const result = await api("item-trash", {item_id: item.id, include_nsfw: includeNsfw()});
+    if (!result.found) throw new Error(result.blocked_by_collection ? "Remove this item from its collections first." : "This item cannot be moved to Trash.");
+    history.pushState({}, "", browsePath());
+    panel("browse");
+    await browse();
+  }), "Trash"));
+  viewer.append(actions);
+  target.append(viewer, details);
 }
 
 $("load-review").addEventListener("click", () => run(() => loadReview()));
@@ -1289,7 +1603,7 @@ async function loadReview(id = null) {
 
 async function loadTrash() {
   const request = ++trashRequest;
-  const data = await api("trash", {include_nsfw: includeNsfw(), query: $("trash-query").value, offset: trashOffset});
+  const data = await api("trash", {include_nsfw: includeNsfw(), query: $("trash-query").value, offset: trashOffset, item_kind: libraryKind});
   if (request !== trashRequest) return;
   if (!data.items.length && trashOffset) { trashOffset = Math.max(0, trashOffset - 30); return loadTrash(); }
   const target = $("trash-items");
@@ -1379,7 +1693,7 @@ async function loadFaceGallery() {
     status: $("face-status").value,
     offset: faceOffset,
     include_nsfw: includeNsfw(),
-    nsfw_only: includeNsfw()
+    nsfw_only: false
   });
   if (request !== faceRequest) return;
   if (!data.faces.length && faceOffset > 0) {
@@ -1564,3 +1878,197 @@ $("retry-form").addEventListener("submit", (event) => {
     await status();
   });
 });
+
+$("sidebar-toggle").addEventListener("click", () => {
+  const sidebar = $("sidebar");
+  sidebar.hidden = !sidebar.hidden;
+  $("sidebar-toggle").setAttribute("aria-expanded", String(!sidebar.hidden));
+});
+$("search-toggle").addEventListener("click", () => {
+  $("search-form").hidden = !$("search-form").hidden;
+  if (!$("search-form").hidden) $("query").focus();
+});
+$("filter-toggle").addEventListener("click", () => $("filters-dialog").showModal());
+$("settings-nsfw").addEventListener("change", () => {
+  if ($("settings-nsfw").checked !== $("nsfw").checked) $("nsfw").click();
+});
+$("filters-cancel").addEventListener("click", () => $("filters-dialog").close());
+$("filters-clear").addEventListener("click", () => {
+  for (const id of ["date-from", "date-to", "include-tags", "exclude-tags", "filter-contributors"]) $(id).value = "";
+  $("suggested-only").checked = false;
+  contributorSelection = [];
+  contributorSelections[libraryKind] = contributorSelection;
+  $("filters-dialog").close();
+  offset = 0;
+  run(browse);
+});
+$("filters-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  $("filters-dialog").close();
+  offset = 0;
+  run(browse);
+});
+
+document.querySelectorAll("[data-side]").forEach((entry) => {
+  entry.addEventListener("click", () => run(async () => {
+    $("sidebar").hidden = true;
+    $("sidebar-toggle").setAttribute("aria-expanded", "false");
+    const side = entry.dataset.side;
+    const wanted = side.startsWith("text-") ? "text" : "media";
+    if (side.startsWith("photos-") || side.startsWith("text-") || ["archive", "collections", "contributors", "tags", "face-gallery"].includes(side)) {
+      if (libraryKind !== wanted) await setLibraryKind(wanted);
+    }
+    if (side === "photos-browse" || side === "text-browse" || side === "archive") {
+      $("collection-filter").value = side === "archive"
+        ? lastCollections.find(collection => collection.system_role === "archive")?.id || "" : "";
+      if (side === "archive" && !$("collection-filter").value) throw new Error("Archive is unavailable.");
+      activeTag = "";
+      excludedItem = null;
+      offset = 0;
+      panel("browse");
+      await browse();
+      if (side === "archive") $("page-title").textContent = "Archive";
+    } else if (side === "photos-trash" || side === "text-trash") {
+      trashOffset = 0;
+      panel("trash");
+      await loadTrash();
+    } else if (side === "collections") {
+      panel("collection-page");
+      await loadCollections();
+    } else if (side === "contributors") {
+      panel("contributor-page");
+      await loadContributors();
+    } else if (side === "settings") {
+      panel("settings-page");
+    } else if (side === "tags") {
+      panel("tag-page");
+      await loadTags();
+    } else if (side === "deletion-review") {
+      deletionOffset = 0;
+      panel("deletion-review");
+      await loadDeletionReview();
+    } else {
+      panel(side);
+      if (side === "ingest") await status();
+      if (side === "pending-review") await loadPending();
+      if (side === "face-gallery") await loadFaceGallery();
+      if (side === "reviews") await loadReview();
+      if (side === "faces") await loadFace();
+    }
+  }));
+});
+
+async function loadCollections() {
+  const result = await api("collections", {include_nsfw: includeNsfw(), item_kind: "media"});
+  lastCollections = result.collections;
+  const selection = $("collection-filter").value;
+  $("collection-filter").replaceChildren(new Option("All collections", ""));
+  for (const collection of result.collections) {
+    $("collection-filter").append(new Option(collection.name, collection.id));
+  }
+  $("collection-filter").value = selection;
+  const list = $("collection-list");
+  list.replaceChildren();
+  for (const collection of result.collections) {
+    const row = node("div");
+    row.className = "collection-row";
+    row.append(button(`${collection.name} (${collection.item_count})`, async () => {
+      if (libraryKind !== "media") await setLibraryKind("media");
+      $("collection-filter").value = collection.id;
+      offset = 0;
+      panel("browse");
+      await browse();
+      $("page-title").textContent = collection.name;
+    }));
+    if (!collection.system_role) row.append(button("Dissolve", async () => {
+      if (!window.confirm("Dissolve this collection? Its items will remain.")) return;
+      const dissolved = await api("collection-dissolve", {collection_id: collection.id, confirmed: true, item_kind: "media"});
+      if (!dissolved.found) throw new Error("Collection could not be dissolved.");
+      await loadCollections();
+    }));
+    list.append(row);
+  }
+}
+$("new-collection").addEventListener("submit", (event) => {
+  event.preventDefault();
+  run(async () => {
+    await api("collection-create", {name: $("new-collection-name").value, item_kind: "media"});
+    $("new-collection-name").value = "";
+    await loadCollections();
+  });
+});
+async function loadContributors() {
+  const result = await api("contributors", {include_nsfw: includeNsfw()});
+  const list = $("contributor-list");
+  list.replaceChildren();
+  for (const name of result.contributors) list.append(button(name, async () => {
+    contributorSelection = [name];
+    contributorSelections.media = contributorSelection;
+    $("filter-contributors").value = "";
+    offset = 0;
+    panel("browse");
+    await browse();
+    $("page-title").textContent = name;
+  }));
+}
+
+async function loadDeletionReview() {
+  const result = await api("deletion-list", {offset: deletionOffset, include_nsfw: includeNsfw()});
+  if ($("deletion-review").hidden) return;
+  if (!result.items.length && deletionOffset) {
+    deletionOffset = Math.max(0, deletionOffset - 30);
+    return loadDeletionReview();
+  }
+  $("deletion-progress").textContent = `Media checks remaining: ${result.queued} (${result.retrying} retrying).`;
+  const target = $("deletion-items");
+  target.replaceChildren();
+  if (!result.items.length) target.append(node("p", "No suggested deletions."));
+  for (const item of result.items) {
+    const card = node("article");
+    card.className = "deletion-card";
+    const image = node("img");
+    image.alt = item.name;
+    image.loading = "lazy";
+    image.src = mediaUrl(item.id, true);
+    card.append(image, node("strong", item.name), node("p", item.reason));
+    for (const decision of ["keep", "archive", "delete"]) {
+      card.append(button(decision[0].toUpperCase() + decision.slice(1), async () => {
+        const response = await api("deletion-decide", {item_id: item.id, decision, include_nsfw: includeNsfw()});
+        if (!response.found) throw new Error(response.blocked_by_series
+          ? "Remove this item from its series first." : response.blocked_by_collection
+          ? "Remove this item from its collections first." : "This suggestion is no longer available.");
+        await loadDeletionReview();
+      }));
+    }
+    target.append(card);
+  }
+  $("deletion-previous").hidden = deletionOffset === 0;
+  $("deletion-next").hidden = !result.more;
+}
+$("deletion-previous").addEventListener("click", () => run(async () => {
+  deletionOffset = Math.max(0, deletionOffset - 30);
+  await loadDeletionReview();
+}));
+$("deletion-next").addEventListener("click", () => run(async () => {
+  deletionOffset += 30;
+  await loadDeletionReview();
+}));
+
+$("appearance").addEventListener("change", () => {
+  const value = $("appearance").value;
+  document.documentElement.dataset.appearance = value;
+  window.localStorage.setItem("canalave-appearance", value);
+});
+$("accent-colors").addEventListener("change", () => {
+  const value = $("accent-colors").value;
+  document.documentElement.dataset.accent = value;
+  window.localStorage.setItem("canalave-accent", value);
+});
+if (typeof document.documentElement !== "undefined" && window.localStorage) {
+  const appearance = window.localStorage.getItem("canalave-appearance") || "system";
+  $("appearance").value = appearance;
+  document.documentElement.dataset.appearance = appearance;
+  const accent = window.localStorage.getItem("canalave-accent") || "canalave";
+  $("accent-colors").value = accent;
+  document.documentElement.dataset.accent = accent;
+}

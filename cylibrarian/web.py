@@ -16,6 +16,8 @@ from collections import defaultdict, deque
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from cynthia.utils.ipc import IPCError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
@@ -181,6 +183,7 @@ def create_router(context):
         "canalave.portal_password_bypass",
         "canalave.portal_origin",
         "canalave.portal_networks",
+        "canalave.portal_ca_certificate",
         "canalave.remote_worker_enabled",
     )
     if not context.config.get("canalave.portal_enabled", False):
@@ -247,6 +250,40 @@ def create_router(context):
         ):
             raise HTTPException(404)
         return str(peer)
+
+    def public_ca():
+        path = context.config.get("canalave.portal_ca_certificate", "")
+        if not isinstance(path, str) or not path:
+            raise HTTPException(503, "CA certificate is not configured")
+        try:
+            with open(Path(path).expanduser(), "rb") as source:
+                data = source.read(65537)
+            if len(data) > 65536:
+                raise ValueError("Certificate is too large")
+            certificate = x509.load_pem_x509_certificate(data)
+            if not certificate.extensions.get_extension_for_class(
+                x509.BasicConstraints
+            ).value.ca:
+                raise ValueError("Not a CA")
+            return certificate.public_bytes(serialization.Encoding.DER)
+        except (OSError, ValueError, x509.ExtensionNotFound):
+            raise HTTPException(503, "CA certificate is unavailable") from None
+
+    @router.get("/api/canalave-ca-fingerprint")
+    async def ca_fingerprint():
+        return Response(
+            json.dumps({"sha256": hashlib.sha256(public_ca()).hexdigest()}),
+            media_type="application/json",
+            headers=SECURITY_HEADERS,
+        )
+
+    @router.get(
+        "/canalave/bootstrap/ca-certificate", dependencies=[Depends(proxy_check)]
+    )
+    async def ca_certificate():
+        return Response(
+            public_ca(), media_type="application/pkix-cert", headers=SECURITY_HEADERS
+        )
 
     async def session_check(request: Request, peer=Depends(proxy_check)):
         token = request.cookies.get(COOKIE, "")
@@ -483,6 +520,43 @@ def create_router(context):
             headers=SECURITY_HEADERS,
         )
 
+    @router.post("/canalave/api/submit-url")
+    async def submit_url(request: Request, token=Depends(session_check)):
+        check_origin(request)
+        body = await json_body(request)
+        try:
+            if set(body) != {"url", "contributor"}:
+                raise ValueError
+            url = body["url"]
+            if not isinstance(url, str) or not 1 <= len(url) <= 2000:
+                raise ValueError
+            parsed_url = urlsplit(url)
+            if (
+                parsed_url.scheme not in {"http", "https"}
+                or not parsed_url.hostname
+                or parsed_url.username is not None
+                or parsed_url.password is not None
+                or any(char.isspace() or ord(char) < 32 for char in url)
+            ):
+                raise ValueError
+            _ = parsed_url.port
+            contributor = contributor_name(body["contributor"])
+        except (ValueError, TypeError):
+            raise HTTPException(400) from None
+        result = await call(
+            "submit",
+            kind="url",
+            value=url,
+            item_name=url,
+            nsfw=False,
+            provenance={"source": "android"},
+            contributor=contributor,
+            source_kind="android",
+        )
+        return Response(
+            json.dumps(result), media_type="application/json", headers=SECURITY_HEADERS
+        )
+
     @router.post("/canalave/mobile/status")
     async def mobile_status(request: Request, token=Depends(session_check)):
         check_origin(request)
@@ -573,6 +647,13 @@ def create_router(context):
                 "collection_id",
                 "contributors",
                 "item_kind",
+                "date_from",
+                "date_to",
+                "include_tags",
+                "exclude_tags",
+                "chronological",
+                "timeline",
+                "deletion_suggested",
             ),
         ),
         "item": ("portal_item", ("item_id", "include_nsfw", "nsfw_only")),
@@ -591,6 +672,8 @@ def create_router(context):
             "portal_collection_change",
             ("collection_id", "item_id", "add", "include_nsfw", "item_kind"),
         ),
+        "deletion-list": ("deletion_list", ("offset", "include_nsfw")),
+        "deletion-decide": ("deletion_decide", ("item_id", "decision", "include_nsfw")),
         "series-create": ("series_create", ("item_id", "include_nsfw")),
         "series-add": ("series_add", ("series_id", "item_id", "include_nsfw")),
         "series-get": ("series_get", ("series_id", "include_nsfw")),
@@ -646,7 +729,7 @@ def create_router(context):
         "item-trash": ("review_trash", ("item_id", "include_nsfw")),
         "pending-images": ("pending_images", ("offset", "include_nsfw", "nsfw_only")),
         "pending-trash": ("pending_trash", ("item_ids", "include_nsfw", "nsfw_only")),
-        "trash": ("trash_list", ("include_nsfw", "query", "offset")),
+        "trash": ("trash_list", ("include_nsfw", "query", "offset", "item_kind")),
         "trash-restore": ("trash_restore", ("item_id", "include_nsfw")),
         "trash-queue-purge": ("trash_queue_purge", ("confirmed", "include_nsfw")),
         "trash-purge-status": ("trash_purge_status", ()),

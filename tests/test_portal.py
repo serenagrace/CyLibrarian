@@ -16,6 +16,10 @@ import aiohttp
 import httpx
 import psycopg
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from cyapi.web import WebHost
 from cynthia.utils.config import Config
 from cynthia.utils.ipc import Client, Server
@@ -57,9 +61,9 @@ def test_header_menu_contains_session_and_ingest_controls():
     controls = [
         (tag, attrs, parents)
         for tag, attrs, parents in portal.controls
-        if attrs.get("id") in {"nsfw", "logout"} or attrs.get("data-panel") == "ingest"
+        if attrs.get("id") == "logout" or attrs.get("data-panel") == "ingest"
     ]
-    assert len(controls) == 3
+    assert len(controls) == 2
     for _, _, parents in controls:
         assert any(tag == "header" for tag, _ in parents)
         assert any(
@@ -97,6 +101,7 @@ const assert = require("node:assert/strict");
 const deadline = setTimeout(() => { console.error("Portal test did not finish"); process.exitCode = 1; }, 5000);
 const elements = new Map();
 const events = {};
+const preferences = new Map([["canalave-appearance", "light"], ["canalave-accent", "system"]]);
 function element(id) {
   if (!elements.has(id)) elements.set(id, {
     checked: false, hidden: true, value: "", options: [],
@@ -106,8 +111,9 @@ function element(id) {
   return elements.get(id);
 }
 const context = vm.createContext({
-  document: {getElementById: element, querySelectorAll: () => []},
-  window: {addEventListener: (name, callback) => { events[name] = callback; }},
+  document: {getElementById: element, querySelectorAll: () => [], documentElement: {dataset: {}}},
+  window: {addEventListener: (name, callback) => { events[name] = callback; },
+    localStorage: {getItem: key => preferences.get(key), setItem: (key, value) => preferences.set(key, value)}},
   location: new URL("https://canalave.test/canalave/?nsfw=1&keep=yes"),
   history: {replaceState: (_, __, path) => {
     context.location = new URL(path, context.location);
@@ -117,6 +123,9 @@ const context = vm.createContext({
   setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {}
 });
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
+assert.equal(context.document.documentElement.dataset.appearance, "light");
+assert.equal(context.document.documentElement.dataset.accent, "system");
+assert.equal(element("accent-colors").value, "system");
 context.element = element;
 context.events = events;
 context.assert = assert;
@@ -419,6 +428,142 @@ def test_browse_page_totals(daemon):
             assert (await daemon.store.portal_list(include_nsfw=True))["total"] == 64
             assert (await daemon.store.portal_list(tag="special"))["total"] == 1
             assert (await daemon.store.portal_list(query="nonexistent"))["total"] == 0
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_media_timeline_matches_filtered_page_offsets(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4() for _ in range(65)]
+            async with await daemon.store.connect() as conn:
+                for index, item_id in enumerate(ids):
+                    await conn.execute(
+                        """INSERT INTO items(id,kind,name,classification,created_at)
+                           VALUES (%s,'file','photo','unknown','2021-01-01')""",
+                        (item_id,),
+                    )
+                    if index < 60:
+                        await conn.execute(
+                            """INSERT INTO metadata(item_id,namespace,key,value,source)
+                               VALUES (%s,'image','capture_date',%s::jsonb,'test')""",
+                            (
+                                item_id,
+                                json.dumps(
+                                    "2020-06-01" if index < 35 else "2019-01-01"
+                                ),
+                            ),
+                        )
+                    if index % 2 == 0:
+                        await daemon.store._add_tags(
+                            conn, item_id, ["selected"], "test"
+                        )
+            options = {
+                "item_kind": "media",
+                "chronological": True,
+                "include_tags": ["selected"],
+            }
+            first = await daemon.store.portal_list(**options, timeline=True)
+            assert first["timeline"] == [
+                {"year": "2021", "count": 3},
+                {"year": "2020", "count": 18},
+                {"year": "2019", "count": 12},
+            ]
+            assert first["total"] == 33
+            second = await daemon.store.portal_list(**options, offset=30)
+            combined = first["items"] + second["items"]
+            assert len({item["id"] for item in combined}) == 33
+            assert [item["date"] for item in combined] == sorted(
+                (item["date"] for item in combined), reverse=True
+            )
+            filtered = await daemon.store.portal_list(
+                **options, timeline=True, date_to="2020-12-31"
+            )
+            assert filtered["total"] == 30
+            assert [year["year"] for year in filtered["timeline"]] == ["2020", "2019"]
+            assert (
+                await daemon.store.portal_list(
+                    item_kind="media",
+                    chronological=True,
+                    timeline=True,
+                    query="missing",
+                )
+            )["timeline"] == []
+            with pytest.raises(ValueError):
+                await daemon.store.portal_list(item_kind="text", timeline=True)
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_system_collections_hide_archive_and_preserve_favorites(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4() for _ in range(2)]
+            async with await daemon.store.connect() as conn:
+                for item_id in ids:
+                    await conn.execute(
+                        """INSERT INTO items (id,kind,name,classification,archived_at)
+                           VALUES (%s,'file','photo','unknown',now())""",
+                        (item_id,),
+                    )
+            listed = await daemon.store.portal_collections()
+            roles = {
+                entry["system_role"]: entry["id"] for entry in listed["collections"]
+            }
+            archive, favorites = roles["archive"], roles["favorites"]
+            for role in (archive, favorites):
+                assert (
+                    await daemon.store.portal_collection_change(
+                        role, str(ids[0]), True, item_kind="media"
+                    )
+                )["found"]
+                assert not (
+                    await daemon.store.portal_collection_dissolve(role, confirmed=True)
+                )["found"]
+            browse = await daemon.store.portal_list(
+                item_kind="media", chronological=True, timeline=True
+            )
+            assert [item["id"] for item in browse["items"]] == [str(ids[1])]
+            assert (
+                browse["total"]
+                == sum(year["count"] for year in browse["timeline"])
+                == 1
+            )
+            archive_page = await daemon.store.portal_list(
+                item_kind="media", collection_id=archive
+            )
+            assert [item["id"] for item in archive_page["items"]] == [str(ids[0])]
+            assert archive_page["items"][0]["favorite"]
+            assert archive_page["items"][0]["in_archive"]
+            favorite_page = await daemon.store.portal_list(
+                item_kind="media", collection_id=favorites
+            )
+            assert favorite_page["items"][0]["id"] == str(ids[0])
+            assert (await daemon.store.review_trash(str(ids[0])))["found"]
+            assert (await daemon.store.trash_restore(str(ids[0])))["found"]
+            assert (
+                await daemon.store.portal_list(
+                    item_kind="media", collection_id=favorites
+                )
+            )["total"] == 1
+            assert (
+                await daemon.store.portal_collection_change(
+                    archive, str(ids[0]), False, item_kind="media"
+                )
+            )["found"]
+            assert (await daemon.store.portal_list(item_kind="media"))["total"] == 2
+            await daemon.store.initialize()
+            roles = [
+                entry["system_role"]
+                for entry in (await daemon.store.portal_collections())["collections"]
+            ]
+            assert roles.count("archive") == roles.count("favorites") == 1
         finally:
             await daemon.shutdown()
 
@@ -855,7 +1000,10 @@ def test_review_confirm_all_and_trash_lifecycle(daemon):
             assert not (await daemon.store.portal_blob(item_id))["found"]
             assert not (await daemon.store.review_item(item_id))["found"]
             assert not (await daemon.store.portal_list())["items"]
-            assert not (await daemon.store.portal_collections())["collections"]
+            assert {
+                entry["system_role"]
+                for entry in (await daemon.store.portal_collections())["collections"]
+            } == {"archive", "favorites"}
             duplicate_stage = await daemon.prepare_upload()
             Path(duplicate_stage["path"]).write_bytes(data.getvalue())
             await daemon.submit("file", duplicate_stage["token"], "copy.png", False, {})
@@ -1301,6 +1449,171 @@ def test_password_bypass_keeps_proxy_session_and_origin_checks(tmp_path, monkeyp
     asyncio.run(run())
 
 
+def test_certificate_bootstrap_exposes_only_public_ca_and_fails_closed(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.chdir(tmp_path)
+    create_credentials(tmp_path, PASSWORD)
+    _, _, key = load_credentials(tmp_path)
+    config = portal_config(tmp_path)
+    path = tmp_path / "ca.pem"
+
+    def certificate(ca):
+        private_key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-ca")])
+        now = datetime.now(timezone.utc)
+        return (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(private_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=1))
+            .add_extension(
+                x509.BasicConstraints(ca=ca, path_length=None), critical=True
+            )
+            .sign(private_key, hashes.SHA256())
+        )
+
+    async def run():
+        host = WebHost([8123])
+        host.register_exports(
+            "cylibrarian",
+            ["cylibrarian.web:create_router"],
+            SimpleNamespace(config=config),
+        )
+        app = host._servers[8123].config.app
+        private = httpx.ASGITransport(app=app, client=("192.168.20.8", 5000))
+        public = httpx.ASGITransport(app=app, client=("8.8.8.8", 5000))
+        headers = {"x-canalave-proxy-key": key}
+        async with (
+            httpx.AsyncClient(
+                transport=private, base_url=ORIGIN, headers=headers
+            ) as client,
+            httpx.AsyncClient(
+                transport=public, base_url=ORIGIN, headers=headers
+            ) as external,
+        ):
+            assert (
+                await external.get("/api/canalave-ca-fingerprint")
+            ).status_code == 503
+            config["canalave.portal_ca_certificate"] = str(path)
+            assert (
+                await client.get("/canalave/bootstrap/ca-certificate")
+            ).status_code == 503
+            path.write_bytes(b"not a certificate")
+            assert (
+                await external.get("/api/canalave-ca-fingerprint")
+            ).status_code == 503
+            path.write_bytes(
+                certificate(False).public_bytes(serialization.Encoding.PEM)
+            )
+            assert (
+                await external.get("/api/canalave-ca-fingerprint")
+            ).status_code == 503
+            first = certificate(True)
+            der = first.public_bytes(serialization.Encoding.DER)
+            path.write_bytes(
+                first.public_bytes(serialization.Encoding.PEM) + b"PRIVATE-SENTINEL"
+            )
+            assert (await external.get("/api/canalave-ca-fingerprint")).json() == {
+                "sha256": hashlib.sha256(der).hexdigest()
+            }
+            response = await client.get("/canalave/bootstrap/ca-certificate")
+            assert response.content == der
+            assert b"PRIVATE-SENTINEL" not in response.content
+            assert (
+                await external.get("/canalave/bootstrap/ca-certificate")
+            ).status_code == 404
+            assert (
+                await client.get(
+                    "/canalave/bootstrap/ca-certificate",
+                    headers={"x-canalave-proxy-key": "wrong"},
+                )
+            ).status_code == 404
+            replacement = certificate(True)
+            path.write_bytes(replacement.public_bytes(serialization.Encoding.PEM))
+            assert (await external.get("/api/canalave-ca-fingerprint")).json()[
+                "sha256"
+            ] == (
+                hashlib.sha256(
+                    replacement.public_bytes(serialization.Encoding.DER)
+                ).hexdigest()
+            )
+
+    asyncio.run(run())
+
+
+def test_android_url_submission_uses_authenticated_existing_ingest(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    create_credentials(tmp_path, PASSWORD)
+    _, _, key = load_credentials(tmp_path)
+    config = portal_config(tmp_path)
+    config["canalave.portal_password_bypass"] = True
+    request = AsyncMock(return_value={"status": "waiting_capture", "job_id": "test"})
+
+    async def run():
+        host = WebHost([8123])
+        host.register_exports(
+            "cylibrarian",
+            ["cylibrarian.web:create_router"],
+            SimpleNamespace(config=config, request=request),
+        )
+        transport = httpx.ASGITransport(
+            app=host._servers[8123].config.app, client=("192.168.20.8", 5000)
+        )
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=ORIGIN,
+            headers={"x-canalave-proxy-key": key, "origin": ORIGIN},
+        ) as client:
+            data = {"url": "https://example.com/post", "contributor": "Tester"}
+            assert (
+                await client.post("/canalave/api/submit-url", json=data)
+            ).status_code == 401
+            assert (
+                await client.post("/canalave/api/login", json={})
+            ).status_code == 204
+            assert (
+                await client.post(
+                    "/canalave/api/submit-url",
+                    json=data,
+                    headers={"origin": "https://evil.test"},
+                )
+            ).status_code == 403
+            for url in (
+                "file:///etc/passwd",
+                "https://user:pass@example.com/",
+                "https://bad host/",
+            ):
+                assert (
+                    await client.post(
+                        "/canalave/api/submit-url", json={**data, "url": url}
+                    )
+                ).status_code == 400
+            response = await client.post("/canalave/api/submit-url", json=data)
+            assert response.json()["status"] == "waiting_capture"
+            request.assert_awaited_once_with(
+                "LibrarianDaemon",
+                "submit",
+                timeout=15,
+                kind="url",
+                value=data["url"],
+                item_name=data["url"],
+                nsfw=False,
+                provenance={"source": "android"},
+                contributor="Tester",
+                source_kind="android",
+            )
+
+    asyncio.run(run())
+
+
 def test_browse_dates_and_existing_image_backfill(daemon):
     async def run():
         await daemon.initialize()
@@ -1525,6 +1838,97 @@ def test_face_gallery_over_authenticated_portal_ipc(daemon, tmp_path, monkeypatc
                     await daemon.faces.gallery(nsfw_only=True)
                 with pytest.raises(ValueError):
                     await daemon.faces.gallery(status="invalid")
+        finally:
+            await server.close()
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_browse_date_and_tag_filters(daemon, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    create_credentials(tmp_path, PASSWORD)
+    _, _, key = load_credentials(tmp_path)
+
+    async def run():
+        await daemon.initialize()
+        server = Server(str(tmp_path / "filters.sock"), daemon.operations)
+        await server.start()
+        ipc = Client({"LibrarianDaemon": str(tmp_path / "filters.sock")})
+        context = SimpleNamespace(
+            config=portal_config(daemon.root), request=ipc.request
+        )
+        host = WebHost([8123])
+        host.register_exports("cylibrarian", ["cylibrarian.web:create_router"], context)
+        transport = httpx.ASGITransport(
+            app=host._servers[8123].config.app, client=("192.168.20.5", 5000)
+        )
+        try:
+            ids = []
+            for name in ("first", "second", "third"):
+                item = await daemon.submit("text", name, name, False, {})
+                await daemon.store.process_next()
+                ids.append(item["item_id"])
+            async with await daemon.store.connect() as conn:
+                for item_id, taken in zip(
+                    ids, ("2020-01-01", "2020-01-02", "2020-01-03")
+                ):
+                    await conn.execute(
+                        """INSERT INTO metadata (item_id,namespace,key,value,source)
+                           VALUES (%s,'image','capture_date',%s::jsonb,'test')""",
+                        (item_id, json.dumps(taken)),
+                    )
+                await daemon.store._add_tags(conn, ids[0], ["garden", "flower"], "test")
+                await daemon.store._add_tags(
+                    conn, ids[1], ["garden", "flower", "indoor"], "test"
+                )
+                await daemon.store._add_tags(conn, ids[2], ["garden"], "test")
+            headers = {"x-canalave-proxy-key": key, "origin": ORIGIN}
+            async with httpx.AsyncClient(
+                transport=transport, base_url=ORIGIN, headers=headers
+            ) as client:
+                assert (
+                    await client.post(
+                        "/canalave/api/login", json={"password": PASSWORD}
+                    )
+                ).status_code == 204
+                response = await client.post(
+                    "/canalave/api/browse",
+                    json={
+                        "item_kind": "text",
+                        "date_from": "2020-01-01",
+                        "date_to": "2020-01-02",
+                        "include_tags": ["garden", "flower"],
+                        "exclude_tags": ["indoor"],
+                    },
+                )
+                assert response.status_code == 200
+                assert response.json()["total"] == 1
+                assert [item["id"] for item in response.json()["items"]] == ids[:1]
+                response = await client.post("/canalave/api/browse", json={})
+                assert response.status_code == 200 and response.json()["total"] == 3
+            for arguments in (
+                {"date_from": "2020-02-30"},
+                {"date_from": "2020-01-03", "date_to": "2020-01-01"},
+                {"include_tags": [" "]},
+                {"exclude_tags": [1]},
+            ):
+                with pytest.raises(ValueError):
+                    await daemon.store.portal_list(**arguments)
+            await daemon.store.review_trash(ids[0])
+            await daemon.store.review_trash(ids[1])
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE items SET kind='file' WHERE id=%s", (ids[1],)
+                )
+            assert [
+                item["id"]
+                for item in (await daemon.store.trash_list(item_kind="text"))["items"]
+            ] == [ids[0]]
+            assert [
+                item["id"]
+                for item in (await daemon.store.trash_list(item_kind="media"))["items"]
+            ] == [ids[1]]
         finally:
             await server.close()
             await daemon.shutdown()
@@ -2730,14 +3134,101 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 raise AssertionError(
                                     f"Browser did not render archive: {state}"
                                 )
+                            for appearance in ("light", "dark"):
+                                await evaluate(
+                                    "document.documentElement.dataset.appearance = "
+                                    + json.dumps(appearance)
+                                )
+                                assert await evaluate(
+                                    "(() => {"
+                                    "const header = document.querySelector('.site-header');"
+                                    "return getComputedStyle(header).backgroundColor === 'rgb(29, 44, 64)' && "
+                                    "['sidebar-toggle', 'filter-toggle', 'search-toggle'].every(id => {"
+                                    "const button = document.getElementById(id);"
+                                    "const style = getComputedStyle(button);"
+                                    "const b = button.getBoundingClientRect();"
+                                    "const i = button.querySelector('svg').getBoundingClientRect();"
+                                    "return style.color === 'rgb(255, 255, 255)' && "
+                                    "style.backgroundColor === 'rgba(0, 0, 0, 0)' && "
+                                    "style.borderWidth === '0px' && "
+                                    "Math.abs((b.left + b.right) - (i.left + i.right)) < 1 && "
+                                    "Math.abs((b.top + b.bottom) - (i.top + i.bottom)) < 1;"
+                                    "});"
+                                    "})()"
+                                )
+                            await evaluate(
+                                "delete document.documentElement.dataset.appearance"
+                            )
+                            assert await evaluate(
+                                "document.querySelector('#accent-colors').value === 'canalave'"
+                            )
+                            await evaluate(
+                                "document.querySelector('#appearance').value = 'dark';"
+                                "document.querySelector('#appearance').dispatchEvent(new Event('change'));"
+                                "document.querySelector('#accent-colors').value = 'system';"
+                                "document.querySelector('#accent-colors').dispatchEvent(new Event('change'))"
+                            )
+                            assert await evaluate(
+                                "document.documentElement.dataset.accent === 'system' && "
+                                "document.documentElement.dataset.appearance === 'dark' && "
+                                "localStorage.getItem('canalave-accent') === 'system' && "
+                                "(!CSS.supports('color', 'AccentColor') || "
+                                "getComputedStyle(document.documentElement).getPropertyValue('--system-accent').trim() === 'AccentColor')"
+                            )
+                            await evaluate(
+                                "document.querySelector('#accent-colors').value = 'canalave';"
+                                "document.querySelector('#accent-colors').dispatchEvent(new Event('change'));"
+                                "document.querySelector('#appearance').value = 'system';"
+                                "document.querySelector('#appearance').dispatchEvent(new Event('change'))"
+                            )
+                            await command(
+                                "Emulation.setDeviceMetricsOverride",
+                                width=430,
+                                height=360,
+                                deviceScaleFactor=1,
+                                mobile=True,
+                            )
+                            await evaluate(
+                                "document.querySelector('#sidebar-toggle').click();"
+                                "document.querySelectorAll('.sidebar-sections details')"
+                                ".forEach(section => section.open = true)"
+                            )
+                            assert await evaluate(
+                                "(() => {"
+                                "const sidebar = document.querySelector('#sidebar');"
+                                "const top = sidebar.querySelector('.sidebar-sections');"
+                                "const bottom = sidebar.querySelector('.sidebar-bottom');"
+                                "const ingest = bottom.querySelector('[data-side=ingest]');"
+                                "const settings = bottom.querySelector('[data-side=settings]');"
+                                "const review = Array.from(top.querySelectorAll('summary'))"
+                                ".find(item => item.textContent === 'Review');"
+                                "return top.scrollHeight > top.clientHeight && "
+                                "top.getBoundingClientRect().bottom <= bottom.getBoundingClientRect().top && "
+                                "bottom.getBoundingClientRect().bottom <= sidebar.getBoundingClientRect().bottom && "
+                                "ingest.nextElementSibling === settings && "
+                                "ingest.querySelector('svg') && settings.querySelector('svg') && "
+                                "getComputedStyle(ingest).fontWeight === getComputedStyle(review).fontWeight;"
+                                "})()"
+                            )
+                            await evaluate(
+                                "document.querySelectorAll('.sidebar-sections details')"
+                                ".forEach((section, index) => section.open = index === 0);"
+                                "document.querySelector('#sidebar-toggle').click()"
+                            )
+                            await command("Emulation.clearDeviceMetricsOverride")
+                            await evaluate(
+                                "document.querySelector('#sidebar-toggle').click()"
+                            )
                             assert await evaluate(
                                 "!document.querySelector('#nsfw-control').hidden && "
                                 "document.querySelector('#nsfw').getAttribute('role') === 'switch' && "
-                                "document.querySelector('.site-header').contains(document.querySelector('#nsfw'))"
+                                "document.querySelector('[data-side=settings]').nextElementSibling === "
+                                "document.querySelector('#nsfw-control') && "
+                                "document.querySelector('#sidebar').contains(document.querySelector('#nsfw'))"
                             )
                             assert await evaluate(
                                 "!document.querySelector('#portal-menu').open && "
-                                "document.querySelector('#portal-menu').contains(document.querySelector('#nsfw')) && "
+                                "!document.querySelector('#portal-menu').contains(document.querySelector('#nsfw')) && "
                                 "document.querySelector('#portal-menu').contains(document.querySelector('[data-panel=\"ingest\"]')) && "
                                 "document.querySelector('#portal-menu').contains(document.querySelector('#logout'))"
                             )
@@ -2747,11 +3238,6 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             assert await evaluate(
                                 "document.querySelector('#portal-menu').open && "
                                 "document.querySelector('#nsfw').getClientRects().length > 0"
-                            )
-                            assert await evaluate(
-                                "['backgroundColor','borderColor','borderRadius','padding','fontSize','color'].every(property => "
-                                "getComputedStyle(document.querySelector('#nsfw-control'))[property] === "
-                                "getComputedStyle(document.querySelector('[data-panel=\"ingest\"]'))[property])"
                             )
                             await evaluate(
                                 "document.querySelector('#portal-menu summary').click()"
@@ -2796,13 +3282,14 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             else:
                                 raise AssertionError("Face filters were not sent")
                             await evaluate(
-                                "document.querySelector('#nsfw-control').click()"
+                                "document.querySelector('#nsfw-control').click(); "
+                                "document.querySelector('#sidebar-toggle').click()"
                             )
                             for _ in range(100):
                                 if any(
                                     op == "face_gallery"
                                     and args.get("include_nsfw") is True
-                                    and args.get("nsfw_only") is True
+                                    and args.get("nsfw_only") is False
                                     for op, args in calls
                                 ):
                                     break
@@ -3334,15 +3821,33 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "document.querySelector('[aria-label=\"Accept garden\"]') !== null && "
                                 "document.querySelector('#detail').textContent.includes('orchid')"
                             )
+                            await evaluate(
+                                "window.copyWrites = []; "
+                                "Object.defineProperty(navigator, 'clipboard', {configurable: true, "
+                                "value: {write: async items => { copyWrites.push(items[0].types); "
+                                "if (copyWrites.length === 1) throw Error('unsupported type'); }}}); "
+                                "Array.from(document.querySelectorAll('.viewer-actions button'))"
+                                ".find(button => button.textContent === 'Copy').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "copyWrites.length === 2 && copyWrites[1].includes('image/png')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Image copy did not fall back to PNG"
+                                )
                             assert await evaluate(
                                 "document.querySelector('#detail .tag-section').open && "
                                 "document.querySelector('#detail .tag-section').contains(document.querySelector('[aria-label=\"New tag\"]')) && "
                                 "!document.querySelector('#detail .tag-section').contains(document.querySelector('.metadata')) && "
-                                "!document.querySelector('#detail details').open && "
-                                "document.querySelector('#detail details summary').textContent === 'Metadata' && "
-                                "document.querySelector('#detail details').textContent.includes('sample.png') && "
-                                "document.querySelector('#detail details').textContent.includes('Date: 2024-03-04') && "
-                                "document.querySelector('#detail details').contains(document.querySelector('.metadata')) && "
+                                "!document.querySelector('#detail .viewer-details details').open && "
+                                "document.querySelector('#detail .viewer-details details summary').textContent === 'Metadata' && "
+                                "document.querySelector('#detail .viewer-details details').textContent.includes('sample.png') && "
+                                "document.querySelector('#detail .viewer-details details').textContent.includes('Date: 2024-03-04') && "
+                                "document.querySelector('#detail .viewer-details details').contains(document.querySelector('.metadata')) && "
                                 "document.querySelector('#detail h3') === null"
                             )
                             await evaluate(
@@ -3420,6 +3925,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 raise AssertionError("Custom tag was not added")
                             await evaluate(
                                 "window.prompt = () => ''; "
+                                "document.querySelector('#detail .viewer-details').showModal(); "
                                 "Array.from(document.querySelectorAll('#detail button')).find(b => b.textContent === 'Add face').click(); "
                                 "document.querySelector('.face-image').scrollIntoView()"
                             )
@@ -3494,7 +4000,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 for op, args in calls
                             )
                             await evaluate(
-                                "document.querySelector('#load-review').click()"
+                                "document.querySelector('[data-side=\"reviews\"]').click()"
                             )
                             for _ in range(100):
                                 if await evaluate(
@@ -3579,7 +4085,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 await asyncio.sleep(0.1)
                             else:
                                 raise AssertionError(
-                                    "NSFW item stayed visible in SFW review"
+                                    "NSFW item stayed visible in SFW review: "
+                                    + str(
+                                        await evaluate(
+                                            "({review: document.querySelector('#review').textContent, "
+                                            "message: document.querySelector('#message').textContent})"
+                                        )
+                                    )
                                 )
                             review_classification = "unknown"
                             await evaluate(
