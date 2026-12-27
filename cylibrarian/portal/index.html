@@ -66,13 +66,6 @@
         <button id="mode-text" type="button" aria-pressed="false">Texts</button>
       </nav>
       <p class="notice">Images may contain explicit content, even after classification.</p>
-      <section class="progress-panel" aria-label="Ingest progress" hidden>
-        <h2>Ingest progress</h2>
-        <progress id="progress" max="1" value="0"></progress>
-        <p id="progress-label">Loading progress…</p>
-        <p id="archive-stats">Loading archive statistics…</p>
-        <p id="analysis-eta">Loading analysis ETA…</p>
-      </section>
       <nav aria-label="Portal sections" class="legacy-nav">
         <button data-panel="browse">Browse</button>
         <button data-panel="tag-page">Tags</button>
@@ -208,6 +201,13 @@
       </section>
       <section id="ingest" hidden>
         <h2>Ingest</h2>
+        <section class="progress-panel" aria-label="Ingest progress">
+          <h3>Ingest progress</h3>
+          <progress id="progress" max="1" value="0"></progress>
+          <p id="progress-label">Loading progress…</p>
+          <p id="archive-stats">Loading archive statistics…</p>
+          <p id="analysis-eta">Loading analysis ETA…</p>
+        </section>
         <div class="row">
           <button id="refresh-status">Refresh</button>
           <button data-ingest="paused">Pause</button>

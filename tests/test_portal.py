@@ -3294,6 +3294,24 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 raise AssertionError(
                                     f"Browser did not render archive: {state}"
                                 )
+                            assert await evaluate(
+                                "document.querySelector('.progress-panel').closest('#ingest') !== null && "
+                                "document.querySelector('.progress-panel').getClientRects().length === 0"
+                            )
+                            await evaluate(
+                                "document.querySelector('[data-side=\"ingest\"]').click()"
+                            )
+                            assert await evaluate(
+                                "document.querySelector('.progress-panel').getClientRects().length > 0 && "
+                                "document.querySelector('#analysis-eta').textContent.includes('10s') && "
+                                "document.querySelector('#progress-label').textContent.includes('0/1')"
+                            )
+                            await evaluate(
+                                "document.querySelector('[data-side=\"photos-browse\"]').click()"
+                            )
+                            assert await evaluate(
+                                "document.querySelector('.progress-panel').getClientRects().length === 0"
+                            )
                             for appearance in ("light", "dark"):
                                 await evaluate(
                                     "document.documentElement.dataset.appearance = "
