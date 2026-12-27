@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,6 +14,12 @@ from cynthia.utils.ipc import IPCError
 from discord import app_commands
 from discord.ext import commands
 
+from .recovery_notice import (
+    NOTICE_DESCRIPTION,
+    NOTICE_FOOTER,
+    NOTICE_KIND,
+    NOTICE_TITLE,
+)
 from .review import FaceReviewView, ReviewView, face_message, review_message
 
 
@@ -81,6 +88,60 @@ class LibrarianCog(commands.Cog):
     )
     ingest = app_commands.Group(name="ingest", description="Manage Canalave ingest.")
     canalave = app_commands.Group(name="canalave", description="Use Canalave.")
+
+    def __init__(self, bot=None):
+        self.bot = bot
+        self.recovery_notice_lock = asyncio.Lock()
+
+    async def cog_load(self):
+        if self.bot is not None:
+            self.bot.daemon_notice_handlers.register(
+                NOTICE_KIND, self.deliver_recovery_notice
+            )
+
+    async def cog_unload(self):
+        if self.bot is not None:
+            self.bot.daemon_notice_handlers.unregister(
+                NOTICE_KIND, self.deliver_recovery_notice
+            )
+
+    async def deliver_recovery_notice(self, content, alert=False):
+        async with self.recovery_notice_lock:
+            status = await self.bot.dman.request(
+                "LibrarianDaemon", "ingest_recovery_status", timeout=10
+            )
+            recovery_id = content.get("recovery_id")
+            if not status["required"] or status["recovery_id"] != recovery_id:
+                return
+            embed = make_embed(NOTICE_TITLE, NOTICE_DESCRIPTION)
+            embed.set_footer(text=NOTICE_FOOTER + recovery_id)
+            async with asyncio.timeout(10):
+                owner = await self.bot.fetch_user(int(self.bot.owner))
+                await owner.send(
+                    embed=embed,
+                    silent=bool(self.bot.config.silent) and not alert,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+
+    async def clear_recovery_notices(self, bot, before):
+        async with asyncio.timeout(20):
+            owner = await bot.fetch_user(int(bot.owner))
+            channel = await owner.create_dm()
+            async for message in channel.history(limit=None, before=before):
+                if message.author.id != bot.user.id:
+                    continue
+                for embed in message.embeds:
+                    footer = embed.footer.text
+                    if (
+                        embed.title == NOTICE_TITLE
+                        and embed.description == NOTICE_DESCRIPTION
+                        and (not footer or footer.startswith(NOTICE_FOOTER))
+                    ):
+                        try:
+                            await message.delete()
+                        except discord.NotFound:
+                            pass
+                        break
 
     async def submit(self, interaction, kind, value, name, nsfw, contributor="Serena"):
         result = await request(
@@ -407,12 +468,26 @@ class LibrarianCog(commands.Cog):
                 "Confirm that the previous Canalave model server has stopped."
             )
         await interaction.response.defer(thinking=True, ephemeral=True)
-        result = await request(interaction, "ingest_recover", server_cleared=True)
+        async with self.recovery_notice_lock:
+            before = datetime.now(timezone.utc)
+            result = await request(interaction, "ingest_recover", server_cleared=True)
+            try:
+                await self.clear_recovery_notices(interaction.client, before)
+                cleanup_failed = False
+            except (
+                aiohttp.ClientError,
+                discord.DiscordException,
+                TimeoutError,
+                OSError,
+            ):
+                cleanup_failed = True
         message = (
             "Ingest recovery acknowledged."
             if result["recovered"]
             else "No recovery is pending."
         )
+        if cleanup_failed:
+            message += " The recovery DM could not be cleared; try this command again."
         await respond(interaction, "Canalave ingest", message)
 
     @ingest.command(name="retry", description="Retry a failed ingest job.")
@@ -578,4 +653,4 @@ class LibrarianCog(commands.Cog):
 
 
 async def setup(bot):
-    await bot.add_cog(LibrarianCog())
+    await bot.add_cog(LibrarianCog(bot))

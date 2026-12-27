@@ -20,6 +20,12 @@ from host_support import cynthia_host, cynthia_ipc
 
 from cylibrarian.cog import LibrarianCog
 from cylibrarian.daemon import LibrarianDaemon, disk_usage
+from cylibrarian.recovery_notice import (
+    NOTICE_DESCRIPTION,
+    NOTICE_FOOTER,
+    NOTICE_KIND,
+    NOTICE_TITLE,
+)
 
 
 @pytest.fixture
@@ -618,6 +624,19 @@ def test_cog_commands_survive_host_command_reload(cynthia_host):
     asyncio.run(run())
 
 
+def test_recovery_notice_handler_survives_cog_reload(cynthia_host):
+    async def run():
+        async with cynthia_host() as bot:
+            await bot.load_extension("cylibrarian.cog")
+            first = bot.daemon_notice_handlers[NOTICE_KIND]
+            await bot.reload_extension("cylibrarian.cog")
+            assert bot.daemon_notice_handlers[NOTICE_KIND] != first
+            await bot.unload_extension("cylibrarian.cog")
+            assert NOTICE_KIND not in bot.daemon_notice_handlers
+
+    asyncio.run(run())
+
+
 def test_ingest_waits_for_model_pause_and_resumes_after_queue():
     async def run():
         daemon = LibrarianDaemon.__new__(LibrarianDaemon)
@@ -687,6 +706,35 @@ def test_failed_pause_is_resumed_if_queue_becomes_empty():
         assert daemon.context.request.await_args.args[:2] == (
             "LLMDaemon",
             "resume_after_ingest",
+        )
+
+    asyncio.run(run())
+
+
+def test_paused_ingest_waits_for_active_work_before_resuming_chat():
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.coordinate_llm = True
+        daemon.llm_paused = True
+        daemon.llm_resume_pending = False
+        daemon.ingest_recovery_checked = True
+        daemon.ingest_recovery_required = False
+        daemon.coordination_warning = False
+        daemon.ingest_permit = asyncio.Event()
+        daemon.ingest_permit.set()
+        daemon.ingest_active = 1
+        daemon.inbox = SimpleNamespace(state=AsyncMock(return_value="paused"))
+        daemon.runtime = SimpleNamespace(close=AsyncMock())
+        daemon.context = SimpleNamespace(
+            request=AsyncMock(return_value={"paused": False}), notify=AsyncMock()
+        )
+        await daemon._coordinate_ingest()
+        daemon.runtime.close.assert_not_awaited()
+        daemon.ingest_active = 0
+        await daemon._coordinate_ingest()
+        daemon.runtime.close.assert_awaited_once()
+        daemon.context.request.assert_awaited_once_with(
+            "LLMDaemon", "resume_after_ingest", timeout=10
         )
 
     asyncio.run(run())
@@ -1133,11 +1181,10 @@ def test_interrupted_ingest_requires_explicit_recovery():
         daemon.context.notify.assert_awaited_once()
         notice = daemon.context.notify.await_args
         assert notice.kwargs == {"alert": True}
-        embed = Embed.from_dict(json.loads(json.dumps(notice.args[0])))
-        assert embed.title == "Canalave ingest"
-        assert "/ingest recover" in embed.description
-        assert "server_cleared" in embed.description
-        assert "/library ingest_recover" not in embed.description
+        assert notice.args[0] == {
+            "kind": NOTICE_KIND,
+            "recovery_id": daemon.ingest_recovery_id,
+        }
         with pytest.raises(ValueError):
             await daemon.ingest_recover(False)
         assert await daemon.ingest_recover(True) == {"recovered": True}
@@ -1147,6 +1194,127 @@ def test_interrupted_ingest_requires_explicit_recovery():
             "LLMDaemon",
             "resume_after_ingest",
         )
+
+    asyncio.run(run())
+
+
+def test_recovery_notice_delivery_skips_stale_events():
+    async def run():
+        owner = SimpleNamespace(send=AsyncMock())
+        bot = SimpleNamespace(
+            owner="1",
+            config=SimpleNamespace(silent=False),
+            fetch_user=AsyncMock(return_value=owner),
+            dman=SimpleNamespace(
+                request=AsyncMock(
+                    return_value={"required": True, "recovery_id": "current"}
+                )
+            ),
+        )
+        cog = LibrarianCog(bot)
+        await cog.deliver_recovery_notice({"recovery_id": "old"}, alert=True)
+        owner.send.assert_not_awaited()
+        await cog.deliver_recovery_notice({"recovery_id": "current"}, alert=True)
+        embed = owner.send.await_args.kwargs["embed"]
+        assert embed.title == NOTICE_TITLE and embed.description == NOTICE_DESCRIPTION
+        assert embed.footer.text == NOTICE_FOOTER + "current"
+        bot.dman.request.return_value["required"] = False
+        await cog.deliver_recovery_notice({"recovery_id": "current"}, alert=True)
+        assert owner.send.await_count == 1
+
+    asyncio.run(run())
+
+
+def test_recovery_clears_only_matching_owner_notices_and_is_repeatable():
+    async def run():
+        legacy = SimpleNamespace(
+            author=SimpleNamespace(id=9),
+            embeds=[Embed(title=NOTICE_TITLE, description=NOTICE_DESCRIPTION)],
+            delete=AsyncMock(),
+        )
+        identified_embed = Embed(title=NOTICE_TITLE, description=NOTICE_DESCRIPTION)
+        identified_embed.set_footer(text=NOTICE_FOOTER + "previous")
+        identified = SimpleNamespace(
+            author=SimpleNamespace(id=9), embeds=[identified_embed], delete=AsyncMock()
+        )
+        unrelated = SimpleNamespace(
+            author=SimpleNamespace(id=9),
+            embeds=[Embed(title=NOTICE_TITLE, description="Another message")],
+            delete=AsyncMock(),
+        )
+        other_author = SimpleNamespace(
+            author=SimpleNamespace(id=8), embeds=legacy.embeds, delete=AsyncMock()
+        )
+
+        async def history(**kwargs):
+            assert kwargs["limit"] is None and kwargs["before"] is not None
+            for message in (legacy, identified, unrelated, other_author):
+                yield message
+
+        owner = SimpleNamespace(
+            create_dm=AsyncMock(return_value=SimpleNamespace(history=history))
+        )
+        event = interaction(
+            AsyncMock(side_effect=[{"recovered": True}, {"recovered": False}])
+        )
+        event.client.owner = "1"
+        event.client.user = SimpleNamespace(id=9)
+        event.client.fetch_user = AsyncMock(return_value=owner)
+        cog = LibrarianCog()
+        await LibrarianCog.ingest_recover.callback(cog, event, True)
+        await LibrarianCog.ingest_recover.callback(cog, event, True)
+        assert legacy.delete.await_count == 2 and identified.delete.await_count == 2
+        unrelated.delete.assert_not_awaited()
+        other_author.delete.assert_not_awaited()
+        assert (
+            "No recovery is pending."
+            in event.followup.send.await_args.kwargs["embed"].description
+        )
+
+    asyncio.run(run())
+
+
+def test_recovery_reports_dm_cleanup_failure():
+    async def run():
+        event = interaction(AsyncMock(return_value={"recovered": True}))
+        event.client.owner = "1"
+        event.client.fetch_user = AsyncMock(side_effect=OSError("offline"))
+        await LibrarianCog.ingest_recover.callback(LibrarianCog(), event, True)
+        assert (
+            "could not be cleared"
+            in event.followup.send.await_args.kwargs["embed"].description
+        )
+
+    asyncio.run(run())
+
+
+def test_paused_clean_shutdown_releases_chat_pause_only_after_runtime_stops():
+    async def run():
+        daemon = LibrarianDaemon.__new__(LibrarianDaemon)
+        daemon.ingest_status_task = None
+        daemon.coordinate_llm = True
+        daemon.ingest_recovery_checked = True
+        daemon.ingest_recovery_required = False
+        daemon.llm_paused = True
+        daemon.llm_resume_pending = False
+        daemon.data = Path("/unused")
+        daemon._lock = Mock()
+        daemon._command = AsyncMock()
+        daemon.inbox = SimpleNamespace(state=AsyncMock(return_value="paused"))
+        order = Mock()
+        daemon.remote_worker = SimpleNamespace(close=AsyncMock())
+        daemon.runtime = SimpleNamespace(close=AsyncMock())
+        daemon.context = SimpleNamespace(
+            request=AsyncMock(return_value={"paused": False})
+        )
+        order.attach_mock(daemon.runtime.close, "runtime_close")
+        order.attach_mock(daemon.context.request, "request")
+        await daemon.shutdown()
+        assert [call[0] for call in order.mock_calls] == ["runtime_close", "request"]
+        daemon.ingest_recovery_required = True
+        daemon.context.request.reset_mock()
+        await daemon.shutdown()
+        daemon.context.request.assert_not_awaited()
 
     asyncio.run(run())
 
@@ -1163,6 +1331,10 @@ def test_ingest_work_detects_inbox_and_database_queue(daemon):
             await daemon.submit("text", "synthetic", "example", False, {})
             assert await daemon._has_ingest_work()
             await daemon.store.process_next()
+            assert await daemon._has_ingest_work()
+            await daemon.inbox.set_state("paused")
+            assert not await daemon._has_ingest_work()
+            await daemon.inbox.set_state("running")
             assert await daemon._has_ingest_work()
         finally:
             await daemon.shutdown()

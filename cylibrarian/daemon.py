@@ -17,11 +17,11 @@ from pathlib import Path
 
 import psycopg
 from cynthia.daemons.service import ServiceDaemon
-from cynthia.utils.embeds import make_embed
 from cynthia.utils.ipc import DaemonOperationError, DaemonUnavailable, IPCError
 
 from .faces import Faces
 from .inbox import IMAGE_SUFFIXES, VIDEO_SUFFIXES, Inbox
+from .recovery_notice import NOTICE_KIND
 from .remote_worker import RemoteWorker
 from .store import Store, sync_directory
 from .tagger import EnsembleTagger, LocalRuntime, Tagger
@@ -264,6 +264,7 @@ class LibrarianDaemon(ServiceDaemon):
             self.llm_resume_pending = False
             self.ingest_recovery_checked = False
             self.ingest_recovery_required = False
+            self.ingest_recovery_id = None
             self.coordination_warning = False
             try:
                 await self.store.initialize()
@@ -440,6 +441,7 @@ class LibrarianDaemon(ServiceDaemon):
             "ingest_cpu_enable": self.ingest_cpu_enable,
             "prepare_gpu_workload": self.prepare_gpu_workload,
             "ingest_recover": self.ingest_recover,
+            "ingest_recovery_status": self.ingest_recovery_status,
             "face_review_item": self.face_review_item,
             "face_assign": self.face_assign,
             "face_add": self.face_add,
@@ -672,6 +674,12 @@ class LibrarianDaemon(ServiceDaemon):
         self.llm_resume_pending = True
         return {"recovered": True}
 
+    async def ingest_recovery_status(self):
+        return {
+            "required": self.ingest_recovery_required,
+            "recovery_id": self.ingest_recovery_id,
+        }
+
     async def face_review_item(
         self, excluded=(), include_nsfw=False, include_assigned=False
     ):
@@ -741,6 +749,8 @@ class LibrarianDaemon(ServiceDaemon):
                 await asyncio.sleep(5)
 
     async def _has_ingest_work(self):
+        if await self.inbox.state() != "running":
+            return False
         async with await self.store.connect() as conn:
             cur = await conn.execute("""SELECT EXISTS (
                      SELECT 1 FROM ingest_jobs j JOIN items i ON i.id=j.item_id
@@ -794,13 +804,9 @@ class LibrarianDaemon(ServiceDaemon):
             self.ingest_recovery_checked = True
             if status["paused"]:
                 self.ingest_recovery_required = True
+                self.ingest_recovery_id = uuid.uuid4().hex
                 await self.context.notify(
-                    make_embed(
-                        "Canalave ingest",
-                        "Canalave found an interrupted ingest. Check that its previous "
-                        "model server has stopped, then use `/ingest recover` with "
-                        "`server_cleared` set to true.",
-                    ).to_dict(),
+                    {"kind": NOTICE_KIND, "recovery_id": self.ingest_recovery_id},
                     alert=True,
                 )
         if self.ingest_recovery_required:
@@ -1231,6 +1237,24 @@ class LibrarianDaemon(ServiceDaemon):
                 await asyncio.gather(self.ingest_status_task, return_exceptions=True)
             await self.remote_worker.close()
             await self.runtime.close()
+            if (
+                self.coordinate_llm
+                and self.ingest_recovery_checked
+                and not self.ingest_recovery_required
+                and (self.llm_paused or self.llm_resume_pending)
+            ):
+                try:
+                    if await self.inbox.state() == "paused":
+                        result = await self.context.request(
+                            "LLMDaemon", "resume_after_ingest", timeout=10
+                        )
+                        if result != {"paused": False}:
+                            raise ValueError("Chat model resume was not confirmed")
+                except (IPCError, TimeoutError, ValueError, psycopg.Error):
+                    logger.warning(
+                        "Could not release chat model pause during shutdown; "
+                        "recovery may be required."
+                    )
             await self._command(
                 "pg_ctl", "-D", str(self.data), "-m", "fast", "-t", "120", "-w", "stop"
             )
