@@ -434,6 +434,8 @@ class LibrarianDaemon(ServiceDaemon):
             "ingest_retry": self.ingest_retry,
             "inbox_pending": self.inbox.pending,
             "inbox_approve": self.inbox.approve,
+            "mobile_status": self.inbox.mobile_status,
+            "mobile_queue": self.inbox.mobile_queue,
             "ingest_gpu_enable": self.ingest_gpu_enable,
             "ingest_cpu_enable": self.ingest_cpu_enable,
             "prepare_gpu_workload": self.prepare_gpu_workload,

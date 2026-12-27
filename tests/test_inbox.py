@@ -39,6 +39,20 @@ async def discover(inbox, approve=True):
             assert (await inbox.approve(job["id"]))["approved"]
 
 
+def test_inbox_discovers_regular_mobile_named_files(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            (daemon.root / "ingest-inbox" / ".mobile-holiday.jpg").write_bytes(b"photo")
+            await discover(daemon.inbox, approve=False)
+            jobs = (await daemon.inbox.pending())["jobs"]
+            assert [job["name"] for job in jobs] == [".mobile-holiday.jpg"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_inbox_imports_text_as_text_and_retains_source(daemon, monkeypatch):
     monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
 

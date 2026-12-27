@@ -21,6 +21,11 @@ Submit with `/canalave text`, `/canalave file`, or `/canalave url`.
 Use `/canalave search`, `/library`, and `/ingest` for search, review, and ingest controls.
 Inbox files require approval before import.
 
+The Android client can submit photos through the private HTTPS portal. Mobile
+uploads use the same portal authentication and network restrictions, preserve
+the supplied contributor, and remain in the inbox until approved. Configure any
+reverse proxy to accept request bodies up to 100 MiB and allow upload time.
+
 ## FAQ
 
 **How are texts handled?** Text documents have a separate library tab, reader,

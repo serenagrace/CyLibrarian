@@ -1525,7 +1525,7 @@ async function loadInboxPending(force = false) {
     const form = node("form");
     const label = node("label", `${job.name} (${diskSize(job.size_bytes)}) — Contributor `);
     const input = node("input");
-    input.value = "Serena";
+    input.value = job.contributor || "Serena";
     input.maxLength = 100;
     input.required = true;
     label.append(input);

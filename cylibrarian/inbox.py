@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -106,13 +107,15 @@ class Inbox:
                          AND (device,inode,size_bytes,mtime_ns)<>(%s,%s,%s,%s)""",
                     (path.name, *identity),
                 )
-                cur = await conn.execute(
-                    """INSERT INTO inbox_jobs (id, name, device, inode, size_bytes, mtime_ns, status)
-                       VALUES (%s, %s, %s, %s, %s, %s, 'queued') ON CONFLICT DO NOTHING
-                       RETURNING id, status""",
-                    (uuid.uuid4(), path.name, *identity),
-                )
-                job = await cur.fetchone()
+                job = None
+                if not re.fullmatch(r"\.mobile-[0-9a-f]{32}-.+", path.name):
+                    cur = await conn.execute(
+                        """INSERT INTO inbox_jobs (id, name, device, inode, size_bytes, mtime_ns, status)
+                           VALUES (%s, %s, %s, %s, %s, %s, 'queued') ON CONFLICT DO NOTHING
+                           RETURNING id, status""",
+                        (uuid.uuid4(), path.name, *identity),
+                    )
+                    job = await cur.fetchone()
                 if job is None:
                     cur = await conn.execute(
                         """SELECT id, status FROM inbox_jobs WHERE name=%s AND device=%s
@@ -139,14 +142,113 @@ class Inbox:
 
     async def pending(self):
         async with await self.store.connect() as conn:
-            cursor = await conn.execute("""SELECT id,name,size_bytes FROM inbox_jobs
+            cursor = await conn.execute(
+                """SELECT id,name,size_bytes,contributor FROM inbox_jobs
                    WHERE status='queued' AND NOT approved
-                   ORDER BY created_at,id LIMIT 101""")
+                   ORDER BY created_at,id LIMIT 101"""
+            )
             rows = await cursor.fetchall()
             return {
-                "jobs": [{**row, "id": str(row["id"])} for row in rows[:100]],
+                "jobs": [
+                    {
+                        **row,
+                        "id": str(row["id"]),
+                        "name": re.sub(r"^\.mobile-[0-9a-f]{32}-", "", row["name"]),
+                    }
+                    for row in rows[:100]
+                ],
                 "more": len(rows) > 100,
             }
+
+    async def _mobile_found(self, conn, digest):
+        cur = await conn.execute(
+            """SELECT EXISTS(SELECT 1 FROM items
+                   WHERE kind='file' AND sha256=%s AND archived_at IS NOT NULL) AS found""",
+            (digest,),
+        )
+        if (await cur.fetchone())["found"]:
+            return True
+        cur = await conn.execute(
+            """SELECT id,status,name,device,inode,size_bytes,mtime_ns FROM inbox_jobs
+               WHERE source_sha256=%s AND status IN ('queued', 'processing')""",
+            (digest,),
+        )
+        for job in await cur.fetchall():
+            try:
+                info = (self.inbox / job["name"]).lstat()
+                if stat.S_ISREG(info.st_mode) and fingerprint(info) == (
+                    job["device"],
+                    job["inode"],
+                    job["size_bytes"],
+                    job["mtime_ns"],
+                ):
+                    return True
+            except OSError:
+                pass
+            if job["status"] == "queued":
+                await conn.execute(
+                    """UPDATE inbox_jobs SET status='failed',
+                       error='Mobile source changed or is missing.'
+                       WHERE id=%s AND status='queued'""",
+                    (job["id"],),
+                )
+        return False
+
+    async def mobile_status(self, digest):
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Invalid digest")
+        async with await self.store.connect() as conn:
+            return {"found": await self._mobile_found(conn, digest)}
+
+    async def mobile_queue(self, token, digest, filename, contributor):
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+            raise ValueError("Invalid staged file")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Invalid digest")
+        contributor = contributor_name(contributor)
+        if not isinstance(filename, str):
+            raise ValueError("Invalid filename")
+        filename = Path(filename).name
+        if (
+            not filename
+            or not filename.isprintable()
+            or len(filename.encode("utf-8")) > 160
+            or Path(filename).suffix.lower() not in IMAGE_SUFFIXES
+        ):
+            raise ValueError("Invalid filename")
+        stage = self.store.root / "staging" / token
+        info = stage.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or await asyncio.to_thread(self._hash, stage) != digest
+        ):
+            raise ValueError("Invalid staged file")
+        async with await self.store.connect() as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (digest,)
+            )
+            if await self._mobile_found(conn, digest):
+                return {"queued": False, "found": True}
+            target = self.inbox / f".mobile-{uuid.uuid4().hex}-{filename}"
+            os.link(stage, target, follow_symlinks=False)
+            sync_directory(self.inbox)
+            try:
+                await conn.execute(
+                    """INSERT INTO inbox_jobs
+                       (id,name,device,inode,size_bytes,mtime_ns,status,source_sha256,contributor)
+                       VALUES (%s,%s,%s,%s,%s,%s,'queued',%s,%s)""",
+                    (
+                        uuid.uuid4(),
+                        target.name,
+                        *fingerprint(info),
+                        digest,
+                        contributor,
+                    ),
+                )
+            except BaseException:
+                target.unlink(missing_ok=True)
+                raise
+        return {"queued": True, "found": True}
 
     async def approve(self, job_id, contributor="Serena"):
         try:
@@ -413,7 +515,8 @@ class Inbox:
     def _read_entries(self, path, raw, processed):
         if not path.name.lower().endswith((".tgz", ".tar.gz")):
             if 0 not in processed:
-                yield 0, path.name, self._stage(raw), {
+                name = re.sub(r"^\.mobile-[0-9a-f]{32}-", "", path.name)
+                yield 0, name, self._stage(raw), {
                     "mtime": os.fstat(raw.fileno()).st_mtime
                 }
             return
