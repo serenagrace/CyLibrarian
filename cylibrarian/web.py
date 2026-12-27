@@ -24,7 +24,7 @@ from fastapi.responses import Response, StreamingResponse
 from PIL import Image
 
 from .inbox import IMAGE_SUFFIXES
-from .media import MediaError, VideoCache
+from .media import ImagePreviewCache, MediaError, VideoCache
 from .portal_auth import load_credentials, verify_password
 from .remote_auth import load_token
 from .remote_worker import MAX_IMAGE_BYTES
@@ -232,8 +232,8 @@ def create_router(context):
     sessions = {}
     attempts = defaultdict(deque)
     hash_slots = asyncio.Semaphore(2)
-    preview_slots = asyncio.Semaphore(2)
     root = Path(context.config.get("canalave.path")).expanduser()
+    image_cache = ImagePreviewCache()
     video_cache = VideoCache(root)
 
     async def proxy_check(request: Request):
@@ -875,10 +875,23 @@ def create_router(context):
         elif preview:
             try:
                 with os.fdopen(fd, "rb") as file:
-                    async with preview_slots:
+                    key = (
+                        digest,
+                        Path(item["name"]).suffix.lower(),
+                        info.st_dev,
+                        info.st_ino,
+                        info.st_size,
+                        info.st_mtime_ns,
+                        info.st_ctime_ns,
+                    )
+
+                    async def generate():
                         result = await asyncio.to_thread(
                             image_preview, file, item["name"]
                         )
+                        return None if result is None else base64.b64decode(result[1])
+
+                    preview_data = await image_cache.get(key, generate)
             except (
                 OSError,
                 ValueError,
@@ -886,10 +899,10 @@ def create_router(context):
                 Image.DecompressionBombWarning,
             ):
                 raise HTTPException(404) from None
-            if result is None:
+            if preview_data is None:
                 raise HTTPException(404)
             return Response(
-                base64.b64decode(result[1]),
+                preview_data,
                 media_type="image/jpeg",
                 headers=SECURITY_HEADERS,
             )
