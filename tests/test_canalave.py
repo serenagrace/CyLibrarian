@@ -1288,6 +1288,65 @@ def test_recovery_reports_dm_cleanup_failure():
     asyncio.run(run())
 
 
+def test_recovery_cleanup_allows_progress_through_long_history(monkeypatch):
+    async def run():
+        monkeypatch.setattr("cylibrarian.cog.RECOVERY_NOTICE_TIMEOUT", 0.2)
+        notice = SimpleNamespace(
+            author=SimpleNamespace(id=9),
+            embeds=[Embed(title=NOTICE_TITLE, description=NOTICE_DESCRIPTION)],
+            delete=AsyncMock(),
+        )
+        unrelated = SimpleNamespace(
+            author=SimpleNamespace(id=8), embeds=[], delete=AsyncMock()
+        )
+
+        async def history(**kwargs):
+            yield notice
+            for _ in range(4):
+                await asyncio.sleep(0.07)
+                yield unrelated
+
+        owner = SimpleNamespace(
+            create_dm=AsyncMock(return_value=SimpleNamespace(history=history))
+        )
+        event = interaction(AsyncMock(return_value={"recovered": True}))
+        event.client.owner = "1"
+        event.client.user = SimpleNamespace(id=9)
+        event.client.fetch_user = AsyncMock(return_value=owner)
+        await LibrarianCog.ingest_recover.callback(LibrarianCog(), event, True)
+        notice.delete.assert_awaited_once()
+        assert (
+            event.followup.send.await_args.kwargs["embed"].description
+            == "Ingest recovery acknowledged."
+        )
+
+    asyncio.run(run())
+
+
+def test_recovery_cleanup_reports_stalled_history(monkeypatch):
+    async def run():
+        monkeypatch.setattr("cylibrarian.cog.RECOVERY_NOTICE_TIMEOUT", 0.02)
+
+        async def history(**kwargs):
+            await asyncio.sleep(0.1)
+            yield None
+
+        owner = SimpleNamespace(
+            create_dm=AsyncMock(return_value=SimpleNamespace(history=history))
+        )
+        event = interaction(AsyncMock(return_value={"recovered": True}))
+        event.client.owner = "1"
+        event.client.user = SimpleNamespace(id=9)
+        event.client.fetch_user = AsyncMock(return_value=owner)
+        await LibrarianCog.ingest_recover.callback(LibrarianCog(), event, True)
+        assert (
+            "could not be cleared"
+            in event.followup.send.await_args.kwargs["embed"].description
+        )
+
+    asyncio.run(run())
+
+
 def test_paused_clean_shutdown_releases_chat_pause_only_after_runtime_stops():
     async def run():
         daemon = LibrarianDaemon.__new__(LibrarianDaemon)
