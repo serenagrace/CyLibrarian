@@ -68,7 +68,7 @@ PORTAL_DATES = """photo_dates AS (
     SELECT DISTINCT ON (m.item_id) m.item_id,
         to_char(to_timestamp((m.value->'photoTakenTime'->>'timestamp')::numeric)
                 AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS taken
-    FROM metadata m WHERE m.namespace='google_photos'
+    FROM metadata m JOIN filtered i ON i.id=m.item_id WHERE m.namespace='google_photos'
       AND CASE WHEN m.value->'photoTakenTime'->>'timestamp' ~ '^[0-9]{1,12}$'
         THEN (m.value->'photoTakenTime'->>'timestamp')::numeric
           BETWEEN 0 AND 253402300799 ELSE false END
@@ -76,14 +76,15 @@ PORTAL_DATES = """photo_dates AS (
 ), capture_dates AS (
     SELECT DISTINCT ON (m.item_id,m.namespace) m.item_id,m.namespace,
         m.value #>> '{}' AS date
-    FROM metadata m WHERE m.namespace IN ('image','video') AND m.key='capture_date'
+    FROM metadata m JOIN filtered i ON i.id=m.item_id
+    WHERE m.namespace IN ('image','video') AND m.key='capture_date'
       AND jsonb_typeof(m.value)='string'
     ORDER BY m.item_id,m.namespace,m.id
 ), file_dates AS (
     SELECT DISTINCT ON (s.item_id) s.item_id,
         to_char(to_timestamp((s.metadata->'member'->>'mtime')::numeric)
                 AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS file_date
-    FROM sources s WHERE CASE
+    FROM sources s JOIN filtered i ON i.id=s.item_id WHERE CASE
       WHEN s.metadata->'member'->>'mtime' ~ '^[0-9]{1,12}([.][0-9]{1,6})?$'
         THEN (s.metadata->'member'->>'mtime')::numeric
           BETWEEN 0 AND 253402300799 ELSE false END
@@ -3488,6 +3489,10 @@ class Store:
             )
             if query:
                 parameters += (terms, terms, patterns)
+            candidate_columns = (
+                "i.id,i.name,i.kind,i.classification,i.archived_at,i.created_at"
+                + (",i.content" if query else "")
+            )
             order = (
                 "lower(coalesce(td.title,i.name)),i.id"
                 if item_kind == "text"
@@ -3496,7 +3501,7 @@ class Store:
             )
             cur = await conn.execute(
                 f"""WITH candidates AS MATERIALIZED (
-                       SELECT i.* FROM items i WHERE {filters}
+                       SELECT {candidate_columns} FROM items i WHERE {filters}
                    ), {search}, {PORTAL_DATES},
                    page AS MATERIALIZED (
                        SELECT i.*,

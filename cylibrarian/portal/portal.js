@@ -7,7 +7,6 @@ let faceSeen = [];
 let faceOffset = 0;
 let faceRequest = 0;
 let progressTimer = null;
-let lastProgress = null;
 let passwordBypass = false;
 let activeTag = "";
 let excludedItem = null;
@@ -27,6 +26,9 @@ let messageTimer = null;
 let libraryKind = "media";
 let textRequest = 0;
 let statusRequest = null;
+let browseController = null;
+let sessionRevision = 0;
+let navigationRevision = 0;
 
 function message(text) {
   clearTimeout(messageTimer);
@@ -54,16 +56,22 @@ function button(text, action) {
 async function run(action) {
   try { message(""); await action(); }
   catch (error) {
+    if (error.name === "AbortError") return;
     if (error.status === 401) showLogin();
     message(error.message || "Request failed.");
   }
 }
 function showLogin() {
+  sessionRevision++;
+  navigationRevision++;
+  browseController?.abort();
+  statusRequest = null;
+  $("portal-menu").hidden = true;
+  $("portal-menu").open = false;
   $("nsfw").checked = false;
   textRequest++;
   clearInterval(progressTimer);
   progressTimer = null;
-  lastProgress = null;
   $("app").hidden = true;
   $("logout").hidden = true;
   $("nsfw-control").hidden = true;
@@ -84,13 +92,14 @@ function showLogin() {
   $("archive-stats").textContent = "";
   $("analysis-eta").textContent = "";
 }
-async function api(path, body = {}) {
+async function api(path, body = {}, signal) {
   const options = {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify(body),
     credentials: "same-origin",
-    cache: "no-store"
+    cache: "no-store",
+    signal
   };
   let response = await fetch(`/canalave/api/${path}`, options);
   if (response.status === 401 && passwordBypass && path !== "login") {
@@ -123,6 +132,7 @@ function videoType(name) {
   return ["mp4", "m4v", "mov", "webm", "mkv", "avi", "mpg", "mpeg", "3gp", "mts", "m2ts", "wmv"].includes(name.toLowerCase().split(".").pop());
 }
 function panel(name) {
+  navigationRevision++;
   if (name !== "item-page") textRequest++;
   for (const id of ["browse", "item-page", "tag-page", "reviews", "pending-review", "faces", "face-gallery", "ingest", "trash"]) $(id).hidden = id !== name;
   document.querySelectorAll("[data-panel]").forEach((entry) => {
@@ -130,8 +140,14 @@ function panel(name) {
     else entry.removeAttribute("aria-current");
   });
 }
+function libraryNavigation() {
+  document.querySelectorAll('nav[aria-label="Portal sections"] [data-panel]').forEach((entry) => {
+    entry.hidden = libraryKind === "text" && !["browse", "trash"].includes(entry.dataset.panel);
+  });
+}
 document.querySelectorAll("[data-panel]").forEach((entry) => {
   entry.addEventListener("click", () => {
+    $("portal-menu").open = false;
     if (location.pathname.startsWith("/canalave/item/")) history.pushState({}, "", browsePath());
     panel(entry.dataset.panel);
     if (entry.dataset.panel === "ingest") run(status);
@@ -151,6 +167,8 @@ $("login-form").addEventListener("submit", (event) => {
   });
 });
 async function startApp(showLogout) {
+  sessionRevision++;
+  statusRequest = null;
   $("nsfw").checked = false;
   const url = new URL(location.href);
   url.searchParams.delete("nsfw");
@@ -159,12 +177,16 @@ async function startApp(showLogout) {
   $("logout").hidden = !showLogout;
   $("nsfw-control").hidden = false;
   $("app").hidden = false;
+  $("portal-menu").hidden = false;
+  libraryNavigation();
+  panel("browse");
+  const navigation = navigationRevision;
   clearInterval(progressTimer);
   progressTimer = setInterval(() => status().catch((error) => {
     if (error.status === 401) showLogin();
   }), 15000);
   await Promise.all([
-    browse().then(openCurrentPath),
+    browse().then((loaded) => { if (loaded && navigation === navigationRevision) return openCurrentPath(); }),
     status()
   ]);
 }
@@ -195,8 +217,8 @@ async function openCurrentPath() {
   else panel("browse");
 }
 window.addEventListener("popstate", () => run(async () => {
-  await browse();
-  await openCurrentPath();
+  const navigation = navigationRevision;
+  if (await browse() && navigation === navigationRevision) await openCurrentPath();
 }));
 $("back-to-browse").addEventListener("click", () => run(async () => {
   history.pushState({}, "", browsePath());
@@ -205,6 +227,7 @@ $("back-to-browse").addEventListener("click", () => run(async () => {
 }));
 $("nsfw").addEventListener("change", () => run(async () => {
   textRequest++;
+  const navigation = navigationRevision;
   const tagsOpen = !$("tag-page").hidden;
   const pendingOpen = !$("pending-review").hidden;
   const facesOpen = !$("face-gallery").hidden;
@@ -223,7 +246,7 @@ $("nsfw").addEventListener("change", () => run(async () => {
   $("detail").replaceChildren();
   $("review").replaceChildren();
   $("face").replaceChildren();
-  await browse();
+  if (!await browse() || navigation !== navigationRevision) return;
   history.pushState({}, "", browsePath());
   panel(tagsOpen ? "tag-page" : pendingOpen ? "pending-review" : facesOpen ? "face-gallery" : "browse");
   if (tagsOpen) await loadTags();
@@ -326,7 +349,7 @@ $("search-form").addEventListener("submit", (event) => {
 function browseCount() {
   const checkboxes = $("results").querySelectorAll('input[type="checkbox"]');
   checkboxes.forEach((entry) => { entry.disabled = browseBusy; });
-  $("browse-count").textContent = `${browseSelected.size} image${browseSelected.size === 1 ? "" : "s"} selected on this page.`;
+  $("browse-count").textContent = `${browseSelected.size} media item${browseSelected.size === 1 ? "" : "s"} selected on this page.`;
   $("browse-select-all").disabled = browseBusy || !checkboxes.length;
   $("browse-clear").disabled = browseBusy || !browseSelected.size;
   $("browse-trash-selected").disabled = browseBusy || !browseSelected.size;
@@ -337,15 +360,32 @@ function browseCount() {
 }
 async function browse(preserveSelection = false) {
   const request = ++browseRequest;
+  browseController?.abort();
+  const controller = browseController = new AbortController();
+  const nsfw = includeNsfw();
+  const kind = libraryKind;
+  const selection = $("collection-filter").value;
+  const bulkCollection = $("browse-collection").value;
+  const payload = {query: $("query").value, offset, include_nsfw: nsfw, nsfw_only: nsfw, collection_id: selection || null, tag: activeTag, exclude_item: excludedItem, contributors: [...contributorSelection], item_kind: kind};
   if (!preserveSelection) browseSelected.clear();
-  $("results").replaceChildren(node("p", libraryKind === "text" ? "Loading texts." : "Loading images."));
+  $("results").replaceChildren(node("p", libraryKind === "text" ? "Loading texts." : "Loading media."));
   $("media-actions").hidden = libraryKind === "text";
   browseCount();
-  const [collections, contributors] = await Promise.all([
-    api("collections", {include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), item_kind: libraryKind}),
-    api("contributors", {include_nsfw: includeNsfw(), nsfw_only: includeNsfw()})
-  ]);
-  if (request !== browseRequest) return;
+  let collections, contributors, data;
+  try {
+    [collections, contributors, data] = await Promise.all([
+      api("collections", {include_nsfw: nsfw, nsfw_only: nsfw, item_kind: kind}, controller.signal),
+      api("contributors", {include_nsfw: nsfw, nsfw_only: nsfw}, controller.signal),
+      api("browse", payload, controller.signal)
+    ]);
+  } catch (error) {
+    if (controller.signal.aborted || request !== browseRequest) return false;
+    controller.abort();
+    throw error;
+  }
+  if (request !== browseRequest) return false;
+  const lastOffset = Math.max(0, (Math.ceil(data.total / 30) - 1) * 30);
+  if (offset > lastOffset) { offset = lastOffset; return browse(preserveSelection); }
   const contributorOptions = $("contributors");
   contributorOptions.replaceChildren();
   for (const name of [...new Set(["Serena", ...contributors.contributors])]) {
@@ -363,8 +403,6 @@ async function browse(preserveSelection = false) {
     label.append(checkbox, document.createTextNode(` ${name}`));
     contributorOptions.append(label);
   }
-  const selection = $("collection-filter").value;
-  const bulkCollection = $("browse-collection").value;
   $("collection-filter").replaceChildren(new Option("All collections", ""));
   $("browse-collection").replaceChildren(new Option("Choose collection", ""));
   for (const collection of collections.collections) {
@@ -374,10 +412,6 @@ async function browse(preserveSelection = false) {
   $("collection-filter").value = selection;
   $("collection-dissolve").disabled = !$("collection-filter").value;
   $("browse-collection").value = bulkCollection || "";
-  const data = await api("browse", {query: $("query").value, offset, include_nsfw: includeNsfw(), nsfw_only: includeNsfw(), collection_id: selection || null, tag: activeTag, exclude_item: excludedItem, contributors: contributorSelection, item_kind: libraryKind});
-  if (request !== browseRequest) return;
-  const lastOffset = Math.max(0, (Math.ceil(data.total / 30) - 1) * 30);
-  if (offset > lastOffset) { offset = lastOffset; await browse(preserveSelection); return; }
   const filter = $("tag-filter");
   filter.replaceChildren();
   if (activeTag) {
@@ -394,7 +428,7 @@ async function browse(preserveSelection = false) {
   const grid = node("div");
   grid.className = libraryKind === "text" ? "text-list" : "grid";
   if (data.items.length) target.append(grid);
-  const visibleImages = new Set();
+  const visibleMedia = new Set();
   for (const item of data.items) {
     if (libraryKind === "text") {
       const row = node("article");
@@ -434,8 +468,8 @@ async function browse(preserveSelection = false) {
       open.append(badge);
     }
     card.append(open);
-    if (coverKind === "file" && item.archived_at && imageType(coverName)) {
-      visibleImages.add(item.id);
+    if (coverKind === "file" && item.archived_at && (imageType(coverName) || videoType(coverName))) {
+      visibleMedia.add(item.id);
       const label = node("label");
       label.className = "browse-choice";
       const checkbox = node("input");
@@ -460,7 +494,7 @@ async function browse(preserveSelection = false) {
     }
     grid.append(card);
   }
-  for (const id of browseSelected) if (!visibleImages.has(id)) browseSelected.delete(id);
+  for (const id of browseSelected) if (!visibleMedia.has(id)) browseSelected.delete(id);
   browseCount();
   $("previous").hidden = offset === 0;
   $("next").hidden = !data.more;
@@ -477,6 +511,7 @@ async function browse(preserveSelection = false) {
     }
     pages.append(control);
   }
+  return true;
 }
 $("browse-select-all").addEventListener("click", () => {
   $("results").querySelectorAll('input[type="checkbox"]').forEach((entry) => {
@@ -526,7 +561,7 @@ async function browseApply(path, payload, verb) {
       catch (failure) { error = failure; if (failure.status === 401) showLogin(); }
     }
     const remaining = ids.length - confirmed;
-    message(`${verb} ${confirmed} image${confirmed === 1 ? "" : "s"}.${tagProblems ? ` ${tagProblems} had blocked tags or require spelling review.` : ""}${blockedCollections ? ` ${blockedCollections} belong to collections; dissolve them first.` : ""}${blockedSeries ? ` ${blockedSeries} belong to series; dissolve them first.` : ""}${remaining ? ` ${remaining} not confirmed; check before retrying.` : ""}${error ? ` ${error.message}` : ""}`);
+    message(`${verb} ${confirmed} media item${confirmed === 1 ? "" : "s"}.${tagProblems ? ` ${tagProblems} had blocked tags or require spelling review.` : ""}${blockedCollections ? ` ${blockedCollections} belong to collections; dissolve them first.` : ""}${blockedSeries ? ` ${blockedSeries} belong to series; dissolve them first.` : ""}${remaining ? ` ${remaining} not confirmed; check before retrying.` : ""}${error ? ` ${error.message}` : ""}`);
   } finally {
     browseBusy = false;
     browseCount();
@@ -544,7 +579,7 @@ $("browse-collection-form").addEventListener("submit", (event) => {
   if (collection) run(() => browseApply("collection-change", {collection_id: collection, add: true, item_kind: libraryKind}, "Added"));
 });
 $("browse-trash-selected").addEventListener("click", () => {
-  if (!browseSelected.size || !window.confirm(`Move ${browseSelected.size} selected images to Trash?`)) return;
+  if (!browseSelected.size || !window.confirm(`Move ${browseSelected.size} selected media items to Trash?`)) return;
   run(() => browseApply("item-trash", {}, "Moved to Trash:"));
 });
 function browsePages(current, last) {
@@ -578,6 +613,7 @@ $("mode-text").addEventListener("click", () => run(() => setLibraryKind("text"))
 async function setLibraryKind(kind) {
   contributorSelections[libraryKind] = contributorSelection;
   libraryKind = kind;
+  libraryNavigation();
   contributorSelection = contributorSelections[kind];
   textRequest++;
   $("mode-media").setAttribute("aria-pressed", String(kind === "media"));
@@ -1420,12 +1456,15 @@ function diskSize(bytes) {
 
 function status() {
   if (!statusRequest) {
-    statusRequest = updateStatus().finally(() => { statusRequest = null; });
+    const request = updateStatus().finally(() => { if (statusRequest === request) statusRequest = null; });
+    statusRequest = request;
   }
   return statusRequest;
 }
 async function updateStatus() {
+  const revision = sessionRevision;
   const data = await api("status");
+  if (revision !== sessionRevision) return;
   $("archive-stats").textContent = `Archived files (including Trash): ${data.archived_files ?? "Unavailable"}; Canalave disk usage: ${diskSize(data.disk_usage_bytes)}.`;
   $("analysis-eta").textContent = `Analysis queue ETA: ${duration(data.analysis_eta_seconds)} (current queue only; excludes future imports).`;
   const jobs = Object.entries(data.jobs || {}).map(([key, count]) => `${key}: ${count}`).join(", ") || "none";
@@ -1471,9 +1510,6 @@ async function updateStatus() {
     progress.value = 0;
     $("progress-label").textContent = `No files queued (${data.state}).`;
   }
-  const current = `${data.files_processed}:${done}:${total}`;
-  if (lastProgress !== null && current !== lastProgress && !$("browse").hidden && !browseSelected.size && !browseBusy) await browse(true);
-  lastProgress = current;
   if (!$("trash").hidden) await loadPurgeStatus();
   if (!$("ingest").hidden) await loadInboxPending();
 }

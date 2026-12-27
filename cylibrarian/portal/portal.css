@@ -14,6 +14,9 @@ body { margin: 0; background: linear-gradient(160deg, #121e2c 0, #0b111c 38rem);
 header, main { max-width: 88rem; margin: auto; padding: 1.25rem clamp(1rem, 3vw, 2.5rem); }
 .site-header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; border-bottom: 1px solid var(--border); }
 .brand, .header-actions { display: flex; align-items: center; gap: .85rem; }
+.portal-menu { position: relative; }
+.portal-menu > summary { padding: .55rem .8rem; border: 1px solid #3c526a; border-radius: .55rem; background: #1d2c40; }
+.portal-menu-content { position: absolute; right: 0; top: calc(100% + .5rem); z-index: 10; display: grid; gap: .75rem; min-width: 12rem; padding: 1rem; background: var(--surface); border: 1px solid var(--border); border-radius: .75rem; box-shadow: 0 .7rem 2rem #0008; }
 .brand-mark { display: grid; place-items: center; width: 2.7rem; height: 2.7rem; border-radius: .8rem; color: #0b2426; background: var(--accent); font-weight: 800; font-size: 1.3rem; }
 .brand h1 { margin: 0; font-size: 1.2rem; letter-spacing: -.02em; line-height: 1.2; }
 .brand p { margin: .15rem 0 0; color: var(--muted); font-size: .75rem; }
@@ -38,6 +41,7 @@ summary { cursor: pointer; color: #c9d8e7; }
 .progress-panel { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .25rem 1rem; align-items: center; }
 .progress-panel h2 { grid-column: 1 / -1; margin: 0; font-size: 1rem; }
 .progress-panel p { margin: .25rem 0; color: var(--muted); font-size: .85rem; }
+.progress-panel { overflow-anchor: none; }
 progress { width: 100%; accent-color: var(--accent); }
 nav[aria-label="Portal sections"] { gap: .35rem; padding: .35rem; border: 1px solid var(--border); border-radius: .85rem; background: #101927; }
 nav[aria-label="Portal sections"] button { border-color: transparent; background: transparent; color: #b7c5d5; }

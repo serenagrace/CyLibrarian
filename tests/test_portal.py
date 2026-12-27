@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import uuid
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -28,6 +29,58 @@ from cylibrarian.web import create_router
 
 ORIGIN = "https://canalave.test"
 PASSWORD = "synthetic-password-for-test"
+
+
+def test_header_menu_contains_session_and_ingest_controls():
+    class PortalHTML(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.parents = []
+            self.controls = []
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            self.controls.append((tag, attributes, list(self.parents)))
+            if tag not in {"input", "meta", "link", "img", "br"}:
+                self.parents.append((tag, attributes))
+
+        def handle_endtag(self, tag):
+            for index in range(len(self.parents) - 1, -1, -1):
+                if self.parents[index][0] == tag:
+                    del self.parents[index:]
+                    break
+
+    portal = PortalHTML()
+    portal.feed(
+        (Path(__file__).parents[1] / "cylibrarian/portal/index.html").read_text()
+    )
+    controls = [
+        (tag, attrs, parents)
+        for tag, attrs, parents in portal.controls
+        if attrs.get("id") in {"nsfw", "logout"} or attrs.get("data-panel") == "ingest"
+    ]
+    assert len(controls) == 3
+    for _, _, parents in controls:
+        assert any(tag == "header" for tag, _ in parents)
+        assert any(
+            tag == "details" and attrs.get("id") == "portal-menu"
+            for tag, attrs in parents
+        )
+        assert not any(tag == "nav" for tag, _ in parents)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js is required")
+def test_portal_navigation_selection_and_polling():
+    root = Path(__file__).parents[1]
+    subprocess.run(
+        [
+            "node",
+            str(root / "tests" / "portal_navigation.js"),
+            str(root / "cylibrarian" / "portal" / "portal.js"),
+        ],
+        check=True,
+        timeout=10,
+    )
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="Node.js is required")
@@ -59,7 +112,7 @@ const context = vm.createContext({
   history: {replaceState: (_, __, path) => {
     context.location = new URL(path, context.location);
   }, pushState() {}},
-  URL, URLSearchParams, console,
+  URL, URLSearchParams, AbortController, console, process,
   fetch: () => new Promise(() => {}),
   setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {}
 });
@@ -132,6 +185,9 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
                        SELECT id,'image','capture_date','"2020-01-01"'::jsonb,'test'
                        FROM items"""
                 )
+                await conn.execute("""INSERT INTO sources(id,item_id,kind,metadata)
+                       SELECT id,id,'inbox','{"member":{"mtime":1577836800}}'::jsonb
+                       FROM items""")
                 await conn.execute("ANALYZE")
             plans = []
             execute = psycopg.AsyncConnection.execute
@@ -159,6 +215,24 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
 
             assert plans
             assert max(scans(plans[0])) <= 31
+            async with await daemon.store.connect() as conn:
+                await conn.execute("""UPDATE items SET classification='nsfw'
+                       WHERE id IN (SELECT id FROM items ORDER BY id LIMIT 8)""")
+                await conn.execute("ANALYZE")
+            flagged = await daemon.store.portal_list(
+                include_nsfw=True, nsfw_only=True, item_kind="media"
+            )
+            assert flagged["total"] == 8
+            assert len(flagged["items"]) == 8
+
+            def date_sorts(plan):
+                if plan["Node Type"] == "Sort":
+                    if any(scans(plan)):
+                        yield plan["Actual Rows"]
+                for child in plan.get("Plans", []):
+                    yield from date_sorts(child)
+
+            assert max(date_sorts(plans[-1])) <= flagged["total"] + 1
         finally:
             await daemon.shutdown()
 
@@ -2186,7 +2260,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 if bulk["enabled"]:
                     items = [
                         entry
-                        for entry in (item, second)
+                        for entry in (item, {**second, "name": "second.mp4"})
                         if entry["id"] not in bulk["trashed"]
                     ]
                     return {"items": items, "more": False, "total": len(items)}
@@ -2661,6 +2735,22 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "document.querySelector('#nsfw').getAttribute('role') === 'switch' && "
                                 "document.querySelector('.site-header').contains(document.querySelector('#nsfw'))"
                             )
+                            assert await evaluate(
+                                "!document.querySelector('#portal-menu').open && "
+                                "document.querySelector('#portal-menu').contains(document.querySelector('#nsfw')) && "
+                                "document.querySelector('#portal-menu').contains(document.querySelector('[data-panel=\"ingest\"]')) && "
+                                "document.querySelector('#portal-menu').contains(document.querySelector('#logout'))"
+                            )
+                            await evaluate(
+                                "document.querySelector('#portal-menu summary').click()"
+                            )
+                            assert await evaluate(
+                                "document.querySelector('#portal-menu').open && "
+                                "document.querySelector('#nsfw').getClientRects().length > 0"
+                            )
+                            await evaluate(
+                                "document.querySelector('#portal-menu summary').click()"
+                            )
                             await command(
                                 "Emulation.setDeviceMetricsOverride",
                                 width=375,
@@ -2822,7 +2912,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "document.querySelector('#browse-select-all').click()"
                             )
                             assert await evaluate(
-                                "document.querySelector('#browse-count').textContent.includes('2 images selected') && "
+                                "document.querySelector('#browse-count').textContent.includes('2 media items selected') && "
                                 "document.querySelectorAll('#results .selected').length === 2 && "
                                 "!document.querySelector('#browse-trash-selected').disabled"
                             )
@@ -2846,7 +2936,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             )
                             for _ in range(100):
                                 if await evaluate(
-                                    "document.querySelector('#browse-count').textContent.includes('0 images selected') && "
+                                    "document.querySelector('#browse-count').textContent.includes('0 media items selected') && "
                                     "document.querySelectorAll('#results input[type=checkbox]').length === 2"
                                 ):
                                     break
@@ -2858,7 +2948,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             bulk_gate.set()
                             for _ in range(100):
                                 if await evaluate(
-                                    "document.querySelector('#message').textContent.includes('Tagged 1 image. 1 not confirmed') && "
+                                    "document.querySelector('#message').textContent.includes('Tagged 1 media item. 1 not confirmed') && "
                                     "!document.querySelector('#browse-select-all').disabled"
                                 ):
                                     break
@@ -2885,7 +2975,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             )
                             for _ in range(100):
                                 if await evaluate(
-                                    "document.querySelector('#message').textContent.includes('Tagged 2 images')"
+                                    "document.querySelector('#message').textContent.includes('Tagged 2 media items')"
                                 ):
                                     break
                                 await asyncio.sleep(0.1)
@@ -2898,7 +2988,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 and args["tag_name"] == "batch one, batch two"
                             } == {item["id"], second["id"]}
                             assert await evaluate(
-                                "document.querySelector('#browse-count').textContent.includes('2 images selected')"
+                                "document.querySelector('#browse-count').textContent.includes('2 media items selected')"
                             )
                             bulk["skip"] = second["id"]
                             await evaluate(
@@ -2910,7 +3000,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             )
                             for _ in range(100):
                                 if await evaluate(
-                                    "document.querySelector('#message').textContent.includes('Added 1 image. 1 not confirmed')"
+                                    "document.querySelector('#message').textContent.includes('Added 1 media item. 1 not confirmed')"
                                 ):
                                     break
                                 await asyncio.sleep(0.1)
@@ -2933,8 +3023,8 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             )
                             for _ in range(100):
                                 if await evaluate(
-                                    "document.querySelector('#message').textContent.includes('Moved to Trash: 1 image. 1 not confirmed') && "
-                                    "document.querySelector('#browse-count').textContent.includes('1 image selected')"
+                                    "document.querySelector('#message').textContent.includes('Moved to Trash: 1 media item. 1 not confirmed') && "
+                                    "document.querySelector('#browse-count').textContent.includes('1 media item selected')"
                                 ):
                                     break
                                 await asyncio.sleep(0.1)
@@ -2961,15 +3051,34 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 await asyncio.sleep(0.1)
                             await asyncio.sleep(0.2)
                             assert await evaluate(
-                                "document.querySelector('#browse-count').textContent.includes('1 image selected') && "
+                                "document.querySelector('#browse-count').textContent.includes('1 media item selected') && "
                                 "document.querySelector('#results input[type=checkbox]').checked"
                             )
                             await evaluate(
                                 "document.querySelector('#browse-clear').click()"
                             )
                             assert await evaluate(
-                                "document.querySelector('#browse-count').textContent.includes('0 images selected') && "
+                                "document.querySelector('#browse-count').textContent.includes('0 media items selected') && "
                                 "document.querySelector('#browse-trash-selected').disabled"
+                            )
+                            await evaluate(
+                                "window.savedResults = document.querySelector('#results').firstChild"
+                            )
+                            browse_calls = sum(op == "portal_list" for op, _ in calls)
+                            progress["files_processed"] += 1
+                            refreshed = await command(
+                                "Runtime.evaluate",
+                                expression="status()",
+                                awaitPromise=True,
+                                returnByValue=True,
+                            )
+                            assert "exceptionDetails" not in refreshed
+                            assert await evaluate(
+                                "document.querySelector('#results').firstChild === window.savedResults"
+                            )
+                            assert (
+                                sum(op == "portal_list" for op, _ in calls)
+                                == browse_calls
                             )
                             await evaluate(
                                 "document.querySelector('#collection-filter').value = "
@@ -3807,6 +3916,9 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 await asyncio.sleep(0.1)
                             else:
                                 raise AssertionError("Text list did not load")
+                            assert await evaluate(
+                                "Array.from(document.querySelectorAll('nav[aria-label=\"Portal sections\"] button')).filter(b => !b.hidden).map(b => b.dataset.panel).join(',') === 'browse,trash'"
+                            )
                             await evaluate(
                                 "document.querySelector('.text-row button').click()"
                             )
