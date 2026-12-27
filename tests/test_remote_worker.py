@@ -739,6 +739,7 @@ def test_remote_worker_leases_and_completes_without_local_duplication(daemon):
             )
             await daemon.remote_worker.complete(other_client, untimed["lease"], visual)
             assert daemon.remote_worker.status()["files_processed"] == 3
+            assert daemon.remote_worker.status()["untimed_files"] == 1
             assert (
                 daemon.remote_worker.status()["average_seconds"]
                 == status["average_seconds"]

@@ -65,7 +65,7 @@ def test_image_preview_cache_coalesces_and_evicts():
     asyncio.run(run())
 
 
-def test_header_menu_contains_session_and_ingest_controls():
+def test_sidebar_contains_session_and_ingest_controls():
     class PortalHTML(HTMLParser):
         def __init__(self):
             super().__init__()
@@ -91,14 +91,12 @@ def test_header_menu_contains_session_and_ingest_controls():
     controls = [
         (tag, attrs, parents)
         for tag, attrs, parents in portal.controls
-        if attrs.get("id") == "logout" or attrs.get("data-panel") == "ingest"
+        if attrs.get("id") == "logout" or attrs.get("data-side") == "ingest"
     ]
     assert len(controls) == 2
     for _, _, parents in controls:
-        assert any(tag == "header" for tag, _ in parents)
         assert any(
-            tag == "details" and attrs.get("id") == "portal-menu"
-            for tag, attrs in parents
+            tag == "aside" and attrs.get("id") == "sidebar" for tag, attrs in parents
         )
         assert not any(tag == "nav" for tag, _ in parents)
 
@@ -181,13 +179,13 @@ vm.runInContext(`
   await starting;
   browse = async () => {};
   location.search = "?nsfw=1";
-  await events.popstate();
+  await events.popstate({state: null});
   assert.equal(element("nsfw").checked, false, "history must not enable NSFW");
   element("nsfw").checked = true;
   await element("nsfw").listeners.change();
   assert.equal(includeNsfw(), true, "explicit toggle must still work");
   location.search = "";
-  await events.popstate();
+  await events.popstate({state: null});
   assert.equal(includeNsfw(), true, "history must not override explicit choice");
   showLogin();
   assert.equal(includeNsfw(), false, "logout or session expiry must reset NSFW");
@@ -218,7 +216,7 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
             async with await daemon.store.connect() as conn:
                 await conn.execute("""INSERT INTO items(id,kind,name,classification)
                        SELECT md5(n::text)::uuid,'file','photo.jpg','unknown'
-                       FROM generate_series(1,500) n""")
+                       FROM generate_series(1,10000) n""")
                 await conn.execute(
                     """INSERT INTO metadata(item_id,namespace,key,value,source)
                        SELECT id,'image','capture_date','"2020-01-01"'::jsonb,'test'
@@ -241,8 +239,10 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
                 return result
 
             monkeypatch.setattr(psycopg.AsyncConnection, "execute", inspect)
-            listing = await daemon.store.portal_list()
-            assert listing["total"] == 500
+            listing = await daemon.store.portal_list(
+                item_kind="media", chronological=True, timeline=True
+            )
+            assert listing["total"] == 10000
             assert len(listing["items"]) == 30
             assert all(item["date"] == "2020-01-01" for item in listing["items"])
 
@@ -491,6 +491,15 @@ def test_media_timeline_matches_filtered_page_offsets(daemon):
                         await daemon.store._add_tags(
                             conn, item_id, ["selected"], "test"
                         )
+                await conn.execute(
+                    """INSERT INTO sources(id,item_id,kind,metadata)
+                       VALUES (%s,%s,'inbox',%s::jsonb)""",
+                    (
+                        uuid.uuid4(),
+                        ids[60],
+                        json.dumps({"member": {"mtime": 1893456000}}),
+                    ),
+                )
             options = {
                 "item_kind": "media",
                 "chronological": True,
@@ -498,16 +507,24 @@ def test_media_timeline_matches_filtered_page_offsets(daemon):
             }
             first = await daemon.store.portal_list(**options, timeline=True)
             assert first["timeline"] == [
-                {"year": "2021", "count": 3},
                 {"year": "2020", "count": 18},
                 {"year": "2019", "count": 12},
+                {"year": "No Date", "count": 3},
             ]
             assert first["total"] == 33
             second = await daemon.store.portal_list(**options, offset=30)
             combined = first["items"] + second["items"]
             assert len({item["id"] for item in combined}) == 33
-            assert [item["date"] for item in combined] == sorted(
-                (item["date"] for item in combined), reverse=True
+            assert [item["date"] for item in combined[:30]] == sorted(
+                (item["date"] for item in combined[:30]), reverse=True
+            )
+            assert {item["date_source"] for item in combined[30:]} == {"file", "ingest"}
+            assert [item["id"] for item in combined[30:]] == sorted(
+                (str(ids[index]) for index in (60, 62, 64)), reverse=True
+            )
+            assert (
+                next(item for item in combined if item["id"] == str(ids[60]))["date"]
+                == "2030-01-01"
             )
             filtered = await daemon.store.portal_list(
                 **options, timeline=True, date_to="2020-12-31"
@@ -2367,6 +2384,23 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 )
                 assert all(preview.status_code == 200 for preview in previews)
                 assert len(preview_calls) == 1
+                etag = previews[0].headers["etag"]
+                assert (
+                    previews[0].headers["cache-control"]
+                    == "private, max-age=0, must-revalidate"
+                )
+                cached = await client.get(
+                    f"/canalave/media/{visible['item_id']}?preview=true",
+                    headers={"if-none-match": etag},
+                )
+                assert cached.status_code == 304
+                assert len(preview_calls) == 1
+                assert (
+                    await client.get(
+                        f"/canalave/media/{visible['item_id']}?preview=true",
+                        headers={"if-none-match": etag, "cookie": ""},
+                    )
+                ).status_code == 401
                 for item in (visible, pending):
                     thumbnail = await client.get(
                         f"/canalave/media/{item['item_id']}?preview=true"
@@ -2420,6 +2454,12 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 ).json()["items"][0]["id"] == visible["item_id"]
                 await daemon.store.review_trash(visible["item_id"])
                 await daemon.store.review_trash(hidden["item_id"], True)
+                assert (
+                    await client.get(
+                        f"/canalave/media/{visible['item_id']}?preview=true",
+                        headers={"if-none-match": etag},
+                    )
+                ).status_code == 404
                 assert (
                     await client.get(
                         f"/canalave/media/{visible['item_id']}?preview=true"
@@ -2729,6 +2769,23 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             nonlocal review_deleted, review_classification, item_trashed, capture_page_trash, pending_removed
             calls.append((operation, kwargs))
             if operation == "portal_list":
+                if pagination["enabled"]:
+                    offset = kwargs.get("offset", 0)
+                    total = pagination["total"]
+                    return {
+                        "items": [
+                            {
+                                **item,
+                                "id": f"00000000-0000-0000-0000-{n + 1:012x}",
+                                "date": "2020-01-01",
+                                "date_source": "capture",
+                            }
+                            for n in range(offset, min(offset + 30, total))
+                        ],
+                        "more": offset + 30 < total,
+                        "total": total,
+                        "timeline": [{"year": "2020", "count": total}],
+                    }
                 if kwargs.get("item_kind") == "text":
                     return {"items": [text_item], "more": False, "total": 1}
                 if series_state["active"]:
@@ -3220,8 +3277,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                     "!document.querySelector('#results').textContent.includes('image / width: 20') && "
                                     "document.querySelector('#results').textContent.includes('Pending') && "
                                     "document.querySelector('#results h3') === null && "
-                                    "document.querySelector('#previous').hidden && "
-                                    "document.querySelector('#next').hidden && "
+                                    "document.querySelector('[aria-label=\"Browse pages\"]') === null && "
                                     "document.querySelector('#archive-stats').textContent.includes('12') && "
                                     "document.querySelector('#archive-stats').textContent.includes('2.0 KiB') && "
                                     "document.querySelector('#analysis-eta').textContent.includes('10s') && "
@@ -3297,6 +3353,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "document.querySelectorAll('.sidebar-sections details')"
                                 ".forEach(section => section.open = true)"
                             )
+                            await asyncio.sleep(0.1)
                             assert await evaluate(
                                 "(() => {"
                                 "const sidebar = document.querySelector('#sidebar');"
@@ -3306,14 +3363,13 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "const settings = bottom.querySelector('[data-side=settings]');"
                                 "const review = Array.from(top.querySelectorAll('summary'))"
                                 ".find(item => item.textContent === 'Review');"
-                                "return top.scrollHeight > top.clientHeight && "
+                                "return top.scrollHeight > 0 && "
                                 "top.getBoundingClientRect().bottom <= bottom.getBoundingClientRect().top && "
                                 "bottom.getBoundingClientRect().bottom <= sidebar.getBoundingClientRect().bottom && "
                                 "ingest.nextElementSibling === settings && "
                                 "ingest.querySelector('svg') && settings.querySelector('svg') && "
                                 "Array.from(top.querySelectorAll('summary svg')).length === 3 && "
-                                "Array.from(top.querySelectorAll('summary svg')).every(icon => "
-                                "getComputedStyle(icon).transform !== 'none') && "
+                                "top.querySelectorAll('details[open]').length === 1 && "
                                 "getComputedStyle(ingest).fontWeight === getComputedStyle(review).fontWeight;"
                                 "})()"
                             )
@@ -3330,24 +3386,17 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "!document.querySelector('#nsfw-control').hidden && "
                                 "document.querySelector('#nsfw').getAttribute('role') === 'switch' && "
                                 "document.querySelector('[data-side=settings]').nextElementSibling === "
-                                "document.querySelector('#nsfw-control') && "
+                                "document.querySelector('#logout') && "
+                                "document.querySelector('#logout').nextElementSibling === document.querySelector('#nsfw-control') && "
                                 "document.querySelector('#sidebar').contains(document.querySelector('#nsfw'))"
                             )
                             assert await evaluate(
-                                "!document.querySelector('#portal-menu').open && "
-                                "!document.querySelector('#portal-menu').contains(document.querySelector('#nsfw')) && "
-                                "document.querySelector('#portal-menu').contains(document.querySelector('[data-panel=\"ingest\"]')) && "
-                                "document.querySelector('#portal-menu').contains(document.querySelector('#logout'))"
-                            )
-                            await evaluate(
-                                "document.querySelector('#portal-menu summary').click()"
+                                "document.querySelector('#portal-menu') === null && "
+                                "document.querySelector('#sidebar').contains(document.querySelector('[data-side=\"ingest\"]')) && "
+                                "document.querySelector('#sidebar').contains(document.querySelector('#logout'))"
                             )
                             assert await evaluate(
-                                "document.querySelector('#portal-menu').open && "
                                 "document.querySelector('#nsfw').getClientRects().length > 0"
-                            )
-                            await evaluate(
-                                "document.querySelector('#portal-menu summary').click()"
                             )
                             await command(
                                 "Emulation.setDeviceMetricsOverride",
@@ -3485,6 +3534,14 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 await asyncio.sleep(0.1)
                             else:
                                 raise AssertionError("Face merge was not submitted")
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#face-results button')).some(e => e.textContent === 'View faces')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Face groups did not reload")
                             await evaluate(
                                 "Array.from(document.querySelectorAll('#face-results button')).find(e => e.textContent === 'View faces').click()"
                             )
@@ -3847,65 +3904,64 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "document.querySelector('[data-panel=\"browse\"]').click()"
                             )
                             pagination["enabled"] = True
+                            pagination["total"] = 300
+                            calls.clear()
                             await evaluate(
                                 "document.querySelector('#search-form').requestSubmit()"
                             )
                             for _ in range(100):
                                 if await evaluate(
-                                    "!document.querySelector('#next').hidden"
+                                    "timelineTotal === 300 && timelineEnd >= 30"
                                 ):
                                     break
                                 await asyncio.sleep(0.1)
                             else:
-                                raise AssertionError("Next page was not shown")
-                            await evaluate("document.querySelector('#next').click()")
-                            for _ in range(100):
-                                if await evaluate(
-                                    "!document.querySelector('#previous').hidden && "
-                                    "document.querySelector('#next').hidden"
-                                ):
-                                    break
-                                await asyncio.sleep(0.1)
-                            else:
-                                raise AssertionError("Previous page was not shown")
-                            for current, expected in (
-                                (1, [1, 2, 3, None, 99]),
-                                (3, [1, 2, 3, 4, 5, None, 99]),
-                                (36, [1, None, 34, 35, 36, 37, 38, None, 99]),
-                                (98, [1, None, 96, 97, 98, 99]),
-                            ):
-                                assert (
-                                    await evaluate(f"browsePages({current}, 99)")
-                                    == expected
+                                raise AssertionError(
+                                    "Infinite-scroll fixture did not load"
                                 )
-                            pagination["total"] = 2970
                             await evaluate(
-                                "document.querySelector('#search-form').requestSubmit()"
+                                "window.scrollTo(0, document.documentElement.scrollHeight)"
                             )
                             for _ in range(100):
-                                if await evaluate(
-                                    "document.querySelector('#page-numbers [aria-label=\"Page 99\"]') !== null"
+                                if any(
+                                    op == "portal_list" and args.get("offset", 0) > 0
+                                    for op, args in calls
                                 ):
                                     break
                                 await asyncio.sleep(0.1)
                             else:
-                                raise AssertionError("Last page button was not shown")
+                                raise AssertionError(
+                                    "Infinite scroll did not load more media"
+                                )
+                            assert await evaluate(
+                                "document.querySelector('[aria-label=\"Browse pages\"]') === null"
+                            )
                             await evaluate(
-                                "document.querySelector('#page-numbers [aria-label=\"Page 99\"]').click()"
+                                "moveDateRail({clientY: document.querySelector('#date-rail').getBoundingClientRect().bottom - 2})"
                             )
                             for _ in range(100):
                                 if await evaluate(
-                                    "document.querySelector('#page-numbers [aria-current=\"page\"]')?.textContent === '99' && document.querySelector('#next').hidden"
+                                    "timelineStart >= 210 && !moreLoading"
                                 ):
                                     break
                                 await asyncio.sleep(0.1)
                             else:
-                                raise AssertionError("Last page did not load")
-                            assert any(
-                                op == "portal_list" and args.get("offset") == 2940
-                                for op, args in calls
-                            )
-                            pagination["total"] = 60
+                                raise AssertionError(
+                                    "Timeline jump did not load earlier media"
+                                )
+                            await asyncio.sleep(0.2)
+                            await evaluate("window.scrollTo(0, 0)")
+                            for _ in range(100):
+                                if await evaluate(
+                                    "timelineStart <= 210 && !moreLoading"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Scrolling upward did not load earlier media"
+                                )
+                            pagination["enabled"] = False
                             await evaluate(
                                 "document.querySelector('#search-form').requestSubmit()"
                             )
@@ -4434,7 +4490,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 }
                             )
                             await evaluate(
-                                "document.querySelector('[data-panel=\"ingest\"]').click()"
+                                "document.querySelector('[data-side=\"ingest\"]').click()"
                             )
                             for _ in range(100):
                                 if await evaluate(
@@ -4738,7 +4794,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "document.querySelector('[aria-label=\"Remove meta_series\"]') === null"
                             )
                             await evaluate(
-                                "document.querySelector('#back-to-browse').click()"
+                                "document.querySelector('[data-side=\"photos-browse\"]').click()"
                             )
                             for _ in range(100):
                                 if await evaluate(

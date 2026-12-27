@@ -259,7 +259,6 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch, ingest_state):
                     in (await daemon.store.portal_item(photo_id))["contributors"]
                 )
                 assert (await daemon.inbox.status())["duplicate_files"] == 0
-
                 green = io.BytesIO()
                 orange = io.BytesIO()
                 Image.new("RGB", (8, 8), "green").save(green, format="PNG")
@@ -308,6 +307,63 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch, ingest_state):
                     item["name"] for item in results["items"]
                 }
                 assert (await daemon.inbox.status())["duplicate_files"] == 0
+                await daemon.inbox.set_state("paused")
+                video = b"synthetic-video-for-queue"
+                video_digest = hashlib.sha256(video).hexdigest()
+                video_headers = {
+                    "x-content-sha256": video_digest,
+                    "x-filename": encode("clip.mp4"),
+                }
+                assert (
+                    await client.post(upload, content=video, headers=video_headers)
+                ).json()["queued"]
+                assert (
+                    await client.post(status, json={"sha256": video_digest})
+                ).json()["found"]
+                assert not (
+                    await client.post(upload, content=video, headers=video_headers)
+                ).json()["queued"]
+                assert (
+                    await client.post(
+                        upload,
+                        content=video,
+                        headers={
+                            "x-content-sha256": video_digest,
+                            "x-filename": encode("clip.txt"),
+                        },
+                    )
+                ).status_code == 400
+                mixed = io.BytesIO()
+                second_video = b"synthetic-second-video"
+                with tarfile.open(fileobj=mixed, mode="w:gz") as archive:
+                    for name, data in (
+                        ("image.png", payload),
+                        ("clip.webm", second_video),
+                    ):
+                        entry = tarfile.TarInfo(name)
+                        entry.size = len(data)
+                        archive.addfile(entry, io.BytesIO(data))
+                mixed_payload = mixed.getvalue()
+                mixed_headers = {
+                    "x-content-sha256": hashlib.sha256(mixed_payload).hexdigest(),
+                    "x-filename": encode("mixed.tgz"),
+                }
+                assert (
+                    await client.post(
+                        upload, content=mixed_payload, headers=mixed_headers
+                    )
+                ).json()["queued"]
+                assert (
+                    await client.post(
+                        status,
+                        json={"sha256": hashlib.sha256(second_video).hexdigest()},
+                    )
+                ).json()["found"]
+                assert not (
+                    await client.post(
+                        upload, content=mixed_payload, headers=mixed_headers
+                    )
+                ).json()["queued"]
         finally:
             await ipc_server.close()
             await daemon.shutdown()

@@ -26,7 +26,7 @@ class MediaError(Exception):
 
 
 class ImagePreviewCache:
-    def __init__(self, max_bytes=64 * 1024 * 1024, max_entries=512):
+    def __init__(self, max_bytes=256 * 1024 * 1024, max_entries=4096):
         self.max_bytes = max_bytes
         self.max_entries = max_entries
         self.size = 0

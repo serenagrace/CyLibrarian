@@ -253,7 +253,7 @@ class Inbox:
             or not filename.isprintable()
             or len(filename.encode("utf-8")) > 160
             or not (
-                Path(filename).suffix.lower() in IMAGE_SUFFIXES
+                Path(filename).suffix.lower() in IMAGE_SUFFIXES | VIDEO_SUFFIXES
                 or filename.lower().endswith((".tgz", ".tar.gz"))
             )
         ):
@@ -331,7 +331,8 @@ class Inbox:
                         or "\\" in name
                         or not name.isprintable()
                         or len(name.encode("utf-8")) > 200
-                        or PurePosixPath(name).suffix.lower() not in IMAGE_SUFFIXES
+                        or PurePosixPath(name).suffix.lower()
+                        not in IMAGE_SUFFIXES | VIDEO_SUFFIXES
                         or member.size <= 0
                     ):
                         raise ValueError("Invalid mobile archive member")
@@ -467,7 +468,9 @@ class Inbox:
             cur = await conn.execute(
                 """SELECT
                        count(*) FILTER (WHERE a.status='queued') AS queued,
-                       count(*) FILTER (WHERE a.status='queued' AND a.next_attempt_at > now()) AS delayed
+                       count(*) FILTER (WHERE a.status='queued' AND a.next_attempt_at > now()) AS delayed,
+                       COALESCE(max(EXTRACT(EPOCH FROM (a.next_attempt_at - now())))
+                           FILTER (WHERE a.status='queued' AND a.next_attempt_at > now()), 0) AS retry_wait
                    FROM analysis_jobs a JOIN items i ON i.id=a.item_id
                    WHERE i.kind IN ('text', 'file') AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL"""
             )
@@ -501,6 +504,7 @@ class Inbox:
             "processed_files": files["processed"],
             "queued_analysis": analysis_queue["queued"],
             "delayed_analysis": analysis_queue["delayed"],
+            "analysis_retry_wait_seconds": float(analysis_queue["retry_wait"]),
             "average_analysis_seconds": average_analysis,
             "tags": tags,
         }

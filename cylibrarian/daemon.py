@@ -601,12 +601,31 @@ class LibrarianDaemon(ServiceDaemon):
             0
             if queued == 0
             else (
-                average * queued
+                max(
+                    average * queued,
+                    (
+                        result["analysis_retry_wait_seconds"] + average
+                        if result["delayed_analysis"]
+                        else 0
+                    ),
+                )
                 if average is not None
                 and result["state"] == "running"
                 and self.ingest_permit.is_set()
-                and not result["delayed_analysis"]
                 else None
+            )
+        )
+        result["analysis_eta_reason"] = (
+            None
+            if result["analysis_eta_seconds"] is not None
+            else (
+                "Ingest is not running"
+                if result["state"] != "running"
+                else (
+                    "Waiting for processing resources"
+                    if not self.ingest_permit.is_set()
+                    else "No timed analysis samples"
+                )
             )
         )
         return result

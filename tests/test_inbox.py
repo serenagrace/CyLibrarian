@@ -525,7 +525,9 @@ def test_status_counts_files_and_estimates_current_analysis_queue(daemon):
             assert status["submission_jobs"] == {"complete": 4}
             assert len(status["recent_submissions"]) == 4
             await daemon.inbox.set_state("paused")
-            assert (await daemon.ingest_status())["analysis_eta_seconds"] is None
+            paused = await daemon.ingest_status()
+            assert paused["analysis_eta_seconds"] is None
+            assert paused["analysis_eta_reason"] == "Ingest is not running"
             await daemon.inbox.set_state("running")
             async with await daemon.store.connect() as conn:
                 await conn.execute(
@@ -533,7 +535,9 @@ def test_status_counts_files_and_estimates_current_analysis_queue(daemon):
                        WHERE item_id=%s""",
                     (uuid.UUID(ids[1]),),
                 )
-            assert (await daemon.ingest_status())["analysis_eta_seconds"] is None
+            delayed = await daemon.ingest_status()
+            assert 300 <= delayed["analysis_eta_seconds"] <= 310
+            assert delayed["analysis_eta_reason"] is None
         finally:
             await daemon.shutdown()
 
