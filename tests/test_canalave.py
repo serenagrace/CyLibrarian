@@ -574,7 +574,7 @@ def test_status_command_displays_summary():
         "2.0 KiB",
         "1m 5s",
         "10s",
-        "Active ingest time per completed analysis this uptime: 13s",
+        "Average local processing time this uptime: 13s",
         "30s",
         "excludes future imports",
     ):

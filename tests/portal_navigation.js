@@ -123,8 +123,13 @@ vm.runInContext(`
   $("trash").hidden = $("ingest").hidden = true;
   api = async () => ({state: "running", files_processed: 1, analysis: {queued: 3}});
   await status();
-  api = async () => ({state: "running", files_processed: 2, analysis: {queued: 2, complete: 1}});
+  assert($("status").textContent.includes("Duplicate files discarded: Unavailable"));
+  api = async () => ({state: "running", duplicate_files: 0, files_processed: 1, analysis: {queued: 3}});
   await status();
+  assert($("status").textContent.includes("Duplicate files discarded: 0 (metadata retained)"));
+  api = async () => ({state: "running", duplicate_files: 2, files_processed: 2, analysis: {queued: 2, complete: 1}});
+  await status();
+  assert($("status").textContent.includes("Duplicate files discarded: 2 (metadata retained)"));
   assert.equal(reloads, 0, "progress polling must not reload browse or change its offset");
   assert.equal(offset, 30);
   assert.equal($("results").children, rendered);

@@ -445,6 +445,12 @@ CREATE TABLE IF NOT EXISTS inbox_jobs (
 ALTER TABLE inbox_jobs ADD COLUMN IF NOT EXISTS approved boolean NOT NULL DEFAULT false;
 ALTER TABLE inbox_jobs ADD COLUMN IF NOT EXISTS contributor text NOT NULL DEFAULT 'Serena';
 CREATE INDEX IF NOT EXISTS inbox_jobs_status_idx ON inbox_jobs (status, created_at);
+CREATE TABLE IF NOT EXISTS mobile_pending_contributors (
+    sha256 text NOT NULL,
+    contributor text NOT NULL,
+    contributor_key text NOT NULL,
+    PRIMARY KEY (sha256, contributor_key)
+);
 CREATE TABLE IF NOT EXISTS inbox_entries (
     job_id uuid NOT NULL REFERENCES inbox_jobs(id),
     ordinal bigint NOT NULL,
@@ -482,6 +488,10 @@ CREATE TABLE IF NOT EXISTS item_cleanup_backups (
     target_id uuid,
     snapshot jsonb NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS ingest_statistics (
+    singleton boolean PRIMARY KEY CHECK (singleton),
+    duplicate_files bigint NOT NULL DEFAULT 0 CHECK (duplicate_files >= 0)
 );
 CREATE TABLE IF NOT EXISTS analysis_metrics (
     item_id uuid PRIMARY KEY REFERENCES items(id),
@@ -560,6 +570,13 @@ class Store:
             if version is not None and version not in (1, 2):
                 raise RuntimeError("Unsupported Canalave schema version")
             await conn.execute(SCHEMA)
+            await conn.execute("""ALTER TABLE analysis_metrics
+                   ADD COLUMN IF NOT EXISTS processing_seconds double precision,
+                   ADD COLUMN IF NOT EXISTS remote boolean NOT NULL DEFAULT false""")
+            await conn.execute(
+                """INSERT INTO ingest_statistics (singleton,duplicate_files)
+                   VALUES (true,0) ON CONFLICT DO NOTHING"""
+            )
             await conn.execute(
                 "ALTER TABLE review_queue ADD COLUMN IF NOT EXISTS confidence real CHECK (confidence BETWEEN 0 AND 1)"
             )
@@ -578,6 +595,33 @@ class Store:
             )
             for row in await cursor.fetchall():
                 await self._deduplicate_file(conn, row["id"])
+            cursor = await conn.execute(
+                """SELECT DISTINCT p.sha256 FROM mobile_pending_contributors p
+                   WHERE EXISTS (SELECT 1 FROM items i WHERE i.kind='file'
+                       AND i.sha256=p.sha256 AND i.archived_at IS NOT NULL)
+                   ORDER BY p.sha256"""
+            )
+            for row in await cursor.fetchall():
+                digest = row["sha256"]
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (digest,)
+                )
+                await conn.execute(
+                    """INSERT INTO item_contributors (item_id,contributor,contributor_key)
+                       SELECT i.id,p.contributor,p.contributor_key
+                       FROM mobile_pending_contributors p
+                       CROSS JOIN LATERAL
+                           (SELECT id FROM items WHERE kind='file' AND sha256=p.sha256
+                            AND archived_at IS NOT NULL ORDER BY created_at,id LIMIT 1) i
+                       WHERE p.sha256=%s ON CONFLICT DO NOTHING""",
+                    (digest,),
+                )
+                await conn.execute(
+                    """DELETE FROM mobile_pending_contributors p WHERE p.sha256=%s
+                       AND EXISTS (SELECT 1 FROM items i WHERE i.kind='file'
+                           AND i.sha256=p.sha256 AND i.archived_at IS NOT NULL)""",
+                    (digest,),
+                )
             await self._normalize_existing_tags(conn)
             await self._convert_nsfw_tags(conn)
             await self._cleanup_pending_tag_reviews(conn)
@@ -1036,7 +1080,7 @@ class Store:
         for item_id in ids:
             await self._delete_item(conn, item_id)
 
-    async def _deduplicate_file(self, conn, item_id):
+    async def _deduplicate_file(self, conn, item_id, count_ingest=False):
         cursor = await conn.execute(
             "SELECT sha256 FROM items WHERE id=%s AND kind='file'", (item_id,)
         )
@@ -1156,7 +1200,10 @@ class Store:
             )
             for table, columns in (
                 ("image_fingerprints", "dhash"),
-                ("analysis_metrics", "kind,duration_seconds,completed_at"),
+                (
+                    "analysis_metrics",
+                    "kind,duration_seconds,completed_at,processing_seconds,remote",
+                ),
             ):
                 await conn.execute(
                     f"""INSERT INTO {table} (item_id,{columns})
@@ -1171,6 +1218,11 @@ class Store:
                 (target, target, original),
             )
             await self._delete_item(conn, original)
+        if count_ingest:
+            await conn.execute(
+                """UPDATE ingest_statistics SET duplicate_files=duplicate_files+1
+                   WHERE singleton"""
+            )
         await conn.execute(
             """DELETE FROM item_tags it USING tags t,review_queue r
                WHERE it.item_id=%s AND it.tag_id=t.id AND r.item_id=it.item_id
@@ -1555,7 +1607,7 @@ class Store:
                 (job["item_id"],),
             )
             if job["kind"] == "file":
-                await self._deduplicate_file(conn, job["item_id"])
+                await self._deduplicate_file(conn, job["item_id"], count_ingest=True)
         if job["kind"] == "file":
             (self.root / "staging" / job["staging_name"]).unlink(missing_ok=True)
 
@@ -1770,7 +1822,9 @@ class Store:
                             ),
                         ),
                     )
-                    item_id = await self._deduplicate_file(conn, item_id)
+                    item_id = await self._deduplicate_file(
+                        conn, item_id, count_ingest=True
+                    )
                     await conn.execute(
                         """INSERT INTO sources (id,item_id,kind,reference,metadata)
                            VALUES (%s,%s,%s,%s,%s::jsonb)""",
@@ -2093,7 +2147,6 @@ class Store:
             return [row["item_id"] for row in await cursor.fetchall()]
 
     async def prepare_analysis_pass(self, item_id, tagger, vision, stage):
-        started = time.monotonic()
         async with await self.connect() as conn:
             cursor = await conn.execute(
                 """SELECT a.item_id, a.updated_at, a.batch_checkpoint,
@@ -2108,6 +2161,7 @@ class Store:
             item = await cursor.fetchone()
             if item is None:
                 return
+            started = time.monotonic()
             key = self._checkpoint_key(item, tagger)
             checkpoint = item["batch_checkpoint"]
             if not isinstance(checkpoint, dict) or checkpoint.get("key") != key:
@@ -2126,6 +2180,7 @@ class Store:
                     "details": details,
                     "preview": preview,
                     "elapsed_seconds": 0,
+                    "processing_timing": True,
                 }
                 worker = tagger.first
             elif stage == "second":
@@ -2221,7 +2276,6 @@ class Store:
         remote_checkpoint=None,
         remote_visual=None,
     ):
-        started = time.monotonic()
         async with await self.connect() as conn:
             cursor = await conn.execute(
                 """SELECT a.item_id, a.updated_at, a.batch_checkpoint,
@@ -2243,6 +2297,7 @@ class Store:
             item = await cursor.fetchone()
             if item is None:
                 return False
+            started = time.monotonic()
             preview = None
             visual = None
             kind = item["kind"]
@@ -2496,23 +2551,28 @@ class Store:
                    remote_lease_until=NULL, updated_at=now() WHERE item_id=%s""",
                 (model, result["safety"], item["item_id"]),
             )
-            await conn.execute(
-                """INSERT INTO analysis_metrics (item_id,kind,duration_seconds)
-                   VALUES (%s,%s,%s) ON CONFLICT (item_id) DO UPDATE
-                   SET kind=EXCLUDED.kind, duration_seconds=EXCLUDED.duration_seconds,
-                       completed_at=now()""",
-                (
-                    item["item_id"],
-                    kind,
-                    time.monotonic()
-                    - started
-                    + (checkpoint["elapsed_seconds"] if checkpoint else 0),
-                ),
-            )
             if result["safety"] == "nsfw" and item["reviewed_nsfw"] is None:
                 await conn.execute(
                     "UPDATE items SET classification='nsfw' WHERE id=%s",
                     (item["item_id"],),
+                )
+            elapsed = time.monotonic() - started
+            if checkpoint:
+                previous = checkpoint["elapsed_seconds"]
+                elapsed = (
+                    elapsed + previous
+                    if checkpoint.get("processing_timing") and previous is not None
+                    else None
+                )
+            if elapsed is not None:
+                await conn.execute(
+                    """INSERT INTO analysis_metrics
+                       (item_id,kind,duration_seconds,processing_seconds,remote)
+                       VALUES (%s,%s,%s,%s,%s) ON CONFLICT (item_id) DO UPDATE
+                       SET kind=EXCLUDED.kind, duration_seconds=EXCLUDED.duration_seconds,
+                           processing_seconds=EXCLUDED.processing_seconds,
+                           remote=EXCLUDED.remote, completed_at=now()""",
+                    (item["item_id"], kind, elapsed, elapsed, remote_lease is not None),
                 )
             return added_review and not already_pending
 

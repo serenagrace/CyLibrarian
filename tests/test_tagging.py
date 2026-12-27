@@ -1237,6 +1237,86 @@ def test_model_batch_resumes_checkpoints_and_groups_model_calls(daemon):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("measured_checkpoint", [True, False])
+def test_analysis_processing_time_excludes_queue_and_batch_waits(
+    daemon, monkeypatch, measured_checkpoint
+):
+    async def run():
+        await daemon.initialize()
+        try:
+            image = io.BytesIO()
+            Image.new("RGB", (10, 10), "blue").save(image, format="PNG")
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as file:
+                file.write(image.getvalue())
+            item = await daemon.submit("file", stage["token"], "photo.png", False, {})
+            await daemon.store.process_next()
+            clock = [0]
+            monkeypatch.setattr(
+                "cylibrarian.store.time", SimpleNamespace(monotonic=lambda: clock[0])
+            )
+            connect = daemon.store.connect
+
+            async def buffered_connect():
+                clock[0] += 100
+                return await connect()
+
+            monkeypatch.setattr(daemon.store, "connect", buffered_connect)
+
+            async def first(*args, **kwargs):
+                clock[0] += 3
+                return "first", {"safety": "safe", "tags": []}
+
+            async def second(*args, **kwargs):
+                clock[0] += 5
+                return "second", {"safety": "safe", "tags": []}
+
+            tagger = EnsembleTagger(
+                SimpleNamespace(image_model="first", analyze=first),
+                SimpleNamespace(image_model="second", analyze=second),
+            )
+            await daemon.store.prepare_analysis_pass(
+                item["item_id"], tagger, None, "first"
+            )
+            if not measured_checkpoint:
+                async with await daemon.store.connect() as conn:
+                    await conn.execute(
+                        """UPDATE analysis_jobs
+                           SET batch_checkpoint=batch_checkpoint-'processing_timing'
+                           WHERE item_id=%s""",
+                        (item["item_id"],),
+                    )
+            clock[0] += 1000
+            await daemon.store.prepare_analysis_pass(
+                item["item_id"], tagger, None, "second"
+            )
+            clock[0] += 1000
+            await daemon.store.prepare_analysis_pass(
+                item["item_id"], tagger, None, "refine_first"
+            )
+            await daemon.store.analyze_next(tagger, item_id=item["item_id"])
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    """SELECT processing_seconds,remote FROM analysis_metrics
+                       WHERE item_id=%s""",
+                    (item["item_id"],),
+                )
+                metric = await cursor.fetchone()
+                if measured_checkpoint:
+                    assert metric == {"processing_seconds": 8, "remote": False}
+                else:
+                    assert metric is None
+                cursor = await conn.execute(
+                    "SELECT status FROM analysis_jobs WHERE item_id=%s",
+                    (item["item_id"],),
+                )
+                assert (await cursor.fetchone())["status"] == "complete"
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_model_batch_checkpoint_respects_trash_and_model_changes(daemon):
     async def run():
         await daemon.initialize()

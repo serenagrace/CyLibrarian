@@ -11,6 +11,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -298,6 +299,7 @@ class DesktopWorker:
         try:
             self.display.phase = "Downloading"
             image = await self.image(session, job) if job["kind"] == "image" else None
+            started = time.monotonic()
             first = Tagger(
                 job["first_model"],
                 job["first_model"],
@@ -347,6 +349,11 @@ class DesktopWorker:
             visual = await asyncio.to_thread(self.vision.analyze, image, job["preview"])
             if heartbeat.done():
                 heartbeat.result()
+            timing = (
+                {"processing_seconds": time.monotonic() - started}
+                if job.get("processing_timing")
+                else {}
+            )
             await self.call(
                 session,
                 "complete",
@@ -354,6 +361,7 @@ class DesktopWorker:
                 visual=visual,
                 refined_first=refined_first,
                 refined_second=refined_second,
+                **timing,
             )
         finally:
             heartbeat.cancel()
@@ -503,7 +511,7 @@ class BatchWorker(DesktopWorker):
         return batch
 
     async def analyze_batch(self, session, batch):
-        async def stage(entry, name):
+        async def stage(entry, name, started):
             job = entry["job"]
             if name in {"first", "second", "refine_first", "refine_second"}:
                 if name.startswith("refine_") and (
@@ -552,6 +560,15 @@ class BatchWorker(DesktopWorker):
                         if entry.get("refinement_failed")
                         else entry.get("refine_second")
                     ),
+                    **(
+                        {
+                            "processing_seconds": entry.get("processing_seconds", 0)
+                            + time.monotonic()
+                            - started
+                        }
+                        if job.get("processing_timing")
+                        else {}
+                    ),
                 )
                 self.discard(job["lease"])
                 self.display.completed += 1
@@ -572,7 +589,8 @@ class BatchWorker(DesktopWorker):
                     f"{name.replace('_', ' ').title()} {index}/{len(batch)}"
                 )
                 try:
-                    await stage(entry, name)
+                    started = time.monotonic()
+                    await stage(entry, name, started)
                 except (
                     aiohttp.ClientError,
                     TimeoutError,
@@ -582,6 +600,10 @@ class BatchWorker(DesktopWorker):
                 ):
                     await self.release(session, [lease])
                     self.display.warn("An item could not be analyzed; it will retry.")
+                finally:
+                    entry["processing_seconds"] = entry.get("processing_seconds", 0) + (
+                        time.monotonic() - started
+                    )
 
     async def _run(self):
         timeout = aiohttp.ClientTimeout(total=180)

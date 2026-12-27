@@ -299,7 +299,14 @@ def create_router(context):
             "guidance": ("worker_guidance", {"client", "lease", "first", "second"}),
             "complete": (
                 "worker_complete",
-                {"client", "lease", "visual", "refined_first", "refined_second"},
+                {
+                    "client",
+                    "lease",
+                    "visual",
+                    "refined_first",
+                    "refined_second",
+                    "processing_seconds",
+                },
             ),
             "release": ("worker_release", {"client", "lease"}),
             "release_many": ("worker_release_many", {"client", "leases"}),
@@ -482,12 +489,18 @@ def create_router(context):
         body = await json_body(request)
         digest = body.get("sha256")
         if (
-            set(body) != {"sha256"}
+            not {"sha256"} <= set(body) <= {"sha256", "contributor"}
             or not isinstance(digest, str)
             or not re.fullmatch(r"[0-9a-f]{64}", digest)
         ):
             raise HTTPException(400)
-        result = await call("mobile_status", digest=digest)
+        try:
+            contributor = (
+                contributor_name(body["contributor"]) if "contributor" in body else None
+            )
+        except ValueError:
+            raise HTTPException(400) from None
+        result = await call("mobile_status", digest=digest, contributor=contributor)
         return Response(
             json.dumps(result), media_type="application/json", headers=SECURITY_HEADERS
         )

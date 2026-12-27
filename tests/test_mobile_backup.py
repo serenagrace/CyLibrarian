@@ -70,6 +70,11 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch):
                         json={"password": "synthetic-password-for-test"},
                     )
                 ).status_code == 204
+                assert (
+                    await client.post(
+                        status, json={"sha256": digest, "contributor": ""}
+                    )
+                ).status_code == 400
                 assert not (await client.post(status, json={"sha256": digest})).json()[
                     "found"
                 ]
@@ -83,6 +88,13 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch):
                 assert (await client.post(status, json={"sha256": digest})).json()[
                     "found"
                 ]
+                for contributor in ("Another Contributor", "another contributor"):
+                    assert (
+                        await client.post(
+                            status, json={"sha256": digest, "contributor": contributor}
+                        )
+                    ).json()["found"]
+                assert (await daemon.inbox.status())["duplicate_files"] == 0
                 assert not (await client.post(upload, content=payload)).json()["queued"]
                 pending = (await daemon.inbox.pending())["jobs"]
                 assert len(pending) == 1
@@ -106,13 +118,47 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch):
                     )
                 )["approved"]
                 await daemon.inbox.process_next()
+                async with await daemon.store.connect() as conn:
+                    cur = await conn.execute("SELECT status FROM analysis_jobs")
+                    assert (await cur.fetchone())["status"] == "queued"
                 assert (await client.post(status, json={"sha256": digest})).json()[
                     "found"
                 ]
                 results = await daemon.store.portal_list(item_kind="media")
                 assert results["items"][0]["name"] == "photo.png"
                 detail = await daemon.store.portal_item(results["items"][0]["id"])
-                assert detail["contributors"] == ["Test Contributor"]
+                assert set(detail["contributors"]) == {
+                    "Test Contributor",
+                    "Another Contributor",
+                }
+                for contributor in ("Third Contributor", "third contributor"):
+                    assert (
+                        await client.post(
+                            status, json={"sha256": digest, "contributor": contributor}
+                        )
+                    ).json()["found"]
+                assert set(
+                    (await daemon.store.portal_item(results["items"][0]["id"]))[
+                        "contributors"
+                    ]
+                ) == {"Test Contributor", "Another Contributor", "Third Contributor"}
+                assert (await daemon.inbox.status())["duplicate_files"] == 0
+                async with await daemon.store.connect() as conn:
+                    await conn.execute(
+                        """INSERT INTO mobile_pending_contributors
+                           (sha256,contributor,contributor_key)
+                           VALUES (%s,'Recovered Contributor','recovered contributor')""",
+                        (digest,),
+                    )
+                await daemon.store.initialize()
+                await daemon.store.initialize()
+                assert (
+                    "Recovered Contributor"
+                    in (await daemon.store.portal_item(results["items"][0]["id"]))[
+                        "contributors"
+                    ]
+                )
+                assert (await daemon.inbox.status())["duplicate_files"] == 0
         finally:
             await ipc_server.close()
             await daemon.shutdown()

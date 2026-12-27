@@ -160,13 +160,32 @@ class Inbox:
                 "more": len(rows) > 100,
             }
 
-    async def _mobile_found(self, conn, digest):
+    async def _apply_mobile_contributors(self, conn, digest, item_id):
+        await conn.execute(
+            """INSERT INTO item_contributors (item_id,contributor,contributor_key)
+               SELECT %s,contributor,contributor_key FROM mobile_pending_contributors
+               WHERE sha256=%s ON CONFLICT DO NOTHING""",
+            (item_id, digest),
+        )
+        await conn.execute(
+            "DELETE FROM mobile_pending_contributors WHERE sha256=%s", (digest,)
+        )
+
+    async def _mobile_found(self, conn, digest, contributor=None):
         cur = await conn.execute(
-            """SELECT EXISTS(SELECT 1 FROM items
-                   WHERE kind='file' AND sha256=%s AND archived_at IS NOT NULL) AS found""",
+            """SELECT id FROM items WHERE kind='file' AND sha256=%s
+               AND archived_at IS NOT NULL ORDER BY created_at,id LIMIT 1""",
             (digest,),
         )
-        if (await cur.fetchone())["found"]:
+        item = await cur.fetchone()
+        if item:
+            if contributor:
+                await conn.execute(
+                    """INSERT INTO item_contributors (item_id,contributor,contributor_key)
+                       VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
+                    (item["id"], contributor, contributor.casefold()),
+                )
+            await self._apply_mobile_contributors(conn, digest, item["id"])
             return True
         cur = await conn.execute(
             """SELECT id,status,name,device,inode,size_bytes,mtime_ns FROM inbox_jobs
@@ -182,6 +201,13 @@ class Inbox:
                     job["size_bytes"],
                     job["mtime_ns"],
                 ):
+                    if contributor:
+                        await conn.execute(
+                            """INSERT INTO mobile_pending_contributors
+                               (sha256,contributor,contributor_key) VALUES (%s,%s,%s)
+                               ON CONFLICT DO NOTHING""",
+                            (digest, contributor, contributor.casefold()),
+                        )
                     return True
             except OSError:
                 pass
@@ -194,11 +220,16 @@ class Inbox:
                 )
         return False
 
-    async def mobile_status(self, digest):
+    async def mobile_status(self, digest, contributor=None):
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError("Invalid digest")
+        if contributor is not None:
+            contributor = contributor_name(contributor)
         async with await self.store.connect() as conn:
-            return {"found": await self._mobile_found(conn, digest)}
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (digest,)
+            )
+            return {"found": await self._mobile_found(conn, digest, contributor)}
 
     async def mobile_queue(self, token, digest, filename, contributor):
         if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
@@ -227,7 +258,7 @@ class Inbox:
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (digest,)
             )
-            if await self._mobile_found(conn, digest):
+            if await self._mobile_found(conn, digest, contributor):
                 return {"queued": False, "found": True}
             target = self.inbox / f".mobile-{uuid.uuid4().hex}-{filename}"
             os.link(stage, target, follow_symlinks=False)
@@ -335,6 +366,10 @@ class Inbox:
                           + (SELECT count(*) FROM inbox_removed_entries) AS count""")
             processed = (await cur.fetchone())["count"]
             cur = await conn.execute(
+                "SELECT duplicate_files FROM ingest_statistics WHERE singleton"
+            )
+            duplicate_files = (await cur.fetchone())["duplicate_files"]
+            cur = await conn.execute(
                 """SELECT a.status, count(*) AS count FROM analysis_jobs a
                    JOIN items i ON i.id=a.item_id WHERE i.trashed_at IS NULL GROUP BY a.status"""
             )
@@ -344,7 +379,7 @@ class Inbox:
             )
             face_counts = {row["status"]: row["count"] for row in await cur.fetchall()}
             cur = await conn.execute(
-                "SELECT avg(duration_seconds) AS seconds FROM analysis_metrics WHERE kind='image'"
+                "SELECT avg(processing_seconds) AS seconds FROM analysis_metrics WHERE kind='image'"
             )
             average = (await cur.fetchone())["seconds"]
             cur = await conn.execute(
@@ -366,7 +401,7 @@ class Inbox:
                    WHERE i.kind IN ('text', 'file') AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL"""
             )
             analysis_queue = await cur.fetchone()
-            cur = await conn.execute("""SELECT avg(m.duration_seconds) AS seconds
+            cur = await conn.execute("""SELECT avg(m.processing_seconds) AS seconds
                    FROM analysis_metrics m JOIN items i ON i.id=m.item_id
                    WHERE i.trashed_at IS NULL""")
             average_analysis = (await cur.fetchone())["seconds"]
@@ -386,6 +421,7 @@ class Inbox:
             "submission_jobs": submission_jobs,
             "recent_submissions": recent_submissions,
             "files_processed": processed,
+            "duplicate_files": duplicate_files,
             "analysis": analysis,
             "faces": face_counts,
             "average_seconds": average,
@@ -635,7 +671,10 @@ class Inbox:
                 (item_id, kind, path.name, content, digest, size),
             )
             if kind == "file":
-                item_id = await self.store._deduplicate_file(conn, item_id)
+                item_id = await self.store._deduplicate_file(
+                    conn, item_id, count_ingest=True
+                )
+                await self._apply_mobile_contributors(conn, digest, item_id)
             contributor = contributor_name(job["contributor"])
             await conn.execute(
                 """INSERT INTO item_contributors (item_id,contributor,contributor_key)

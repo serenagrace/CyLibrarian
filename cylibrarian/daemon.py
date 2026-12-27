@@ -554,10 +554,13 @@ class LibrarianDaemon(ServiceDaemon):
         result["remote_worker_statistics"] = self.remote_worker.status()
         async with await self.store.connect() as conn:
             cursor = await conn.execute(
-                "SELECT count(*) AS count FROM analysis_metrics WHERE completed_at >= %s",
+                """SELECT avg(processing_seconds) AS seconds FROM analysis_metrics
+                   WHERE completed_at >= %s AND NOT remote""",
                 (self.started_at,),
             )
-            completed = (await cursor.fetchone())["count"]
+            result["average_ingest_uptime_seconds"] = (await cursor.fetchone())[
+                "seconds"
+            ]
         now = time.monotonic()
         task = self.disk_usage_task
         if task is not None and task.done():
@@ -577,9 +580,6 @@ class LibrarianDaemon(ServiceDaemon):
         result["disk_usage_bytes"] = self.disk_usage_bytes
         result["active_seconds"] = self.work_seconds + (
             now - self.work_started if self.work_started is not None else 0
-        )
-        result["average_ingest_uptime_seconds"] = (
-            result["active_seconds"] / completed if completed else None
         )
         average = result["average_analysis_seconds"]
         queued = result["queued_analysis"]

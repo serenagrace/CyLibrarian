@@ -97,6 +97,7 @@ class RemoteWorker:
         self.clients = {}
         self.statistics = {}
         self.completed = 0
+        self.timed_completed = 0
         self.completed_seconds = 0.0
         self.jobs = {}
         self.local_only = set()
@@ -114,17 +115,20 @@ class RemoteWorker:
         for client in sorted(self.clients, key=str):
             stats = self.statistics[client]
             count = stats["completed"]
+            timed = stats["timed"]
             workers.append(
                 {
                     "id": str(client),
                     "files_processed": count,
-                    "average_seconds": stats["seconds"] / count if count else None,
+                    "average_seconds": stats["seconds"] / timed if timed else None,
                 }
             )
         return {
             "files_processed": self.completed,
             "average_seconds": (
-                self.completed_seconds / self.completed if self.completed else None
+                self.completed_seconds / self.timed_completed
+                if self.timed_completed
+                else None
             ),
             "workers": workers,
         }
@@ -159,7 +163,12 @@ class RemoteWorker:
                     key=lambda key: self.statistics[key]["seen"],
                 )
                 del self.statistics[oldest]
-            self.statistics[client] = {"completed": 0, "seconds": 0.0, "seen": now}
+            self.statistics[client] = {
+                "completed": 0,
+                "timed": 0,
+                "seconds": 0.0,
+                "seen": now,
+            }
         self.statistics[client]["seen"] = now
         self.clients[client] = now
         return client
@@ -265,6 +274,7 @@ class RemoteWorker:
                 "job": {
                     "lease": str(lease),
                     "protocol": analysis_protocol(),
+                    "processing_timing": True,
                     "kind": kind,
                     "preview": preview,
                     "sha256": item["sha256"] if kind == "image" else None,
@@ -451,8 +461,25 @@ class RemoteWorker:
             return options
 
     async def complete(
-        self, client, lease, visual, refined_first=None, refined_second=None
+        self,
+        client,
+        lease,
+        visual,
+        refined_first=None,
+        refined_second=None,
+        processing_seconds=None,
     ):
+        if processing_seconds is not None:
+            try:
+                valid = (
+                    type(processing_seconds) in (int, float)
+                    and processing_seconds >= 0
+                    and math.isfinite(processing_seconds)
+                )
+            except OverflowError:
+                valid = False
+            if not valid:
+                raise ValueError("Invalid processing duration")
         async with self.lock:
             lease, job = self._job(client, lease)
             stats = self.statistics[job["client"]]
@@ -478,7 +505,8 @@ class RemoteWorker:
                         "model": self.daemon.tagger.second.image_model,
                         "result": parse_response(json.dumps(refined_second)),
                     }
-            checkpoint["elapsed_seconds"] = time.monotonic() - job["started"]
+            checkpoint["elapsed_seconds"] = processing_seconds
+            checkpoint["processing_timing"] = processing_seconds is not None
             notify = await self.daemon.store.analyze_next(
                 self.daemon.tagger,
                 faces=self.daemon.faces,
@@ -489,7 +517,9 @@ class RemoteWorker:
             )
             async with await self.daemon.store.connect() as conn:
                 cursor = await conn.execute(
-                    "SELECT status FROM analysis_jobs WHERE item_id=%s",
+                    """SELECT a.status,m.processing_seconds FROM analysis_jobs a
+                       LEFT JOIN analysis_metrics m ON m.item_id=a.item_id AND m.remote
+                       WHERE a.item_id=%s""",
                     (job["item"]["item_id"],),
                 )
                 result = await cursor.fetchone()
@@ -503,11 +533,14 @@ class RemoteWorker:
             job["work"].__exit__(None, None, None)
             if not result or result["status"] != "complete":
                 raise ValueError("Worker lease expired")
-            elapsed = time.monotonic() - job["started"]
             stats["completed"] += 1
-            stats["seconds"] += elapsed
             self.completed += 1
-            self.completed_seconds += elapsed
+            if processing_seconds is not None:
+                elapsed = result["processing_seconds"]
+                stats["timed"] += 1
+                stats["seconds"] += elapsed
+                self.timed_completed += 1
+                self.completed_seconds += elapsed
             if notify:
                 try:
                     await self.daemon.context.notify(
