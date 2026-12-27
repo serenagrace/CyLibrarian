@@ -42,6 +42,10 @@ person and assignment status. You can reassign or remove a face, or rename a
 person across the archive. Removing a face does not delete its photo; later
 reanalysis may detect it again. The NSFW-only switch is in the header. It starts
 off at each login and changes only when toggled, not from links or browser history.
+The top-right Menu contains NSFW, Ingest, and Log out controls. Texts show only
+Browse and Trash navigation. Media selection supports photos and videos.
+Ingest progress updates do not reload the current browse page; search or navigate
+to refresh the listing.
 
 **How do series work?** Create a series from an archived item and add other
 items in the portal. A series can contain media files and text documents.

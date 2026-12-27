@@ -14,12 +14,18 @@
       <div><h1>Canalave</h1><p>Archive workspace</p></div>
     </div>
     <div class="header-actions">
-      <label id="nsfw-control" class="nsfw-control" title="Show only items marked NSFW" hidden>
-        <span>NSFW only</span>
-        <input id="nsfw" type="checkbox" role="switch" aria-label="Browse NSFW only" autocomplete="off">
-        <span class="switch-track" aria-hidden="true"></span>
-      </label>
-      <button id="logout" hidden>Log out</button>
+      <details id="portal-menu" class="portal-menu" hidden>
+        <summary aria-label="Portal menu">Menu</summary>
+        <div class="portal-menu-content">
+          <label id="nsfw-control" class="nsfw-control" title="Show only items marked NSFW" hidden>
+            <span>NSFW only</span>
+            <input id="nsfw" type="checkbox" role="switch" aria-label="Browse NSFW only" autocomplete="off">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <button type="button" data-panel="ingest">Ingest</button>
+          <button id="logout" hidden>Log out</button>
+        </div>
+      </details>
     </div>
   </header>
   <main>
@@ -52,7 +58,6 @@
         <button data-panel="faces">Face review</button>
         <button data-panel="face-gallery">Faces</button>
         <button data-panel="trash">Trash</button>
-        <button data-panel="ingest">Ingest</button>
       </nav>
       <section id="browse">
         <h2>Browse archive</h2>
@@ -70,11 +75,11 @@
         <div id="tag-filter"></div>
         <div id="media-actions">
         <div class="row">
-          <button type="button" id="browse-select-all">Select images on page</button>
+          <button type="button" id="browse-select-all">Select media on page</button>
           <button type="button" id="browse-clear">Clear selection</button>
           <button type="button" id="browse-trash-selected">Move selected to Trash</button>
         </div>
-        <p id="browse-count" aria-live="polite">0 images selected on this page.</p>
+        <p id="browse-count" aria-live="polite">0 media items selected on this page.</p>
         <form id="browse-tag-form" class="row">
           <label>Tags <input id="browse-tag-input" maxlength="1024" placeholder="Tags separated by commas" required></label>
           <button type="submit" id="browse-tag-selected">Add tags to selected</button>
