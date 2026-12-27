@@ -304,7 +304,7 @@ def create_router(context):
                 "LibrarianDaemon",
                 operation,
                 timeout=(
-                    120
+                    (300 if operation == "mobile_queue" else 120)
                     if operation
                     in {
                         "trash_empty",
@@ -598,7 +598,10 @@ def create_router(context):
                 or filename != Path(filename).name
                 or not filename.isprintable()
                 or len(filename.encode("utf-8")) > 160
-                or Path(filename).suffix.lower() not in IMAGE_SUFFIXES
+                or not (
+                    Path(filename).suffix.lower() in IMAGE_SUFFIXES
+                    or filename.lower().endswith((".tgz", ".tar.gz"))
+                )
             ):
                 raise ValueError
         except (ValueError, UnicodeError):
@@ -611,7 +614,7 @@ def create_router(context):
             with path.open("wb") as file:
                 async for chunk in request.stream():
                     size += len(chunk)
-                    if size > 100 * 1024 * 1024:
+                    if size > 2 * 1024**3:
                         raise HTTPException(413)
                     hasher.update(chunk)
                     await asyncio.to_thread(file.write, chunk)

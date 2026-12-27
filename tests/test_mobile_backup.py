@@ -2,19 +2,47 @@ import asyncio
 import base64
 import hashlib
 import io
+import tarfile
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from cyapi.web import WebHost
 from cynthia.utils.config import Config
 from cynthia.utils.ipc import Client, Server
 from PIL import Image
 from test_canalave import daemon
 
+from cylibrarian.inbox import Inbox
 from cylibrarian.portal_auth import create_credentials, load_credentials
 
 
-def test_mobile_backup(daemon, tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["empty", "nested", "link", "non_image", "truncated"])
+def test_mobile_archive_rejects_invalid_entries(tmp_path, kind):
+    path = tmp_path / "input.tgz"
+    if kind == "truncated":
+        path.write_bytes(b"not a gzip archive")
+    else:
+        with tarfile.open(path, "w:gz") as archive:
+            if kind != "empty":
+                member = tarfile.TarInfo(
+                    "../photo.png"
+                    if kind == "nested"
+                    else "photo.txt" if kind == "non_image" else "photo.png"
+                )
+                if kind == "link":
+                    member.type = tarfile.SYMTYPE
+                    member.linkname = "other"
+                    archive.addfile(member)
+                else:
+                    member.size = 1
+                    archive.addfile(member, io.BytesIO(b"x"))
+    with pytest.raises((ValueError, OSError, tarfile.TarError, EOFError)):
+        Inbox._mobile_archive_files(path)
+
+
+@pytest.mark.parametrize("ingest_state", ["paused", "stopped"])
+def test_mobile_backup(daemon, tmp_path, monkeypatch, ingest_state):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
     create_credentials(tmp_path, "synthetic-password-for-test")
@@ -56,6 +84,7 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch):
             "x-contributor": encode("Test Contributor"),
         }
         try:
+            await daemon.inbox.set_state(ingest_state)
             async with httpx.AsyncClient(
                 transport=transport, base_url="https://canalave.test", headers=headers
             ) as client:
@@ -96,27 +125,27 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch):
                     ).json()["found"]
                 assert (await daemon.inbox.status())["duplicate_files"] == 0
                 assert not (await client.post(upload, content=payload)).json()["queued"]
-                pending = (await daemon.inbox.pending())["jobs"]
-                assert len(pending) == 1
-                assert pending[0]["name"] == "photo.png"
-                assert pending[0]["contributor"] == "Test Contributor"
+                assert (await daemon.inbox.pending())["jobs"] == []
                 async with await daemon.store.connect() as conn:
                     cur = await conn.execute(
-                        "SELECT name FROM inbox_jobs WHERE id=%s", (pending[0]["id"],)
+                        "SELECT id,name,approved,contributor FROM inbox_jobs WHERE source_sha256=%s",
+                        (digest,),
                     )
-                    source = (await cur.fetchone())["name"]
-                (daemon.inbox.inbox / source).unlink()
+                    job = await cur.fetchone()
+                    assert job["approved"] and job["contributor"] == "Test Contributor"
+                await daemon.inbox.process_next()
+                async with await daemon.store.connect() as conn:
+                    cur = await conn.execute(
+                        "SELECT status FROM inbox_jobs WHERE id=%s", (job["id"],)
+                    )
+                    assert (await cur.fetchone())["status"] == "queued"
+                (daemon.inbox.inbox / job["name"]).unlink()
                 assert not (await client.post(status, json={"sha256": digest})).json()[
                     "found"
                 ]
                 assert (await client.post(upload, content=payload)).json()["queued"]
-                pending = (await daemon.inbox.pending())["jobs"]
-                assert len(pending) == 1
-                assert (
-                    await daemon.inbox.approve(
-                        pending[0]["id"], pending[0]["contributor"]
-                    )
-                )["approved"]
+                assert (await daemon.inbox.pending())["jobs"] == []
+                await daemon.inbox.set_state("running")
                 await daemon.inbox.process_next()
                 async with await daemon.store.connect() as conn:
                     cur = await conn.execute("SELECT status FROM analysis_jobs")
@@ -126,7 +155,8 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch):
                 ]
                 results = await daemon.store.portal_list(item_kind="media")
                 assert results["items"][0]["name"] == "photo.png"
-                detail = await daemon.store.portal_item(results["items"][0]["id"])
+                photo_id = results["items"][0]["id"]
+                detail = await daemon.store.portal_item(photo_id)
                 assert set(detail["contributors"]) == {
                     "Test Contributor",
                     "Another Contributor",
@@ -138,11 +168,83 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch):
                         )
                     ).json()["found"]
                 assert set(
-                    (await daemon.store.portal_item(results["items"][0]["id"]))[
-                        "contributors"
-                    ]
+                    (await daemon.store.portal_item(photo_id))["contributors"]
                 ) == {"Test Contributor", "Another Contributor", "Third Contributor"}
                 assert (await daemon.inbox.status())["duplicate_files"] == 0
+                red = io.BytesIO()
+                Image.new("RGB", (8, 8), "red").save(red, format="PNG")
+                red_payload = red.getvalue()
+                red_digest = hashlib.sha256(red_payload).hexdigest()
+                batch = io.BytesIO()
+                with tarfile.open(fileobj=batch, mode="w:gz") as archive:
+                    for name, data in (
+                        ("blue.png", payload),
+                        ("red.png", red_payload),
+                        ("red-copy.png", red_payload),
+                    ):
+                        info = tarfile.TarInfo(name)
+                        info.size = len(data)
+                        archive.addfile(info, io.BytesIO(data))
+                batch_payload = batch.getvalue()
+                batch_digest = hashlib.sha256(batch_payload).hexdigest()
+                batch_headers = {
+                    "x-content-sha256": batch_digest,
+                    "x-filename": encode("photos.tgz"),
+                }
+                await daemon.inbox.set_state(ingest_state)
+                assert (
+                    await client.post(
+                        upload, content=batch_payload, headers=batch_headers
+                    )
+                ).json()["queued"]
+                await daemon.store.initialize()
+                assert (await client.post(status, json={"sha256": red_digest})).json()[
+                    "found"
+                ]
+                assert not (
+                    await client.post(
+                        upload, content=batch_payload, headers=batch_headers
+                    )
+                ).json()["queued"]
+                assert (await daemon.inbox.pending())["jobs"] == []
+                async with await daemon.store.connect() as conn:
+                    cur = await conn.execute(
+                        "SELECT id,approved,status FROM inbox_jobs WHERE source_sha256=%s",
+                        (batch_digest,),
+                    )
+                    job = await cur.fetchone()
+                    assert job["approved"] and job["status"] == "queued"
+                    cur = await conn.execute(
+                        "SELECT sha256 FROM mobile_job_files WHERE job_id=%s ORDER BY ordinal",
+                        (job["id"],),
+                    )
+                    assert [row["sha256"] for row in await cur.fetchall()] == [
+                        digest,
+                        red_digest,
+                        red_digest,
+                    ]
+                    await conn.execute(
+                        "UPDATE inbox_jobs SET status='failed' WHERE id=%s",
+                        (job["id"],),
+                    )
+                assert await daemon.inbox.retry(str(job["id"])) == {
+                    "found": True,
+                    "approval_required": False,
+                }
+                await daemon.inbox.process_next()
+                async with await daemon.store.connect() as conn:
+                    cur = await conn.execute(
+                        "SELECT status FROM inbox_jobs WHERE id=%s", (job["id"],)
+                    )
+                    assert (await cur.fetchone())["status"] == "queued"
+                await daemon.inbox.set_state("running")
+                await daemon.inbox.process_next()
+                assert (await daemon.inbox.status())["duplicate_files"] == 0
+                results = await daemon.store.portal_list(item_kind="media")
+                assert {item["name"] for item in results["items"]} == {
+                    "photo.png",
+                    "red.png",
+                }
                 async with await daemon.store.connect() as conn:
                     await conn.execute(
                         """INSERT INTO mobile_pending_contributors
@@ -154,10 +256,57 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch):
                 await daemon.store.initialize()
                 assert (
                     "Recovered Contributor"
-                    in (await daemon.store.portal_item(results["items"][0]["id"]))[
-                        "contributors"
-                    ]
+                    in (await daemon.store.portal_item(photo_id))["contributors"]
                 )
+                assert (await daemon.inbox.status())["duplicate_files"] == 0
+
+                green = io.BytesIO()
+                orange = io.BytesIO()
+                Image.new("RGB", (8, 8), "green").save(green, format="PNG")
+                Image.new("RGB", (8, 8), "orange").save(orange, format="PNG")
+                green_payload, orange_payload = green.getvalue(), orange.getvalue()
+                green_digest = hashlib.sha256(green_payload).hexdigest()
+                await daemon.inbox.set_state("paused")
+                assert (
+                    await client.post(
+                        upload,
+                        content=green_payload,
+                        headers={"x-content-sha256": green_digest},
+                    )
+                ).json()["queued"]
+                batch = io.BytesIO()
+                with tarfile.open(fileobj=batch, mode="w:gz") as archive:
+                    for name, data in (
+                        ("green.png", green_payload),
+                        ("orange.png", orange_payload),
+                    ):
+                        info = tarfile.TarInfo(name)
+                        info.size = len(data)
+                        archive.addfile(info, io.BytesIO(data))
+                batch_payload = batch.getvalue()
+                assert (
+                    await client.post(
+                        upload,
+                        content=batch_payload,
+                        headers={
+                            "x-content-sha256": hashlib.sha256(
+                                batch_payload
+                            ).hexdigest(),
+                            "x-filename": encode("fallback.tgz"),
+                        },
+                    )
+                ).json()["queued"]
+                async with await daemon.store.connect() as conn:
+                    await conn.execute(
+                        "UPDATE inbox_jobs SET status='failed' WHERE source_sha256=%s",
+                        (green_digest,),
+                    )
+                await daemon.inbox.set_state("running")
+                await daemon.inbox.process_next()
+                results = await daemon.store.portal_list(item_kind="media")
+                assert {"green.png", "orange.png"} <= {
+                    item["name"] for item in results["items"]
+                }
                 assert (await daemon.inbox.status())["duplicate_files"] == 0
         finally:
             await ipc_server.close()
