@@ -2748,6 +2748,11 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "document.querySelector('#portal-menu').open && "
                                 "document.querySelector('#nsfw').getClientRects().length > 0"
                             )
+                            assert await evaluate(
+                                "['backgroundColor','borderColor','borderRadius','padding','fontSize','color'].every(property => "
+                                "getComputedStyle(document.querySelector('#nsfw-control'))[property] === "
+                                "getComputedStyle(document.querySelector('[data-panel=\"ingest\"]'))[property])"
+                            )
                             await evaluate(
                                 "document.querySelector('#portal-menu summary').click()"
                             )
@@ -2790,7 +2795,9 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 await asyncio.sleep(0.1)
                             else:
                                 raise AssertionError("Face filters were not sent")
-                            await evaluate("document.querySelector('#nsfw').click()")
+                            await evaluate(
+                                "document.querySelector('#nsfw-control').click()"
+                            )
                             for _ in range(100):
                                 if any(
                                     op == "face_gallery"
