@@ -753,8 +753,13 @@ def create_router(context):
         "face-add": ("face_add", ("item_id", "box", "include_nsfw")),
         "face-gallery": (
             "face_gallery",
+            ("query", "status", "offset", "include_nsfw", "nsfw_only", "person_id"),
+        ),
+        "face-groups": (
+            "face_groups",
             ("query", "status", "offset", "include_nsfw", "nsfw_only"),
         ),
+        "face-merge": ("face_merge", ("source_id", "target_id", "include_nsfw")),
         "face-rename": (
             "face_rename",
             ("person_id", "person_name", "include_nsfw"),

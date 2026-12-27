@@ -20,6 +20,51 @@ GALLERY_PAGE_SIZE = 20
 class Faces:
     def __init__(self, store):
         self.store = store
+        self._match_revision = 0
+        self._scan_revision = -1
+        self._scan_after = None
+        self._scan_complete = False
+
+    @staticmethod
+    async def lock(conn):
+        # Transactions needing item locks must acquire them before this lock.
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(%s,%s)", (0x43794C69, 0x46616365)
+        )
+
+    @staticmethod
+    async def references(conn):
+        cur = await conn.execute("""SELECT f.person_id,f.embedding FROM faces f
+           WHERE f.status='confirmed' AND f.person_id IS NOT NULL
+             AND array_length(f.embedding,1)>0
+           UNION ALL
+           SELECT anchor.person_id,anchor.embedding FROM (
+             SELECT DISTINCT ON (f.person_id) f.person_id,f.embedding
+             FROM faces f JOIN people p ON p.id=f.person_id
+             WHERE p.name IS NULL AND array_length(f.embedding,1)>0
+             ORDER BY f.person_id,f.created_at,f.id
+           ) anchor""")
+        return await cur.fetchall()
+
+    @staticmethod
+    def match(embedding, references, exclude=None):
+        scores = {}
+        for ref in references:
+            if ref["person_id"] == exclude or len(embedding) != len(ref["embedding"]):
+                continue
+            score = sum(a * b for a, b in zip(embedding, ref["embedding"]))
+            if math.isfinite(score):
+                scores[ref["person_id"]] = max(score, scores.get(ref["person_id"], -1))
+        ranked = sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
+        candidate, score = (
+            ranked[0] if ranked and ranked[0][1] >= 0.363 else (None, None)
+        )
+        second = ranked[1][1] if len(ranked) > 1 else -1
+        automatic = candidate is not None and score >= 0.65 and score - second >= 0.1
+        return candidate, score, automatic
+
+    def rematch(self):
+        self._match_revision += 1
 
     async def add(self, item_id, box, include_nsfw=False):
         item_id = uuid.UUID(item_id)
@@ -82,44 +127,123 @@ class Faces:
             return {"found": True, "face_id": str(face_id)}
 
     async def record(self, conn, item_id, faces):
-        cur = await conn.execute("""SELECT person_id, embedding FROM faces
-               WHERE status='confirmed' AND person_id IS NOT NULL""")
-        references = await cur.fetchall()
+        if not faces:
+            return
+        await self.lock(conn)
+        references = await self.references(conn)
         for ordinal, face in enumerate(faces):
-            scores = {}
-            for ref in references:
-                if len(face["embedding"]) != len(ref["embedding"]):
-                    continue
-                score = sum(a * b for a, b in zip(face["embedding"], ref["embedding"]))
-                if math.isfinite(score):
-                    scores[ref["person_id"]] = max(
-                        score, scores.get(ref["person_id"], -1)
-                    )
-            ranked = sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
-            candidate, score = (
-                ranked[0] if ranked and ranked[0][1] >= 0.363 else (None, None)
-            )
-            second = ranked[1][1] if len(ranked) > 1 else -1
-            automatic = (
-                candidate is not None and score >= 0.65 and score - second >= 0.1
-            )
-            await conn.execute(
+            candidate, score, automatic = self.match(face["embedding"], references)
+            person = candidate
+            if not automatic:
+                person = uuid.uuid4()
+                await conn.execute(
+                    "INSERT INTO people (id,name) VALUES (%s,NULL)", (person,)
+                )
+            cur = await conn.execute(
                 """INSERT INTO faces (id,item_id,ordinal,box,embedding,person_id,
                                       candidate_id,similarity,status)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT (item_id,ordinal) DO NOTHING""",
+                   ON CONFLICT (item_id,ordinal) DO NOTHING RETURNING id""",
                 (
                     uuid.uuid4(),
                     item_id,
                     ordinal,
                     face["box"],
                     face["embedding"],
-                    candidate if automatic else None,
+                    person,
                     candidate,
                     score,
                     "automatic" if automatic else "pending",
                 ),
             )
+            if not automatic:
+                if await cur.fetchone():
+                    references.append(
+                        {"person_id": person, "embedding": face["embedding"]}
+                    )
+                else:
+                    await conn.execute("DELETE FROM people WHERE id=%s", (person,))
+
+    async def reconcile_batch(self, limit=64):
+        if self._scan_revision != self._match_revision:
+            self._scan_after = None
+            self._scan_complete = False
+            self._scan_revision = self._match_revision
+        if self._scan_complete:
+            return False
+        revision = self._scan_revision
+        async with await self.store.connect() as conn:
+            await self.lock(conn)
+            references = await self.references(conn)
+            cur = await conn.execute(
+                """SELECT f.id,f.created_at,f.embedding,f.person_id,p.name AS person_name
+                   FROM faces f LEFT JOIN people p ON p.id=f.person_id
+                   WHERE f.status='pending' AND array_length(f.embedding,1)>0
+                     AND (%s::timestamptz IS NULL OR (f.created_at,f.id)>(%s,%s::uuid))
+                   ORDER BY f.created_at,f.id LIMIT %s FOR UPDATE OF f""",
+                (
+                    self._scan_after[0] if self._scan_after else None,
+                    self._scan_after[0] if self._scan_after else None,
+                    self._scan_after[1] if self._scan_after else None,
+                    limit,
+                ),
+            )
+            rows = await cur.fetchall()
+            for face in rows:
+                person = face["person_id"]
+                candidate, score, automatic = self.match(
+                    face["embedding"], references, person
+                )
+                if person is None:
+                    if automatic:
+                        await conn.execute(
+                            """UPDATE faces SET person_id=%s,candidate_id=%s,similarity=%s,
+                               status='automatic' WHERE id=%s AND status='pending'""",
+                            (candidate, candidate, score, face["id"]),
+                        )
+                    else:
+                        person = uuid.uuid4()
+                        await conn.execute(
+                            "INSERT INTO people (id,name) VALUES (%s,NULL)", (person,)
+                        )
+                        await conn.execute(
+                            """UPDATE faces SET person_id=%s,candidate_id=%s,similarity=%s
+                               WHERE id=%s AND status='pending'""",
+                            (person, candidate, score, face["id"]),
+                        )
+                        references.append(
+                            {"person_id": person, "embedding": face["embedding"]}
+                        )
+                elif face["person_name"] is None and automatic:
+                    await self._merge(conn, person, candidate)
+                    for ref in references:
+                        if ref["person_id"] == person:
+                            ref["person_id"] = candidate
+                elif face["person_name"] is None:
+                    await conn.execute(
+                        "UPDATE faces SET candidate_id=%s,similarity=%s WHERE id=%s",
+                        (candidate, score, face["id"]),
+                    )
+        if self._match_revision == revision:
+            if rows:
+                self._scan_after = (rows[-1]["created_at"], rows[-1]["id"])
+            if len(rows) < limit:
+                self._scan_complete = True
+        return bool(rows)
+
+    @staticmethod
+    async def _merge(conn, source, target, confirm=False):
+        await conn.execute(
+            """UPDATE faces SET person_id=%s,
+               status=CASE WHEN %s THEN 'confirmed'
+                           WHEN status='pending' THEN 'automatic' ELSE status END
+               WHERE person_id=%s""",
+            (target, confirm, source),
+        )
+        await conn.execute(
+            "UPDATE faces SET candidate_id=%s WHERE candidate_id=%s", (target, source)
+        )
+        await conn.execute("DELETE FROM people WHERE id=%s", (source,))
 
     async def review_item(
         self, excluded=(), include_nsfw=False, include_assigned=False
@@ -135,11 +259,12 @@ class Faces:
             cur = await conn.execute(
                 """SELECT f.id, coalesce(sm.series_id,f.item_id) AS item_id,
                           f.box, f.status, f.similarity,
-                          i.sha256, i.name, p.name AS suggested
+                          i.sha256, i.name, coalesce(candidate.name,p.name) AS suggested
                    FROM faces f JOIN items i ON i.id=f.item_id
                    LEFT JOIN series_members sm ON sm.item_id=i.id
                    LEFT JOIN items parent ON parent.id=sm.series_id
-                   LEFT JOIN people p ON p.id=coalesce(f.person_id,f.candidate_id)
+                   LEFT JOIN people p ON p.id=f.person_id
+                   LEFT JOIN people candidate ON candidate.id=f.candidate_id
                    WHERE (f.status='pending' OR (%s AND f.status IN ('automatic','confirmed')))
                      AND i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
                      AND (parent.classification IS DISTINCT FROM 'nsfw' OR %s)
@@ -209,7 +334,8 @@ class Faces:
             raise ValueError("Invalid face name")
         async with await self.store.connect() as conn:
             cur = await conn.execute(
-                "SELECT item_id FROM faces WHERE id=%s", (face_id,)
+                "SELECT item_id FROM faces WHERE id=%s",
+                (face_id,),
             )
             face = await cur.fetchone()
             if not face:
@@ -224,21 +350,40 @@ class Faces:
             )
             if not await cur.fetchone():
                 return {"found": False}
+            await self.lock(conn)
+            cur = await conn.execute(
+                """SELECT f.person_id,p.name AS person_name FROM faces f
+                   LEFT JOIN people p ON p.id=f.person_id WHERE f.id=%s""",
+                (face_id,),
+            )
+            face = await cur.fetchone()
+            if not face:
+                return {"found": False}
             cur = await conn.execute(
                 """INSERT INTO people (id,name) VALUES (%s,%s)
                    ON CONFLICT (lower(name)) DO UPDATE SET name=people.name RETURNING id""",
                 (uuid.uuid4(), name),
             )
             person = await cur.fetchone()
+            if face["person_id"] and face["person_name"] is None:
+                await self._merge(conn, face["person_id"], person["id"], confirm=True)
             await conn.execute(
                 """UPDATE faces SET person_id=%s, candidate_id=%s, status='confirmed'
                    WHERE id=%s""",
                 (person["id"], person["id"], face_id),
             )
+        self.rematch()
         return {"found": True}
 
     async def gallery(
-        self, query="", status="", offset=0, include_nsfw=False, nsfw_only=False
+        self,
+        query="",
+        status="",
+        offset=0,
+        include_nsfw=False,
+        nsfw_only=False,
+        person_id=None,
+        grouped=False,
     ):
         if (
             not isinstance(query, str)
@@ -248,15 +393,22 @@ class Faces:
             or not 0 <= offset <= 1000000
             or type(include_nsfw) is not bool
             or type(nsfw_only) is not bool
+            or type(grouped) is not bool
             or (nsfw_only and not include_nsfw)
         ):
             raise ValueError("Invalid face gallery filter")
+        if person_id is not None:
+            person_id = uuid.UUID(person_id)
         async with await self.store.connect() as conn:
             cur = await conn.execute(
-                """SELECT f.id, coalesce(sm.series_id,f.item_id) AS item_id,
+                """WITH filtered AS (
+                   SELECT f.id, f.created_at, coalesce(sm.series_id,f.item_id) AS item_id,
                           f.box, f.status, i.name, i.sha256,
                           p.id AS person_id, p.name AS person_name,
-                          candidate.name AS suggested
+                          candidate.name AS suggested,
+                          count(*) OVER (PARTITION BY coalesce(p.id,f.id)) AS group_count,
+                          row_number() OVER (PARTITION BY coalesce(p.id,f.id)
+                                             ORDER BY f.created_at DESC,f.id DESC) AS group_rank
                    FROM faces f JOIN items i ON i.id=f.item_id
                    LEFT JOIN series_members sm ON sm.item_id=i.id
                    LEFT JOIN items parent ON parent.id=sm.series_id
@@ -267,16 +419,21 @@ class Faces:
                      AND (parent.classification IS DISTINCT FROM 'nsfw' OR %s)
                      AND (NOT %s OR coalesce(parent.classification,i.classification) = 'nsfw')
                      AND (%s = '' OR f.status = %s)
+                     AND (%s::uuid IS NULL OR p.id=%s::uuid)
                      AND position(lower(%s) IN
-                         lower(coalesce(p.name, candidate.name, ''))) > 0
-                   ORDER BY f.created_at DESC, f.id DESC LIMIT %s OFFSET %s""",
+                         lower(coalesce(p.name, candidate.name, ''))) > 0)
+                   SELECT * FROM filtered WHERE NOT %s OR group_rank=1
+                   ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s""",
                 (
                     include_nsfw,
                     include_nsfw,
                     nsfw_only,
                     status,
                     status,
+                    person_id,
+                    person_id,
                     query.strip(),
+                    grouped,
                     GALLERY_PAGE_SIZE + 1,
                     offset,
                 ),
@@ -309,6 +466,7 @@ class Faces:
                 "name": row["name"],
                 "person_id": str(row["person_id"]) if row["person_id"] else None,
                 "person_name": row["person_name"],
+                "group_count": row["group_count"],
                 "suggested": row["suggested"],
                 "status": row["status"],
                 "preview": preview,
@@ -321,6 +479,44 @@ class Faces:
             "more": len(rows) > GALLERY_PAGE_SIZE,
         }
 
+    async def groups(
+        self, query="", status="", offset=0, include_nsfw=False, nsfw_only=False
+    ):
+        return await self.gallery(
+            query, status, offset, include_nsfw, nsfw_only, grouped=True
+        )
+
+    async def merge_people(self, source_id, target_id, include_nsfw=False):
+        source_id, target_id = uuid.UUID(source_id), uuid.UUID(target_id)
+        if type(include_nsfw) is not bool:
+            raise ValueError("Invalid face merge")
+        async with await self.store.connect() as conn:
+            await self.lock(conn)
+            cur = await conn.execute(
+                """SELECT p.id,p.name FROM people p WHERE p.id=ANY(%s::uuid[])
+                   AND EXISTS (SELECT 1 FROM faces f JOIN items i ON i.id=f.item_id
+                     WHERE f.person_id=p.id AND i.trashed_at IS NULL
+                       AND (i.classification!='nsfw' OR %s)
+                       AND NOT EXISTS (SELECT 1 FROM series_members sm
+                         JOIN items root ON root.id=sm.series_id
+                         WHERE sm.item_id=i.id AND root.classification='nsfw' AND NOT %s))
+                   ORDER BY p.id FOR UPDATE""",
+                ([source_id, target_id], include_nsfw, include_nsfw),
+            )
+            people = {row["id"]: row["name"] for row in await cur.fetchall()}
+            if source_id not in people or target_id not in people:
+                return {"found": False}
+            if source_id == target_id:
+                return {"found": True}
+            source_name, target_name = people[source_id], people[target_id]
+            await self._merge(conn, source_id, target_id, confirm=True)
+            if source_name and not target_name:
+                await conn.execute(
+                    "UPDATE people SET name=%s WHERE id=%s", (source_name, target_id)
+                )
+        self.rematch()
+        return {"found": True}
+
     async def rename_person(self, person_id, person_name, include_nsfw=False):
         person_id = uuid.UUID(person_id)
         if not isinstance(person_name, str) or type(include_nsfw) is not bool:
@@ -330,6 +526,7 @@ class Faces:
             raise ValueError("Invalid face name")
         try:
             async with await self.store.connect() as conn:
+                await self.lock(conn)
                 cur = await conn.execute(
                     """SELECT p.id FROM people p WHERE p.id=%s AND EXISTS (
                            SELECT 1 FROM faces f JOIN items i ON i.id=f.item_id
@@ -347,8 +544,13 @@ class Faces:
                 await conn.execute(
                     "UPDATE people SET name=%s WHERE id=%s", (person_name, person_id)
                 )
+                await conn.execute(
+                    "UPDATE faces SET status='confirmed',candidate_id=%s WHERE person_id=%s",
+                    (person_id, person_id),
+                )
         except psycopg.errors.UniqueViolation:
             return {"found": True, "conflict": True}
+        self.rematch()
         return {"found": True, "conflict": False}
 
     async def remove(self, face_id, include_nsfw=False):
@@ -356,6 +558,7 @@ class Faces:
         if type(include_nsfw) is not bool:
             raise ValueError("Invalid face removal")
         async with await self.store.connect() as conn:
+            await self.lock(conn)
             cur = await conn.execute(
                 """DELETE FROM faces f USING items i
                    WHERE f.id=%s AND i.id=f.item_id AND i.trashed_at IS NULL
@@ -363,7 +566,21 @@ class Faces:
                      AND NOT EXISTS (SELECT 1 FROM series_members sm
                        JOIN items root ON root.id=sm.series_id WHERE sm.item_id=i.id
                        AND root.classification='nsfw' AND NOT %s)
-                   RETURNING f.id""",
+                   RETURNING f.id,f.person_id""",
                 (face_id, include_nsfw, include_nsfw),
             )
-            return {"found": bool(await cur.fetchone())}
+            removed = await cur.fetchone()
+            found = bool(removed)
+            if removed and removed["person_id"]:
+                await conn.execute(
+                    """UPDATE faces SET status='pending' WHERE id=(
+                         SELECT f.id FROM faces f JOIN people p ON p.id=f.person_id
+                         WHERE p.id=%s AND p.name IS NULL
+                           AND NOT EXISTS (SELECT 1 FROM faces existing
+                             WHERE existing.person_id=p.id AND existing.status='pending')
+                         ORDER BY f.created_at,f.id LIMIT 1)""",
+                    (removed["person_id"],),
+                )
+        if found:
+            self.rematch()
+        return {"found": found}

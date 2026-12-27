@@ -6,6 +6,8 @@ let reviewSeen = [];
 let faceSeen = [];
 let faceOffset = 0;
 let faceRequest = 0;
+let faceGroup = null;
+let faceMergeSource = null;
 let progressTimer = null;
 let passwordBypass = false;
 let activeTag = "";
@@ -109,6 +111,8 @@ function showLogin() {
   pendingRequest++;
   $("face").replaceChildren();
   faceRequest++;
+  faceGroup = null;
+  faceMergeSource = null;
   $("face-results").replaceChildren();
   $("status").textContent = "";
   $("archive-stats").textContent = "";
@@ -1688,12 +1692,13 @@ async function loadFaceGallery() {
   const request = ++faceRequest;
   const target = $("face-results");
   target.replaceChildren(node("p", "Loading faces."));
-  const data = await api("face-gallery", {
+  const data = await api(faceGroup ? "face-gallery" : "face-groups", {
     query: $("face-query").value.trim(),
     status: $("face-status").value,
     offset: faceOffset,
     include_nsfw: includeNsfw(),
-    nsfw_only: false
+    nsfw_only: false,
+    ...(faceGroup ? {person_id: faceGroup} : {})
   });
   if (request !== faceRequest) return;
   if (!data.faces.length && faceOffset > 0) {
@@ -1701,16 +1706,54 @@ async function loadFaceGallery() {
     return loadFaceGallery();
   }
   target.replaceChildren();
+  if (faceGroup) target.append(button("Back to people", async () => {
+    faceGroup = null; faceOffset = 0; await loadFaceGallery();
+  }));
+  if (faceMergeSource) {
+    target.append(node("p", "Choose the person to keep, or cancel the merge."));
+    target.append(button("Cancel merge", async () => {
+      faceMergeSource = null; await loadFaceGallery();
+    }));
+  }
   if (!data.faces.length) target.append(node("p", "No matching faces."));
   for (const face of data.faces) {
     const card = node("article");
     card.className = "face-card";
     preview(card, face.preview);
     if (!face.preview) card.append(node("p", "Preview unavailable."));
-    card.append(
-      node("strong", face.person_name || (face.suggested ? `Suggested: ${face.suggested}` : "Unassigned")),
-      node("p", `${face.status} · ${face.name}`)
-    );
+    const person = face.person_name || (face.person_id ? `Unnamed person ${face.person_id.slice(0, 8)}` : "Unassigned");
+    card.append(node("strong", person),
+      node("p", faceGroup ? `${face.status} · ${face.name}` : `${face.group_count || 1} face(s)`));
+    if (!faceGroup && face.person_id) {
+      if (faceMergeSource && faceMergeSource !== face.person_id) {
+        card.append(button("Merge into this person", async () => {
+          if (!window.confirm("Merge both people across the entire archive, including hidden and trashed photos?")) return;
+          const result = await api("face-merge", {source_id: faceMergeSource, target_id: face.person_id, include_nsfw: includeNsfw()});
+          if (!result.found) message("A person is no longer available.");
+          faceMergeSource = null;
+          await loadFaceGallery();
+        }));
+      } else if (!faceMergeSource) {
+        card.append(button("View faces", async () => {
+          faceGroup = face.person_id; faceOffset = 0; await loadFaceGallery();
+        }));
+        card.append(button("Merge into another person", async () => {
+          faceMergeSource = face.person_id; faceOffset = 0; await loadFaceGallery();
+        }));
+        card.append(button("Name or rename person", async () => {
+          const name = window.prompt("Name this person across all their faces:", face.person_name || "");
+          if (name === null) return;
+          if (!name.trim() || name.trim().length > 64) { message("Enter a name of 1–64 characters."); return; }
+          if (!window.confirm("Name this person across the entire archive, including hidden and trashed items?")) return;
+          const result = await api("face-rename", {person_id: face.person_id, person_name: name, include_nsfw: includeNsfw()});
+          if (result.conflict) { message("That name already exists. Use Merge into another person instead."); return; }
+          if (!result.found) message("Person is no longer available.");
+          await loadFaceGallery();
+        }));
+      }
+      target.append(card);
+      continue;
+    }
     card.append(button("View photo", () => openItem(face.item_id)));
     card.append(button("Assign person", async () => {
       const name = window.prompt("Assign this face to:", face.person_name || face.suggested || "");
@@ -1718,10 +1761,12 @@ async function loadFaceGallery() {
       if (!name.trim() || name.trim().length > 64) { message("Enter a name of 1–64 characters."); return; }
       const result = await api("face-assign", {face_id: face.face_id, person_name: name, include_nsfw: includeNsfw()});
       if (!result.found) message("Face is no longer available.");
+      faceGroup = null;
+      faceOffset = 0;
       await loadFaceGallery();
     }));
     if (face.person_id) card.append(button("Rename person", async () => {
-      const name = window.prompt("Rename this person across all their faces:", face.person_name);
+      const name = window.prompt("Rename this person across all their faces:", face.person_name || "");
       if (name === null) return;
       if (!name.trim() || name.trim().length > 64) { message("Enter a name of 1–64 characters."); return; }
       if (!window.confirm("Rename this person across the entire archive, including hidden and trashed items?")) return;

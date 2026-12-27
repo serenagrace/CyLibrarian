@@ -1834,6 +1834,29 @@ def test_face_gallery_over_authenticated_portal_ipc(daemon, tmp_path, monkeypatc
                 assert {face["face_id"] for face in page1["faces"]}.isdisjoint(
                     face["face_id"] for face in page2["faces"]
                 )
+                bob = (await post("face-groups", query="Bob"))["faces"][0]
+                carol = (await post("face-groups", query="Carol", include_nsfw=True))[
+                    "faces"
+                ][0]
+                assert not (
+                    await post(
+                        "face-merge",
+                        source_id=carol["person_id"],
+                        target_id=bob["person_id"],
+                    )
+                )["found"]
+                assert (
+                    await post(
+                        "face-merge",
+                        source_id=carol["person_id"],
+                        target_id=bob["person_id"],
+                        include_nsfw=True,
+                    )
+                )["found"]
+                grouped = await post(
+                    "face-gallery", person_id=bob["person_id"], include_nsfw=True
+                )
+                assert {face["face_id"] for face in grouped["faces"]} == {face2, face3}
                 with pytest.raises(ValueError):
                     await daemon.faces.gallery(nsfw_only=True)
                 with pytest.raises(ValueError):
@@ -2638,7 +2661,17 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                 "suggested": "Alice",
                 "status": "confirmed",
                 "preview": None,
-            }
+            },
+            {
+                "face_id": "00000000-0000-0000-0000-000000000007",
+                "item_id": item["id"],
+                "name": item["name"],
+                "person_id": "00000000-0000-0000-0000-000000000008",
+                "person_name": "Second",
+                "suggested": "Second",
+                "status": "confirmed",
+                "preview": None,
+            },
         ]
 
         async def request(daemon, operation, **kwargs):
@@ -2953,16 +2986,25 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                     "found": True,
                     "face_id": "00000000-0000-0000-0000-000000000002",
                 }
-            if operation == "face_gallery":
+            if operation in {"face_gallery", "face_groups"}:
                 query = kwargs.get("query", "").lower()
                 status = kwargs.get("status", "")
+                person_id = kwargs.get("person_id")
+                filtered = [
+                    face.copy()
+                    for face in gallery_faces
+                    if query in face["person_name"].lower()
+                    and (not status or face["status"] == status)
+                    and (not person_id or face["person_id"] == person_id)
+                ]
+                if operation == "face_groups":
+                    grouped = {}
+                    for face in filtered:
+                        group = grouped.setdefault(face["person_id"], face.copy())
+                        group["group_count"] = group.get("group_count", 0) + 1
+                    filtered = list(grouped.values())
                 return {
-                    "faces": [
-                        face.copy()
-                        for face in gallery_faces
-                        if query in face["person_name"].lower()
-                        and (not status or face["status"] == status)
-                    ],
+                    "faces": filtered,
                     "more": False,
                 }
             if operation == "face_assign":
@@ -2971,6 +3013,17 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
             if operation == "face_rename":
                 gallery_faces[0]["person_name"] = kwargs["person_name"]
                 return {"found": True, "conflict": False}
+            if operation == "face_merge":
+                target = next(
+                    face
+                    for face in gallery_faces
+                    if face["person_id"] == kwargs["target_id"]
+                )
+                for face in gallery_faces:
+                    if face["person_id"] == kwargs["source_id"]:
+                        face["person_id"] = target["person_id"]
+                        face["person_name"] = target["person_name"]
+                return {"found": True}
             if operation == "face_remove":
                 gallery_faces.clear()
                 return {"found": True}
@@ -3272,7 +3325,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             )
                             for _ in range(100):
                                 if any(
-                                    op == "face_gallery"
+                                    op == "face_groups"
                                     and args.get("query") == "Ali"
                                     and args.get("status") == "confirmed"
                                     for op, args in calls
@@ -3287,7 +3340,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             )
                             for _ in range(100):
                                 if any(
-                                    op == "face_gallery"
+                                    op == "face_groups"
                                     and args.get("include_nsfw") is True
                                     and args.get("nsfw_only") is False
                                     for op, args in calls
@@ -3310,6 +3363,17 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             else:
                                 raise AssertionError("Face gallery did not reload")
                             await evaluate(
+                                "Array.from(document.querySelectorAll('#face-results button')).find(e => e.textContent === 'View faces').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#face-results button')).some(e => e.textContent === 'Assign person')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Grouped faces did not open")
+                            await evaluate(
                                 "window.prompt = () => 'Bob'; window.confirm = () => true; "
                                 "Array.from(document.querySelectorAll('#face-results button')).find(e => e.textContent === 'Assign person').click()"
                             )
@@ -3327,7 +3391,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                             )
                             await evaluate(
                                 "window.prompt = () => 'Carol'; "
-                                "Array.from(document.querySelectorAll('#face-results button')).find(e => e.textContent === 'Rename person').click()"
+                                "Array.from(document.querySelectorAll('#face-results button')).find(e => e.textContent === 'Name or rename person').click()"
                             )
                             for _ in range(100):
                                 if await evaluate(
@@ -3342,6 +3406,42 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 and args.get("person_name") == "Carol"
                                 for op, args in calls
                             )
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#face-results .face-card'))"
+                                ".find(e => e.querySelector('strong').textContent === 'Second')"
+                                ".querySelectorAll('button')[1].click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#face-results button')).some(e => e.textContent === 'Merge into this person')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError(
+                                    "Face merge targets did not render"
+                                )
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#face-results button'))"
+                                ".find(e => e.textContent === 'Merge into this person').click()"
+                            )
+                            for _ in range(100):
+                                if any(op == "face_merge" for op, _ in calls):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Face merge was not submitted")
+                            await evaluate(
+                                "Array.from(document.querySelectorAll('#face-results button')).find(e => e.textContent === 'View faces').click()"
+                            )
+                            for _ in range(100):
+                                if await evaluate(
+                                    "Array.from(document.querySelectorAll('#face-results button')).some(e => e.textContent === 'Remove face')"
+                                ):
+                                    break
+                                await asyncio.sleep(0.1)
+                            else:
+                                raise AssertionError("Grouped faces did not reopen")
                             await evaluate(
                                 "Array.from(document.querySelectorAll('#face-results button')).find(e => e.textContent === 'Remove face').click()"
                             )

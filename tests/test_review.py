@@ -1,5 +1,6 @@
 import asyncio
 import io
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -507,6 +508,179 @@ def test_face_review_rejects_guild_before_fetching():
     with pytest.raises(app_commands.CheckFailure, match="direct message"):
         asyncio.run(LibrarianCog.faces.callback(LibrarianCog(), event, True, True))
     request.assert_not_awaited()
+
+
+def test_unnamed_face_groups_naming_merge_and_backfill(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+
+            async def add_face(embedding):
+                item_id = uuid.uuid4()
+                async with await daemon.store.connect() as conn:
+                    await conn.execute(
+                        """INSERT INTO items(id,kind,name,classification,archived_at,sha256)
+                           VALUES (%s,'file','photo.jpg','unknown',now(),%s)""",
+                        (item_id, item_id.hex * 2),
+                    )
+                    await daemon.faces.record(
+                        conn,
+                        item_id,
+                        [{"box": [0.1, 0.1, 0.5, 0.5], "embedding": embedding}],
+                    )
+                    cur = await conn.execute(
+                        "SELECT id,item_id,person_id,status FROM faces WHERE item_id=%s",
+                        (item_id,),
+                    )
+                    return await cur.fetchone()
+
+            first = await add_face([1.0, 0.0])
+            same = await add_face([1.0, 0.0])
+            assert first["person_id"] == same["person_id"]
+            assert first["status"] == "pending"
+            assert same["status"] == "automatic"
+            groups = await daemon.faces.groups()
+            assert len(groups["faces"]) == 1
+            assert groups["faces"][0]["person_name"] is None
+            assert groups["faces"][0]["group_count"] == 2
+            assert (await daemon.faces.assign(str(first["id"]), "Tester"))["found"]
+            groups = await daemon.faces.groups()
+            target = groups["faces"][0]["person_id"]
+            assert groups["faces"][0]["person_name"] == "Tester"
+            assert groups["faces"][0]["group_count"] == 2
+
+            uncertain = await add_face([0.5, 0.8660254])
+            review = await daemon.face_review_item()
+            assert review["suggested"] == "Tester"
+            assert uncertain["status"] == "pending"
+
+            other = await add_face([0.0, 1.0])
+            other_match = await add_face([0.0, 1.0])
+            assert other["person_id"] == other_match["person_id"]
+            assert (await daemon.faces.merge_people(str(other["person_id"]), target))[
+                "found"
+            ]
+            later = await add_face([0.0, 1.0])
+            assert str(later["person_id"]) == target
+            assert later["status"] == "automatic"
+
+            legacy_item = uuid.uuid4()
+            legacy_face = uuid.uuid4()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """INSERT INTO items(id,kind,name,classification,archived_at,sha256)
+                       VALUES (%s,'file','old.jpg','unknown',now(),%s)""",
+                    (legacy_item, legacy_item.hex * 2),
+                )
+                await conn.execute(
+                    """INSERT INTO faces(id,item_id,ordinal,box,embedding,status)
+                       VALUES (%s,%s,0,%s,%s,'pending')""",
+                    (legacy_face, legacy_item, [0.1, 0.1, 0.5, 0.5], [1.0, 0.0]),
+                )
+            daemon.faces.rematch()
+            while await daemon.faces.reconcile_batch(limit=2):
+                pass
+            async with await daemon.store.connect() as conn:
+                cur = await conn.execute(
+                    "SELECT person_id,status FROM faces WHERE id=%s", (legacy_face,)
+                )
+                result = await cur.fetchone()
+                assert str(result["person_id"]) == target
+                assert result["status"] == "automatic"
+                cur = await conn.execute(
+                    "SELECT status FROM faces WHERE id=%s", (first["id"],)
+                )
+                assert (await cur.fetchone())["status"] == "confirmed"
+
+            unnamed = await add_face([-1.0, 0.0])
+            assert (await daemon.faces.merge_people(target, str(unnamed["person_id"])))[
+                "found"
+            ]
+            target = str(unnamed["person_id"])
+            groups = await daemon.faces.groups()
+            assert (
+                next(
+                    group for group in groups["faces"] if group["person_id"] == target
+                )["person_name"]
+                == "Tester"
+            )
+            assert str((await add_face([0.0, 1.0]))["person_id"]) == target
+
+            hidden = await add_face([0.0, -1.0])
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE items SET classification='nsfw' WHERE id=%s",
+                    (hidden["item_id"],),
+                )
+            assert not (
+                await daemon.faces.merge_people(str(hidden["person_id"]), target)
+            )["found"]
+            assert not (
+                await daemon.faces.merge_people(target, str(hidden["person_id"]))
+            )["found"]
+            assert (
+                await daemon.faces.merge_people(str(hidden["person_id"]), target, True)
+            )["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_face_mutations_serialize_and_reread_groups(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4() for _ in range(3)]
+            async with await daemon.store.connect() as conn:
+                for item_id in ids:
+                    await conn.execute(
+                        """INSERT INTO items(id,kind,name,classification,archived_at,sha256)
+                           VALUES (%s,'file','photo.jpg','unknown',now(),%s)""",
+                        (item_id, item_id.hex * 2),
+                    )
+
+            def detection(embedding):
+                return [{"box": [0.1, 0.1, 0.5, 0.5], "embedding": embedding}]
+
+            async with await daemon.store.connect() as first:
+                async with await daemon.store.connect() as second:
+                    await daemon.faces.record(first, ids[0], detection([1.0, 0.0]))
+                    pending = asyncio.create_task(
+                        daemon.faces.record(second, ids[1], detection([1.0, 0.0]))
+                    )
+                    await asyncio.sleep(0.1)
+                    assert not pending.done()
+                    await first.commit()
+                    await asyncio.wait_for(pending, 5)
+            async with await daemon.store.connect() as conn:
+                await daemon.faces.record(conn, ids[2], detection([0.0, 1.0]))
+                cur = await conn.execute(
+                    "SELECT id,item_id,person_id FROM faces ORDER BY item_id"
+                )
+                faces = {row["item_id"]: row for row in await cur.fetchall()}
+            assert faces[ids[0]]["person_id"] == faces[ids[1]]["person_id"]
+            assert faces[ids[0]]["person_id"] != faces[ids[2]]["person_id"]
+
+            async with await daemon.store.connect() as conn:
+                await daemon.faces.lock(conn)
+                pending = asyncio.create_task(
+                    daemon.faces.assign(str(faces[ids[0]]["id"]), "Tester")
+                )
+                await asyncio.sleep(0.1)
+                assert not pending.done()
+                await daemon.faces._merge(
+                    conn, faces[ids[0]]["person_id"], faces[ids[2]]["person_id"]
+                )
+            assert (await asyncio.wait_for(pending, 5))["found"]
+            async with await daemon.store.connect() as conn:
+                cur = await conn.execute("""SELECT DISTINCT p.name FROM faces f
+                       JOIN people p ON p.id=f.person_id""")
+                assert [row["name"] for row in await cur.fetchall()] == ["Tester"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
 
 
 def test_face_review_matching_correction_and_restart(daemon, tmp_path):
