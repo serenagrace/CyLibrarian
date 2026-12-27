@@ -27,12 +27,42 @@ from PIL import Image
 from PIL.TiffImagePlugin import IFDRational
 from test_canalave import daemon
 
+import cylibrarian.web as portal_web
+from cylibrarian.media import ImagePreviewCache
 from cylibrarian.portal_auth import create_credentials, load_credentials
 from cylibrarian.store import image_location
 from cylibrarian.web import create_router
 
 ORIGIN = "https://canalave.test"
 PASSWORD = "synthetic-password-for-test"
+
+
+def test_image_preview_cache_coalesces_and_evicts():
+    async def run():
+        cache = ImagePreviewCache(max_bytes=4, max_entries=2)
+        calls = []
+
+        async def generate(key, value):
+            calls.append(key)
+            await asyncio.sleep(0.01)
+            return value
+
+        results = await asyncio.gather(
+            *(cache.get("a", lambda: generate("a", b"aa")) for _ in range(5))
+        )
+        assert results == [b"aa"] * 5
+        assert calls == ["a"]
+        await cache.get("b", lambda: generate("b", b"bb"))
+        await cache.get("a", lambda: generate("a", b"other"))
+        await cache.get("c", lambda: generate("c", b"cc"))
+        await cache.get("b", lambda: generate("b", b"bb"))
+        assert calls == ["a", "b", "c", "b"]
+        await cache.get("large", lambda: generate("large", b"12345"))
+        await cache.get("large", lambda: generate("large", b"12345"))
+        assert calls[-2:] == ["large", "large"]
+        assert cache.size <= 4 and len(cache.entries) <= 2 and not cache.locks
+
+    asyncio.run(run())
 
 
 def test_header_menu_contains_session_and_ingest_controls():
@@ -2321,6 +2351,22 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 image = await client.get(f"/canalave/media/{visible['item_id']}")
                 assert image.content == data.getvalue()
                 assert image.headers["cache-control"] == "no-store"
+                original_preview = portal_web.image_preview
+                preview_calls = []
+
+                def counted_preview(*args):
+                    preview_calls.append(args[1])
+                    return original_preview(*args)
+
+                monkeypatch.setattr(portal_web, "image_preview", counted_preview)
+                previews = await asyncio.gather(
+                    *(
+                        client.get(f"/canalave/media/{visible['item_id']}?preview=true")
+                        for _ in range(5)
+                    )
+                )
+                assert all(preview.status_code == 200 for preview in previews)
+                assert len(preview_calls) == 1
                 for item in (visible, pending):
                     thumbnail = await client.get(
                         f"/canalave/media/{item['item_id']}?preview=true"
@@ -2374,6 +2420,11 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                 ).json()["items"][0]["id"] == visible["item_id"]
                 await daemon.store.review_trash(visible["item_id"])
                 await daemon.store.review_trash(hidden["item_id"], True)
+                assert (
+                    await client.get(
+                        f"/canalave/media/{visible['item_id']}?preview=true"
+                    )
+                ).status_code == 404
                 assert (
                     await client.get(f"/canalave/media/{visible['item_id']}?trash=true")
                 ).status_code == 404

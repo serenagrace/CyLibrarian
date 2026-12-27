@@ -4,6 +4,7 @@ import asyncio
 import os
 import secrets
 import stat
+from collections import OrderedDict
 
 VIDEO_INPUT_FORMATS = {
     "video/mp4": "mov",
@@ -22,6 +23,51 @@ class MediaError(Exception):
     def __init__(self, status, message):
         self.status = status
         super().__init__(message)
+
+
+class ImagePreviewCache:
+    def __init__(self, max_bytes=64 * 1024 * 1024, max_entries=512):
+        self.max_bytes = max_bytes
+        self.max_entries = max_entries
+        self.size = 0
+        self.entries = OrderedDict()
+        self.locks = {}
+        self.slots = asyncio.Semaphore(2)
+
+    def cached(self, key):
+        value = self.entries.get(key)
+        if value is not None:
+            self.entries.move_to_end(key)
+        return value
+
+    async def get(self, key, generate):
+        value = self.cached(key)
+        if value is not None:
+            return value
+        entry = self.locks.setdefault(key, [asyncio.Lock(), 0])
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                value = self.cached(key)
+                if value is not None:
+                    return value
+                async with self.slots:
+                    value = await generate()
+                if value is not None and len(value) <= self.max_bytes:
+                    while self.entries and (
+                        self.size + len(value) > self.max_bytes
+                        or len(self.entries) >= self.max_entries
+                    ):
+                        _, evicted = self.entries.popitem(last=False)
+                        self.size -= len(evicted)
+                    if self.max_entries:
+                        self.entries[key] = value
+                        self.size += len(value)
+                return value
+        finally:
+            entry[1] -= 1
+            if not entry[1]:
+                del self.locks[key]
 
 
 class VideoCache:
