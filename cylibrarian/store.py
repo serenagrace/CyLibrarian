@@ -461,6 +461,13 @@ CREATE TABLE IF NOT EXISTS inbox_jobs (
 ALTER TABLE inbox_jobs ADD COLUMN IF NOT EXISTS approved boolean NOT NULL DEFAULT false;
 ALTER TABLE inbox_jobs ADD COLUMN IF NOT EXISTS contributor text NOT NULL DEFAULT 'Serena';
 CREATE INDEX IF NOT EXISTS inbox_jobs_status_idx ON inbox_jobs (status, created_at);
+CREATE TABLE IF NOT EXISTS mobile_job_files (
+    job_id uuid NOT NULL REFERENCES inbox_jobs(id) ON DELETE CASCADE,
+    ordinal bigint NOT NULL,
+    sha256 text NOT NULL,
+    PRIMARY KEY (job_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS mobile_job_files_digest_idx ON mobile_job_files (sha256);
 CREATE TABLE IF NOT EXISTS mobile_pending_contributors (
     sha256 text NOT NULL,
     contributor text NOT NULL,

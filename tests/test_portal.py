@@ -3260,6 +3260,9 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 "bottom.getBoundingClientRect().bottom <= sidebar.getBoundingClientRect().bottom && "
                                 "ingest.nextElementSibling === settings && "
                                 "ingest.querySelector('svg') && settings.querySelector('svg') && "
+                                "Array.from(top.querySelectorAll('summary svg')).length === 3 && "
+                                "Array.from(top.querySelectorAll('summary svg')).every(icon => "
+                                "getComputedStyle(icon).transform !== 'none') && "
                                 "getComputedStyle(ingest).fontWeight === getComputedStyle(review).fontWeight;"
                                 "})()"
                             )

@@ -59,12 +59,17 @@ def in_use(path):
 
 
 class TarStream:
-    def __init__(self, source):
+    def __init__(self, source, limit=None):
         self.source = source
         self.tail = b""
+        self.limit = limit
+        self.total = 0
 
     def read(self, size=-1):
         data = self.source.read(size)
+        self.total += len(data)
+        if self.limit is not None and self.total > self.limit:
+            raise ValueError("Archive exceeds the unpacked size limit")
         self.tail = (self.tail + data)[-1024:]
         return data
 
@@ -188,9 +193,12 @@ class Inbox:
             await self._apply_mobile_contributors(conn, digest, item["id"])
             return True
         cur = await conn.execute(
-            """SELECT id,status,name,device,inode,size_bytes,mtime_ns FROM inbox_jobs
-               WHERE source_sha256=%s AND status IN ('queued', 'processing')""",
-            (digest,),
+            """SELECT DISTINCT j.id,j.status,j.name,j.device,j.inode,j.size_bytes,j.mtime_ns
+               FROM inbox_jobs j LEFT JOIN mobile_job_files f
+                 ON f.job_id=j.id
+               WHERE (j.source_sha256=%s OR f.sha256=%s)
+                 AND j.status IN ('queued', 'processing')""",
+            (digest, digest),
         )
         for job in await cur.fetchall():
             try:
@@ -244,42 +252,105 @@ class Inbox:
             not filename
             or not filename.isprintable()
             or len(filename.encode("utf-8")) > 160
-            or Path(filename).suffix.lower() not in IMAGE_SUFFIXES
+            or not (
+                Path(filename).suffix.lower() in IMAGE_SUFFIXES
+                or filename.lower().endswith((".tgz", ".tar.gz"))
+            )
         ):
             raise ValueError("Invalid filename")
         stage = self.store.root / "staging" / token
         info = stage.lstat()
         if (
             not stat.S_ISREG(info.st_mode)
+            or info.st_size > 2 * 1024**3
             or await asyncio.to_thread(self._hash, stage) != digest
         ):
             raise ValueError("Invalid staged file")
+        archive = filename.lower().endswith((".tgz", ".tar.gz"))
+        files = (
+            await asyncio.to_thread(self._mobile_archive_files, stage)
+            if archive
+            else [(0, digest)]
+        )
+        if fingerprint(stage.lstat()) != fingerprint(info):
+            raise ValueError("Staged file changed")
         async with await self.store.connect() as conn:
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (digest,)
-            )
-            if await self._mobile_found(conn, digest, contributor):
+            found = {}
+            for file_digest in sorted({item[1] for item in files}):
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                    (file_digest,),
+                )
+                found[file_digest] = await self._mobile_found(
+                    conn, file_digest, contributor
+                )
+            if all(found.values()):
                 return {"queued": False, "found": True}
             target = self.inbox / f".mobile-{uuid.uuid4().hex}-{filename}"
             os.link(stage, target, follow_symlinks=False)
             sync_directory(self.inbox)
             try:
+                job_id = uuid.uuid4()
                 await conn.execute(
                     """INSERT INTO inbox_jobs
-                       (id,name,device,inode,size_bytes,mtime_ns,status,source_sha256,contributor)
-                       VALUES (%s,%s,%s,%s,%s,%s,'queued',%s,%s)""",
+                       (id,name,device,inode,size_bytes,mtime_ns,status,source_sha256,contributor,approved)
+                       VALUES (%s,%s,%s,%s,%s,%s,'queued',%s,%s,true)""",
                     (
-                        uuid.uuid4(),
+                        job_id,
                         target.name,
                         *fingerprint(info),
                         digest,
                         contributor,
                     ),
                 )
+                for ordinal, file_digest in files:
+                    await conn.execute(
+                        """INSERT INTO mobile_job_files (job_id,ordinal,sha256)
+                           VALUES (%s,%s,%s)""",
+                        (job_id, ordinal, file_digest),
+                    )
             except BaseException:
                 target.unlink(missing_ok=True)
                 raise
         return {"queued": True, "found": True}
+
+    @staticmethod
+    def _mobile_archive_files(path):
+        files = []
+        total = 0
+        with path.open("rb") as raw, gzip.GzipFile(fileobj=raw) as compressed:
+            stream = TarStream(compressed, 2 * 1024**3 + 64 * 1024**2)
+            with tarfile.open(fileobj=stream, mode="r|") as archive:
+                for ordinal, member in enumerate(archive):
+                    name = member.name
+                    if (
+                        ordinal >= 10000
+                        or not member.isfile()
+                        or not name
+                        or name != PurePosixPath(name).name
+                        or "\\" in name
+                        or not name.isprintable()
+                        or len(name.encode("utf-8")) > 200
+                        or PurePosixPath(name).suffix.lower() not in IMAGE_SUFFIXES
+                        or member.size <= 0
+                    ):
+                        raise ValueError("Invalid mobile archive member")
+                    total += member.size
+                    if total > 2 * 1024**3:
+                        raise ValueError("Mobile archive is too large")
+                    source = archive.extractfile(member)
+                    if source is None:
+                        raise ValueError("Missing mobile archive member")
+                    digest = hashlib.sha256()
+                    with source:
+                        while chunk := source.read(1024 * 1024):
+                            digest.update(chunk)
+                    files.append((ordinal, digest.hexdigest()))
+            while stream.read(1024 * 1024):
+                pass
+            if not files or stream.tail != b"\0" * 1024:
+                raise ValueError("Invalid mobile archive")
+        return files
 
     async def approve(self, job_id, contributor="Serena"):
         try:
@@ -441,12 +512,16 @@ class Inbox:
             raise ValueError("Invalid ingest job ID") from error
         async with await self.store.connect() as conn:
             cur = await conn.execute(
-                """UPDATE inbox_jobs SET status='queued', approved=false, error=NULL
-                   WHERE id=%s AND status='failed' RETURNING id""",
+                """UPDATE inbox_jobs SET status='queued',
+                   approved=(name ~ '^\\.mobile-[0-9a-f]{32}-'), error=NULL
+                   WHERE id=%s AND status='failed' RETURNING approved""",
                 (job_id,),
             )
-            found = bool(await cur.fetchone())
-            return {"found": found, "approval_required": found}
+            result = await cur.fetchone()
+            return {
+                "found": bool(result),
+                "approval_required": bool(result and not result["approved"]),
+            }
 
     async def process_next(self, running=lambda: True, on_start=None):
         if await self.state() != "running":
@@ -665,15 +740,37 @@ class Inbox:
                 return
             if kind == "text" and original_digest != digest:
                 raise ValueError("Text file changed during import")
-            await conn.execute(
-                """INSERT INTO items (id,kind,name,content,sha256,size_bytes,classification,archived_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,'unknown',now())""",
-                (item_id, kind, path.name, content, digest, size),
+            cursor = await conn.execute(
+                "SELECT sha256 FROM mobile_job_files WHERE job_id=%s AND ordinal=%s",
+                (job["id"], ordinal),
             )
-            if kind == "file":
-                item_id = await self.store._deduplicate_file(
-                    conn, item_id, count_ingest=True
+            mobile = await cursor.fetchone()
+            existing = None
+            if mobile:
+                if mobile["sha256"] != digest:
+                    raise ValueError("Mobile archive member changed")
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (digest,)
                 )
+                cursor = await conn.execute(
+                    """SELECT id FROM items WHERE kind='file' AND sha256=%s
+                       AND archived_at IS NOT NULL ORDER BY created_at,id LIMIT 1""",
+                    (digest,),
+                )
+                existing = await cursor.fetchone()
+            if existing:
+                item_id = existing["id"]
+            else:
+                await conn.execute(
+                    """INSERT INTO items (id,kind,name,content,sha256,size_bytes,classification,archived_at)
+                       VALUES (%s,%s,%s,%s,%s,%s,'unknown',now())""",
+                    (item_id, kind, path.name, content, digest, size),
+                )
+                if kind == "file":
+                    item_id = await self.store._deduplicate_file(
+                        conn, item_id, count_ingest=True
+                    )
+            if kind == "file":
                 await self._apply_mobile_contributors(conn, digest, item_id)
             contributor = contributor_name(job["contributor"])
             await conn.execute(

@@ -19,14 +19,17 @@ Restart to initialize the private Unix-socket PostgreSQL cluster.
 
 Submit with `/canalave text`, `/canalave file`, or `/canalave url`.
 Use `/canalave search`, `/library`, and `/ingest` for search, review, and ingest controls.
-Inbox files require approval before import.
+Files placed directly in the inbox require approval before import.
 
 The Android client can submit photos through the private HTTPS portal. Mobile
 uploads use the same portal authentication and network restrictions, preserve
-the supplied contributor, and remain in the inbox until approved. A matching
+the supplied contributor, and are queued without inbox approval. A matching
 archived or pending photo gains the contributor without another upload or
-duplicate count. Configure any reverse proxy to accept request bodies up to
-100 MiB and allow upload time. The app can also submit a URL using the same
+duplicate count. Mobile archives can contain up to 2 GiB of photos and are
+accepted even while ingest is paused or stopped; processing resumes when ingest
+runs. Configure the reverse proxy's `/canalave/mobile/upload` location with
+`client_max_body_size 2g`, `proxy_request_buffering off`, and
+`proxy_read_timeout 300s`. The app can also submit a URL using the same
 ingest queue as `/canalave url`; unsupported URLs are recorded for later rather
 than automatically captured.
 
