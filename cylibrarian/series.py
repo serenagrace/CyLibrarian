@@ -21,6 +21,22 @@ CREATE TABLE IF NOT EXISTS series_collection_overrides (
     included boolean NOT NULL,
     PRIMARY KEY (series_id, collection_id)
 );
+CREATE OR REPLACE FUNCTION canalave_series_deletion_requeue() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO deletion_checks (item_id)
+    SELECT i.id FROM items i JOIN analysis_jobs a ON a.item_id=i.id
+    WHERE i.id=OLD.item_id AND i.kind='file' AND i.archived_at IS NOT NULL
+      AND i.trashed_at IS NULL AND a.status='complete'
+    ON CONFLICT (item_id) DO UPDATE SET status='queued',reason='',model='',
+        error=NULL,next_attempt_at=now(),updated_at=now()
+    WHERE deletion_checks.status <> 'kept';
+    RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS canalave_series_deletion_requeue_trigger ON series_members;
+CREATE TRIGGER canalave_series_deletion_requeue_trigger
+    AFTER DELETE ON series_members FOR EACH ROW
+    EXECUTE FUNCTION canalave_series_deletion_requeue();
 CREATE OR REPLACE FUNCTION canalave_series_item_tag() RETURNS trigger AS $$
 BEGIN
     PERFORM i.id FROM items i JOIN series_members sm ON sm.series_id=i.id

@@ -244,14 +244,42 @@ def test_story_submission_persists_pages_metadata_and_tags(daemon, monkeypatch):
                     collection["id"], job["item_id"], True, True, item_kind="text"
                 )
             )["found"]
-            assert (await daemon.store.portal_collections(include_nsfw=True))[
-                "collections"
-            ] == []
+            assert all(
+                entry["system_role"] in {"archive", "favorites"}
+                for entry in (await daemon.store.portal_collections(include_nsfw=True))[
+                    "collections"
+                ]
+            )
             assert (
                 await daemon.store.portal_collections(
                     include_nsfw=True, item_kind="text"
                 )
             )["collections"][0]["item_count"] == 1
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_android_url_story_keeps_source_and_processes(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.store.Client", Source)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            job = await daemon.submit(
+                "url", BASE, BASE, False, {"source": "android"}, "Tester", "android"
+            )
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT kind, reference FROM sources WHERE item_id=%s",
+                    (job["item_id"],),
+                )
+                source = await cursor.fetchone()
+                assert source["kind"] == "android"
+                assert source["reference"] == BASE
+            await daemon.store.process_next()
+            assert (await daemon.job_status(job["job_id"]))["status"] == "complete"
         finally:
             await daemon.shutdown()
 

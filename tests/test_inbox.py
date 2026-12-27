@@ -575,7 +575,9 @@ def test_inbox_json_stays_internal_while_sidecars_wait_for_media(daemon, monkeyp
                 digest = item["sha256"]
                 assert (daemon.root / "blobs" / digest[:2] / digest).is_file()
             item_id = str(internal[0]["id"])
-            await daemon.store.portal_collection_create("Synthetic")
+            collection = (await daemon.store.portal_collection_create("Synthetic"))[
+                "id"
+            ]
             assert await daemon.store.portal_list() == {
                 "items": [],
                 "more": False,
@@ -587,9 +589,16 @@ def test_inbox_json_stays_internal_while_sidecars_wait_for_media(daemon, monkeyp
             assert (await daemon.store.review_item(item_id)) == {"found": False}
             assert (await daemon.store.review_queue())["items"] == []
             assert (await daemon.store.portal_tags())["tags"] == []
-            assert (await daemon.store.portal_collections())["collections"][0][
-                "item_count"
-            ] == 0
+            assert (
+                next(
+                    entry
+                    for entry in (await daemon.store.portal_collections())[
+                        "collections"
+                    ]
+                    if entry["id"] == collection
+                )["item_count"]
+                == 0
+            )
 
             archive(folder / "media.tgz", [("album/photo.jpg", b"synthetic-image")])
             await discover(daemon.inbox)
@@ -821,9 +830,15 @@ def test_legacy_duplicates_merge_sources_metadata_and_review_state(daemon, monke
             assert not (await daemon.store.portal_item(str(duplicate), True))["found"]
             detail = await daemon.store.portal_item(original, True)
             assert detail["classification"] == "nsfw" and "keep" not in detail["tags"]
-            assert (await daemon.store.portal_collections(include_nsfw=True))[
+            collections = (await daemon.store.portal_collections(include_nsfw=True))[
                 "collections"
-            ][0]["item_count"] == 1
+            ]
+            assert (
+                next(entry for entry in collections if entry["id"] == collection)[
+                    "item_count"
+                ]
+                == 1
+            )
             assert [
                 item["id"]
                 for item in (await daemon.search("retained duplicate", True))["items"]

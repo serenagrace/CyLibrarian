@@ -71,6 +71,189 @@ def test_review_does_not_display_legacy_numeric_scores():
     asyncio.run(run())
 
 
+def test_suggested_deletion_backfill_and_decisions(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = []
+            analyzer = SimpleNamespace(
+                analyze=AsyncMock(return_value=("test", {"tags": [], "safety": "safe"}))
+            )
+            for index, color in enumerate(("red", "green", "blue", "yellow")):
+                data = io.BytesIO()
+                Image.new("RGB", (20, 10), color).save(data, format="PNG")
+                stage = await daemon.prepare_upload()
+                with open(stage["path"], "wb") as file:
+                    file.write(data.getvalue())
+                item = await daemon.submit(
+                    "file", stage["token"], f"{index}.png", False, {}
+                )
+                await daemon.store.process_next()
+                await daemon.store.analyze_next(analyzer)
+                ids.append(item["item_id"])
+            async with await daemon.store.connect() as conn:
+                await conn.execute("DELETE FROM deletion_checks")
+            await daemon.store.initialize()
+            check = SimpleNamespace(
+                deletion_candidate=AsyncMock(
+                    return_value=("model", {"suggest": True, "reason": "Screenshot"})
+                )
+            )
+            for _ in ids:
+                assert await daemon.store.deletion_check_next(check)
+            assert not await daemon.store.deletion_check_next(check)
+            assert check.deletion_candidate.await_count == 4
+            listing = await daemon.store.deletion_list()
+            assert {row["id"] for row in listing["items"]} == set(ids)
+            assert (
+                await daemon.store.portal_list(
+                    item_kind="media", deletion_suggested=True
+                )
+            )["total"] == 4
+            collection = await daemon.store.portal_collection_create("Test")
+            assert (
+                await daemon.store.portal_collection_change(
+                    collection["id"], ids[2], True
+                )
+            )["found"]
+            for item_id, decision in zip(ids, ("keep", "archive", "delete")):
+                assert (await daemon.store.deletion_decide(item_id, decision))["found"]
+                assert not (await daemon.store.deletion_decide(item_id, decision))[
+                    "found"
+                ]
+            await daemon.store.initialize()
+            assert [
+                row["id"] for row in (await daemon.store.deletion_list())["items"]
+            ] == ids[3:]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT item_id,status FROM deletion_checks WHERE item_id=ANY(%s::uuid[])",
+                    (ids,),
+                )
+                states = {
+                    str(row["item_id"]): row["status"]
+                    for row in await cursor.fetchall()
+                }
+            assert [states[item_id] for item_id in ids] == [
+                "kept",
+                "archived",
+                "deleted",
+                "suggested",
+            ]
+            assert (await daemon.store.portal_list(item_kind="media"))["total"] == 2
+            assert (await daemon.store.trash_restore(ids[2]))["found"]
+            restored = await daemon.store.portal_collections(item_id=ids[2])
+            assert next(
+                entry
+                for entry in restored["collections"]
+                if entry["id"] == collection["id"]
+            )["contains_item"]
+            assert not (await daemon.store.deletion_decide(ids[2], "keep"))["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_suggested_deletions_exclude_series_and_requeue_removed_pages(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = []
+            analyzer = SimpleNamespace(
+                analyze=AsyncMock(return_value=("test", {"tags": [], "safety": "safe"}))
+            )
+            for index, color in enumerate(("red", "green", "blue", "yellow", "purple")):
+                data = io.BytesIO()
+                Image.new("RGB", (20, 10), color).save(data, format="PNG")
+                stage = await daemon.prepare_upload()
+                with open(stage["path"], "wb") as file:
+                    file.write(data.getvalue())
+                item = await daemon.submit(
+                    "file", stage["token"], f"{index}.png", False, {}
+                )
+                await daemon.store.process_next()
+                await daemon.store.analyze_next(analyzer)
+                ids.append(item["item_id"])
+            checker = SimpleNamespace(
+                deletion_candidate=AsyncMock(
+                    return_value=("model", {"suggest": True, "reason": "Screenshot"})
+                )
+            )
+            for _ in ids:
+                assert await daemon.store.deletion_check_next(checker)
+            assert (await daemon.store.deletion_decide(ids[0], "keep"))["found"]
+            series = daemon.store.series
+            parent = (await series.create(ids[0]))["series_id"]
+            for item_id in ids[1:]:
+                assert (await series.add(parent, item_id))["found"]
+
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE deletion_checks SET status='queued' WHERE item_id=%s",
+                    (ids[2],),
+                )
+                await conn.execute(
+                    "UPDATE deletion_checks SET status='clear' WHERE item_id=%s",
+                    (ids[3],),
+                )
+                await conn.execute(
+                    "DELETE FROM deletion_checks WHERE item_id=%s", (ids[4],)
+                )
+            await daemon.store.initialize()
+            assert not (await daemon.store.deletion_list())["items"]
+            assert (await daemon.store.portal_list(deletion_suggested=True))[
+                "total"
+            ] == 0
+            assert not await daemon.store.deletion_check_next(checker)
+            assert not await daemon._has_deletion_work()
+            assert not (await daemon.store.deletion_decide(ids[1], "delete"))["found"]
+
+            assert (await series.remove(parent, ids[1]))["found"]
+            assert await daemon._has_deletion_work()
+            assert await daemon.store.deletion_check_next(checker)
+            assert [
+                entry["id"] for entry in (await daemon.store.deletion_list())["items"]
+            ] == [ids[1]]
+            assert (await series.remove(parent, ids[0]))["found"]
+            assert (await series.dissolve(parent, confirmed=True))["found"]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT item_id,status FROM deletion_checks WHERE item_id=ANY(%s::uuid[])",
+                    (ids,),
+                )
+                states = {
+                    str(row["item_id"]): row["status"]
+                    for row in await cursor.fetchall()
+                }
+            assert [states[item_id] for item_id in ids] == [
+                "kept",
+                "suggested",
+                "queued",
+                "queued",
+                "queued",
+            ]
+            parent = (await series.create(ids[2]))["series_id"]
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "SELECT id FROM items WHERE id=%s FOR UPDATE", (ids[1],)
+                )
+                await conn.execute(
+                    "INSERT INTO series_members (series_id,item_id,position) VALUES (%s,%s,1)",
+                    (parent, ids[1]),
+                )
+                decision = asyncio.create_task(
+                    daemon.store.deletion_decide(ids[1], "delete")
+                )
+                await asyncio.sleep(0.1)
+                assert not decision.done()
+            assert not (await asyncio.wait_for(decision, 5))["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_face_naming_through_real_host_ipc(cynthia_host, cynthia_ipc, legacy):
     daemon = LibrarianDaemon.__new__(LibrarianDaemon)

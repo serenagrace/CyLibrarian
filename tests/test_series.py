@@ -108,7 +108,11 @@ def test_series_inherits_collection_without_changing_original_membership(daemon)
             listing = await daemon.store.portal_list(collection_id=collection)
             assert [item["id"] for item in listing["items"]] == [parent]
             collections = await daemon.store.portal_collections(item_id=parent)
-            assert collections["collections"][0]["contains_item"]
+            assert next(
+                entry
+                for entry in collections["collections"]
+                if entry["id"] == collection
+            )["contains_item"]
             await daemon.store.portal_collection_change(collection, parent, False)
             assert not (await daemon.store.portal_list(collection_id=collection))[
                 "items"
@@ -588,7 +592,11 @@ def test_mixed_series_preserves_both_libraries_and_collections(daemon, first_kin
                 collections = await daemon.store.portal_collections(
                     item_id=parent, item_kind=kind
                 )
-                assert collections["collections"][0]["contains_item"]
+                assert next(
+                    entry
+                    for entry in collections["collections"]
+                    if entry["id"] == collection
+                )["contains_item"]
             direct_collection = (
                 await daemon.store.portal_collection_create("Series only", "text")
             )["id"]

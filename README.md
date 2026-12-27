@@ -26,7 +26,20 @@ uploads use the same portal authentication and network restrictions, preserve
 the supplied contributor, and remain in the inbox until approved. A matching
 archived or pending photo gains the contributor without another upload or
 duplicate count. Configure any reverse proxy to accept request bodies up to
-100 MiB and allow upload time.
+100 MiB and allow upload time. The app can also submit a URL using the same
+ingest queue as `/canalave url`; unsupported URLs are recorded for later rather
+than automatically captured.
+
+To support verified Android CA downloads, set `canalave.portal_ca_certificate`
+to the absolute path of the **public PEM CA certificate** used for the private
+portal. Never point it at a private key. The private portal exposes the
+certificate at `/canalave/bootstrap/ca-certificate`, protected by its existing
+proxy and network checks. `/api/canalave-ca-fingerprint` exposes only its SHA-256
+fingerprint; publish that route through independently trusted public HTTPS.
+Configure both routes before using the app's certificate download. The app
+verifies the fingerprint, but Android still requires the user to install the CA.
+During rotation, publish the app supporting this flow first; then coordinate the
+private certificate, fingerprint, and TLS switch. A mismatch fails closed.
 
 ## FAQ
 
@@ -47,10 +60,12 @@ can share analysis work.
 **How do I manage faces?** The portal's Faces page filters existing records by
 person and assignment status. You can reassign or remove a face, or rename a
 person across the archive. Removing a face does not delete its photo; later
-reanalysis may detect it again. The NSFW-only switch is in the header. It starts
-off at each login and changes only when toggled, not from links or browser history.
-The top-right Menu contains NSFW, Ingest, and Log out controls. Texts show only
-Browse and Trash navigation. Media selection supports photos and videos.
+reanalysis may detect it again. The Include NSFW switch is in Settings and at the
+bottom of the sidebar. It starts off at each login and changes only when toggled,
+not from links or browser history. The top-right Menu also contains Ingest and
+Log out. Appearance and accent colors are separate settings; the system accent
+depends on what the browser exposes. Texts show only Browse and Trash navigation.
+Media selection supports photos and videos.
 Ingest progress updates do not reload the current browse page; search or navigate
 to refresh the listing.
 
@@ -74,6 +89,24 @@ Mixed series appear in both library tabs while their members stay hidden.
 Completing it locks page editing until it is reopened. Dissolving it
 restores individual items and their original tags and collections. After a
 series is created, older plugin versions cannot open the archive safely.
+
+**What are Archive and Favorites?** Both are protected media collections.
+Archived media is hidden from the normal browse view but remains available in
+Archive and other collections. The star adds or removes an item from Favorites.
+
+**How do suggested deletions work?** The local image model checks newly analyzed
+media and backfills previously analyzed media. Suggestions remain in Browse
+until reviewed. Keep prevents another suggestion; Archive hides the item from
+ordinary browse, and Delete moves it to Trash. A trashed item's ordinary
+collection membership is preserved if it is restored. Series members are exempt;
+when removed from or released by dissolving a series, previously analyzed media
+becomes eligible for checking again unless it was marked Keep.
+
+**Can I roll back version 2.2?** Take a PostgreSQL-aware database backup and a
+matching blob backup before upgrading. Older versions do not enforce the new
+Archive and Favorites protections or the deletion-review state; do not point an
+older version at an upgraded archive. Restore the matching pre-upgrade backups
+if rolling back.
 
 **Are classifications reliable?** Tags, face matches, and NSFW labels are
 suggestions. Unclassified items remain visible and may contain explicit material.
