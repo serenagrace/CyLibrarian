@@ -22,6 +22,8 @@ from .recovery_notice import (
 )
 from .review import FaceReviewView, ReviewView, face_message, review_message
 
+RECOVERY_NOTICE_TIMEOUT = 20
+
 
 async def request(interaction, operation, **arguments):
     try:
@@ -124,10 +126,13 @@ class LibrarianCog(commands.Cog):
                 )
 
     async def clear_recovery_notices(self, bot, before):
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(RECOVERY_NOTICE_TIMEOUT) as deadline:
             owner = await bot.fetch_user(int(bot.owner))
             channel = await owner.create_dm()
             async for message in channel.history(limit=None, before=before):
+                deadline.reschedule(
+                    asyncio.get_running_loop().time() + RECOVERY_NOTICE_TIMEOUT
+                )
                 if message.author.id != bot.user.id:
                     continue
                 for embed in message.embeds:
