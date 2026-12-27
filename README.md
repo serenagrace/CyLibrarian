@@ -57,9 +57,12 @@ Follow the [private HTTPS portal guide](https://serenegrace.io/docs/cynthia/plug
 never expose it publicly. An optional [desktop worker](https://serenegrace.io/docs/cynthia/plugins/cylibrarian-worker/)
 can share analysis work.
 
-**How do I manage faces?** The portal's Faces page filters existing records by
-person and assignment status. You can reassign or remove a face, or rename a
-person across the archive. Removing a face does not delete its photo; later
+**How do I manage faces?** The portal's Faces page groups similar detected faces,
+including unnamed people, and filters by person and assignment status. Naming
+an unnamed group names its member faces. Merge groups when they represent the
+same person; both groups' fingerprints can then match future photos. Historical
+pending faces are reconsidered in the background. You can reassign or remove a
+face, or rename a person across the archive. Removing a face does not delete its photo; later
 reanalysis may detect it again. The Include NSFW switch is in Settings and at the
 bottom of the sidebar. It starts off at each login and changes only when toggled,
 not from links or browser history. The top-right Menu also contains Ingest and
@@ -102,11 +105,11 @@ collection membership is preserved if it is restored. Series members are exempt;
 when removed from or released by dissolving a series, previously analyzed media
 becomes eligible for checking again unless it was marked Keep.
 
-**Can I roll back version 2.2?** Take a PostgreSQL-aware database backup and a
+**Can I roll back version 2.3?** Take a PostgreSQL-aware database backup and a
 matching blob backup before upgrading. Older versions do not enforce the new
-Archive and Favorites protections or the deletion-review state; do not point an
-older version at an upgraded archive. Restore the matching pre-upgrade backups
-if rolling back.
+Archive and Favorites protections or the deletion-review state, and cannot
+safely handle unnamed face groups. Do not point an older version at an upgraded
+archive. Restore the matching pre-upgrade backups if rolling back.
 
 **Are classifications reliable?** Tags, face matches, and NSFW labels are
 suggestions. Unclassified items remain visible and may contain explicit material.

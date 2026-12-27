@@ -517,7 +517,7 @@ CREATE TABLE IF NOT EXISTS analysis_metrics (
 );
 CREATE TABLE IF NOT EXISTS people (
     id uuid PRIMARY KEY,
-    name text NOT NULL,
+    name text,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS people_name_idx ON people (lower(name));
@@ -535,6 +535,7 @@ CREATE TABLE IF NOT EXISTS faces (
     UNIQUE (item_id, ordinal)
 );
 CREATE INDEX IF NOT EXISTS faces_status_idx ON faces (status, created_at);
+CREATE INDEX IF NOT EXISTS faces_person_idx ON faces (person_id, created_at, id);
 CREATE TABLE IF NOT EXISTS image_fingerprints (
     item_id uuid PRIMARY KEY REFERENCES items(id),
     dhash text NOT NULL CHECK (length(dhash)=64)
@@ -586,6 +587,7 @@ class Store:
             if version is not None and version not in (1, 2):
                 raise RuntimeError("Unsupported Canalave schema version")
             await conn.execute(SCHEMA)
+            await conn.execute("ALTER TABLE people ALTER COLUMN name DROP NOT NULL")
             for role, name in (("archive", "Archive"), ("favorites", "Favorites")):
                 await conn.execute(
                     """INSERT INTO collections (id,name,kind,system_role)

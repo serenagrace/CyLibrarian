@@ -447,6 +447,8 @@ class LibrarianDaemon(ServiceDaemon):
             "face_assign": self.face_assign,
             "face_add": self.face_add,
             "face_gallery": self.faces.gallery,
+            "face_groups": self.faces.groups,
+            "face_merge": self.faces.merge_people,
             "face_rename": self.faces.rename_person,
             "face_remove": self.faces.remove,
             "similar": self.similar,
@@ -1125,8 +1127,10 @@ class LibrarianDaemon(ServiceDaemon):
         while self.ns.run:
             try:
                 indexed = False
+                matched = False
                 if await self.inbox.state() == "running":
                     indexed = await self.store.backfill_capture_date(offset)
+                    matched = await self.faces.reconcile_batch()
                     if not indexed:
                         offset = 0
             except Exception:
@@ -1134,7 +1138,7 @@ class LibrarianDaemon(ServiceDaemon):
                 offset += 1
                 await asyncio.sleep(5)
             else:
-                await asyncio.sleep(1 if indexed else 60)
+                await asyncio.sleep(1 if indexed or matched else 60)
 
     async def _ingest_loop(self):
         reported_conflicts = 0
