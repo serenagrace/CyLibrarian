@@ -735,9 +735,15 @@ def create_router(context):
         "item-trash": ("review_trash", ("item_id", "include_nsfw")),
         "pending-images": ("pending_images", ("offset", "include_nsfw", "nsfw_only")),
         "pending-trash": ("pending_trash", ("item_ids", "include_nsfw", "nsfw_only")),
-        "trash": ("trash_list", ("include_nsfw", "query", "offset", "item_kind")),
+        "trash": (
+            "trash_list",
+            ("include_nsfw", "query", "offset", "item_kind", "nsfw_only"),
+        ),
         "trash-restore": ("trash_restore", ("item_id", "include_nsfw")),
-        "trash-queue-purge": ("trash_queue_purge", ("confirmed", "include_nsfw")),
+        "trash-queue-purge": (
+            "trash_queue_purge",
+            ("confirmed", "include_nsfw", "nsfw_only"),
+        ),
         "trash-purge-status": ("trash_purge_status", ()),
         "trash-empty": (
             "trash_empty",
@@ -771,7 +777,7 @@ def create_router(context):
             ("person_id", "person_name", "include_nsfw"),
         ),
         "face-remove": ("face_remove", ("face_id", "include_nsfw")),
-        "similar": ("similar", ("item_id", "include_nsfw")),
+        "similar": ("similar", ("item_id", "include_nsfw", "nsfw_only")),
     }
 
     def route_for(operation, keys):

@@ -828,6 +828,47 @@ def test_trash_queue_search_and_recovery(daemon, monkeypatch):
     asyncio.run(run())
 
 
+def test_nsfw_only_trash_and_purge_leave_other_items_untouched(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            safe, nsfw = uuid.uuid4(), uuid.uuid4()
+            async with await daemon.store.connect() as conn:
+                for item_id, classification in ((safe, "unknown"), (nsfw, "nsfw")):
+                    await conn.execute(
+                        """INSERT INTO items (id,kind,name,classification,trashed_at)
+                           VALUES (%s,'text','item',%s,now())""",
+                        (item_id, classification),
+                    )
+            assert {
+                item["id"] for item in (await daemon.store.trash_list(True))["items"]
+            } == {
+                str(safe),
+                str(nsfw),
+            }
+            assert [
+                item["id"]
+                for item in (await daemon.store.trash_list(True, nsfw_only=True))[
+                    "items"
+                ]
+            ] == [str(nsfw)]
+            with pytest.raises(ValueError):
+                await daemon.store.trash_list(nsfw_only=True)
+            with pytest.raises(ValueError):
+                await daemon.store.trash_queue_purge(True, nsfw_only=True)
+            assert (await daemon.store.trash_queue_purge(True, True, nsfw_only=True))[
+                "queued"
+            ] == 1
+            assert await daemon.store.trash_purge_next()
+            assert {
+                item["id"] for item in (await daemon.store.trash_list(True))["items"]
+            } == {str(safe)}
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_trash_purge_resumes_after_daemon_restart(daemon):
     async def run():
         daemon.ns = SimpleNamespace(run=True)
@@ -3463,7 +3504,7 @@ def test_real_cyapi_and_nginx_https_proxy(tmp_path, monkeypatch, bypass):
                                 if any(
                                     op == "face_groups"
                                     and args.get("include_nsfw") is True
-                                    and args.get("nsfw_only") is False
+                                    and args.get("nsfw_only") is True
                                     for op, args in calls
                                 ):
                                     break

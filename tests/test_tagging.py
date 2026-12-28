@@ -914,12 +914,14 @@ def test_similar_suggestions_use_capture_time_and_nsfw_filter(daemon):
                     ("burst", False),
                     ("different", False),
                     ("hidden", True),
+                    ("hidden sibling", True),
                 )
             ]
             hashes = [
                 "0" * 64,
                 "11111" + "0" * 59,
                 "111111111" + "0" * 55,
+                "0" * 64,
                 "0" * 64,
             ]
             async with await daemon.store.connect() as conn:
@@ -943,8 +945,14 @@ def test_similar_suggestions_use_capture_time_and_nsfw_filter(daemon):
             assert {row["id"] for row in visible["items"]} == {
                 items[1]["item_id"],
                 items[3]["item_id"],
+                items[4]["item_id"],
             }
             assert not (await daemon.similar(items[3]["item_id"]))["found"]
+            only = await daemon.similar(items[3]["item_id"], True, True)
+            assert [row["id"] for row in only["items"]] == [items[4]["item_id"]]
+            assert not (await daemon.similar(items[0]["item_id"], True, True))["found"]
+            with pytest.raises(ValueError):
+                await daemon.similar(items[3]["item_id"], nsfw_only=True)
         finally:
             await daemon.shutdown()
 

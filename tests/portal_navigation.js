@@ -154,7 +154,9 @@ vm.runInContext(`
   assert.equal(calls[5].body.tag, "");
   assert.equal(calls[5].body.offset, 30);
   assert.equal(calls[5].body.include_nsfw, true);
-  assert.equal(calls[5].body.nsfw_only, false);
+  assert.equal(calls[5].body.nsfw_only, true);
+  assert.equal(calls[3].body.nsfw_only, true);
+  assert.equal(calls[4].body.nsfw_only, true);
   calls[5].resolve({total: 60, more: false, items: [
     {id: "video", name: "clip.mp4", kind: "file", archived_at: true},
     {id: "photo", name: "photo.jpg", kind: "file", archived_at: true},
@@ -165,7 +167,7 @@ vm.runInContext(`
   calls[3].resolve({collections: []});
   calls[4].resolve({contributors: ["Serena"]});
   await tick();
-  const rendered = $("results").children;
+  let rendered = $("results").children;
   calls[0].resolve({collections: []});
   calls[1].resolve({contributors: []});
   calls[2].resolve({total: 1, items: []});
@@ -216,6 +218,57 @@ vm.runInContext(`
   assert.equal(mutations[2].body.item_id, "video");
   assert.equal(browseSelected.size, 0);
   browse = savedBrowse;
+
+  const filters = [];
+  api = async (path, body = {}) => {
+    filters.push({path, body});
+    if (path === "tags") return {tags: [], more: false};
+    if (path === "contributors") return {contributors: []};
+    if (path === "face-groups") return {faces: [], more: false};
+    if (path === "trash") return {items: [], more: false};
+    if (path === "trash-purge-status") return {pending: 0, pending_blobs: 0};
+    if (path === "pending-images") return {items: [], more: false};
+    if (path === "collections") return {collections: [
+      {id: "empty", name: "Empty", item_count: 0},
+      {id: "matching", name: "Matching", item_count: 2}
+    ]};
+    if (path === "browse") return {items: [], total: 0, more: false};
+    throw new Error("Unexpected request: " + path);
+  };
+  await loadTags();
+  await loadContributors();
+  await loadFaceGallery();
+  await loadTrash();
+  await loadPending();
+  for (const path of ["tags", "contributors", "face-groups", "trash"])
+    assert.equal(filters.find(call => call.path === path).body.nsfw_only, true, path);
+  assert.equal(filters.find(call => call.path === "pending-images").body.nsfw_only, false,
+    "review remains inclusive");
+  const filtersApi = api;
+  let resolveTags;
+  api = () => new Promise(resolve => { resolveTags = resolve; });
+  const staleTags = loadTags();
+  $("nsfw").checked = false;
+  $("tag-list").replaceChildren();
+  resolveTags({tags: [{name: "stale"}], more: false});
+  await staleTags;
+  assert.equal($("tag-list").children.length, 0, "old mode results must not reappear");
+  api = filtersApi;
+  panel("trash");
+  $("nsfw").checked = false;
+  await $("nsfw").listeners.change();
+  assert.equal($("trash").hidden, false, "mode change preserves Trash");
+  assert.equal(filters.filter(call => call.path === "trash").at(-1).body.nsfw_only, false);
+  panel("collection-page");
+  $("nsfw").checked = true;
+  await $("nsfw").listeners.change();
+  assert.equal($("collection-page").hidden, false, "mode change preserves Collections");
+  assert.equal(filters.filter(call => call.path === "collections").at(-1).body.nsfw_only, true);
+  assert.equal($("collection-list").children.length, 1, "empty collections are not results");
+  assert.equal($("collection-list").children[0].children[0].textContent, "Matching (2)");
+  assert.equal($("browse-collection").children.length, 3, "empty destinations remain available");
+  rendered = $("results").children;
+  offset = 30;
 
   let reloads = 0;
   browse = async () => { reloads++; return true; };
