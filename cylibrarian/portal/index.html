@@ -54,9 +54,9 @@
           <button data-side="ingest"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6M10 22h4M8 14c-1.3-1.1-2-2.7-2-4a6 6 0 1 1 12 0c0 1.3-.7 2.9-2 4-.7.6-1 1.2-1 2H9c0-.8-.3-1.4-1-2z"/></svg>Ingest</button>
           <button data-side="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2h4l.5 2.3a8 8 0 0 1 1.8.8l2-1.2 2.8 2.8-1.2 2a8 8 0 0 1 .8 1.8L23 11v3l-2.3.5a8 8 0 0 1-.8 1.8l1.2 2-2.8 2.8-2-1.2a8 8 0 0 1-1.8.8L14 23h-4l-.5-2.3a8 8 0 0 1-1.8-.8l-2 1.2-2.8-2.8 1.2-2a8 8 0 0 1-.8-1.8L1 14v-3l2.3-.5a8 8 0 0 1 .8-1.8l-1.2-2 2.8-2.8 2 1.2a8 8 0 0 1 1.8-.8z"/><circle cx="12" cy="12.5" r="3"/></svg>Settings</button>
           <button id="logout" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6M14 8l4 4-4 4M8 12h10"/></svg>Log out</button>
-          <label id="nsfw-control" class="nsfw-control" title="Include items marked NSFW" hidden>
+          <label id="nsfw-control" class="nsfw-control" title="Show only items marked NSFW" hidden>
             <span>NSFW</span>
-            <input id="nsfw" type="checkbox" role="switch" aria-label="Include NSFW items" autocomplete="off">
+            <input id="nsfw" type="checkbox" role="switch" aria-label="NSFW-only mode" autocomplete="off">
             <span class="switch-track" aria-hidden="true"></span>
           </label>
         </div>
@@ -127,7 +127,7 @@
       </section>
       <section id="settings-page" hidden><h2>Settings</h2>
         <p>Images may contain explicit content, even after classification.</p>
-        <label><input id="settings-nsfw" type="checkbox"> Include NSFW items</label>
+        <label><input id="settings-nsfw" type="checkbox"> NSFW-only mode</label>
         <p>Use the menu at the top right to sign out.</p>
         <label>Appearance <select id="appearance"><option value="system">Match system</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
         <label>Accent colors <select id="accent-colors"><option value="canalave">Canalave</option><option value="system">System</option></select></label>

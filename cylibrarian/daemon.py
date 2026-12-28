@@ -813,8 +813,8 @@ class LibrarianDaemon(ServiceDaemon):
     async def face_add(self, item_id, box, include_nsfw=False):
         return await self.faces.add(item_id, box, include_nsfw)
 
-    async def similar(self, item_id, include_nsfw=False):
-        return await self.store.similar(item_id, include_nsfw)
+    async def similar(self, item_id, include_nsfw=False, nsfw_only=False):
+        return await self.store.similar(item_id, include_nsfw, nsfw_only)
 
     async def portal_list(
         self,

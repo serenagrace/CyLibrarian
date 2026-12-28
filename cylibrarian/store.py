@@ -924,9 +924,13 @@ class Store:
             )
             return {"found": await cursor.fetchone() is not None}
 
-    async def trash_list(self, include_nsfw=False, query="", offset=0, item_kind="all"):
+    async def trash_list(
+        self, include_nsfw=False, query="", offset=0, item_kind="all", nsfw_only=False
+    ):
         if (
             type(include_nsfw) is not bool
+            or type(nsfw_only) is not bool
+            or (nsfw_only and not include_nsfw)
             or not isinstance(query, str)
             or len(query) > 200
             or type(offset) is not int
@@ -940,6 +944,7 @@ class Store:
                 f"""SELECT i.id,i.name,i.kind,i.archived_at FROM items i
                    WHERE i.trashed_at IS NOT NULL
                    AND (i.classification!='nsfw' OR %s)
+                   AND (NOT %s OR i.classification='nsfw')
                    AND (%s='all' OR (%s='text' AND i.kind='text')
                         OR (%s='media' AND i.kind!='text'))
                    AND (%s = '' OR {SEARCH_MATCH})
@@ -948,6 +953,7 @@ class Store:
                    ORDER BY i.trashed_at DESC,i.id DESC LIMIT 31 OFFSET %s""",
                 (
                     include_nsfw,
+                    nsfw_only,
                     item_kind,
                     item_kind,
                     item_kind,
@@ -972,18 +978,26 @@ class Store:
                 "more": len(rows) > 30,
             }
 
-    async def trash_queue_purge(self, confirmed=False, include_nsfw=False):
-        if confirmed is not True or type(include_nsfw) is not bool:
+    async def trash_queue_purge(
+        self, confirmed=False, include_nsfw=False, nsfw_only=False
+    ):
+        if (
+            confirmed is not True
+            or type(include_nsfw) is not bool
+            or type(nsfw_only) is not bool
+            or (nsfw_only and not include_nsfw)
+        ):
             raise ValueError("Confirm permanent trash deletion")
         async with await self.connect() as conn:
             cursor = await conn.execute(
                 """INSERT INTO trash_purge_items (item_id,trashed_at,include_nsfw)
                    SELECT id,trashed_at,%s FROM items
                    WHERE trashed_at IS NOT NULL AND (classification!='nsfw' OR %s)
+                     AND (NOT %s OR classification='nsfw')
                    ON CONFLICT (item_id) DO UPDATE SET trashed_at=excluded.trashed_at,
                        include_nsfw=excluded.include_nsfw,error=NULL,retry_at=NULL
                    RETURNING item_id""",
-                (include_nsfw, include_nsfw),
+                (include_nsfw, include_nsfw, nsfw_only),
             )
             return {"queued": len(await cursor.fetchall())}
 
@@ -4814,12 +4828,16 @@ class Store:
             "archived": bool(item["archived_at"]),
         }
 
-    async def similar(self, item_id, include_nsfw=False):
+    async def similar(self, item_id, include_nsfw=False, nsfw_only=False):
         try:
             item_id = uuid.UUID(item_id)
         except (ValueError, TypeError, AttributeError) as error:
             raise ValueError("Invalid item ID") from error
-        if type(include_nsfw) is not bool:
+        if (
+            type(include_nsfw) is not bool
+            or type(nsfw_only) is not bool
+            or (nsfw_only and not include_nsfw)
+        ):
             raise ValueError("Invalid NSFW option")
         async with await self.connect() as conn:
             cur = await conn.execute(
@@ -4832,8 +4850,9 @@ class Store:
                      (SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id
                       ORDER BY sm.position LIMIT 1), i.id)
                    WHERE i.id=%s AND i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
+                     AND (NOT %s OR i.classification='nsfw')
                      AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)""",
-                (item_id, include_nsfw),
+                (item_id, include_nsfw, nsfw_only),
             )
             target = await cur.fetchone()
             if not target:
@@ -4848,12 +4867,13 @@ class Store:
                    JOIN items display ON display.id=coalesce(sm.series_id,i.id)
                    WHERE display.id != %s AND i.trashed_at IS NULL AND display.trashed_at IS NULL
                      AND (display.classification != 'nsfw' OR %s)
+                     AND (NOT %s OR display.classification='nsfw')
                      AND (substr(f.dhash,1,16)=substr(%s,1,16)
                        OR substr(f.dhash,17,16)=substr(%s,17,16)
                        OR substr(f.dhash,33,16)=substr(%s,33,16)
                        OR substr(f.dhash,49,16)=substr(%s,49,16))
                    LIMIT 1000""",
-                (item_id, include_nsfw, *([target["dhash"]] * 4)),
+                (item_id, include_nsfw, nsfw_only, *([target["dhash"]] * 4)),
             )
             candidates = await cur.fetchall()
 
