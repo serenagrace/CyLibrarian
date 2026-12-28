@@ -155,7 +155,12 @@ def test_tag_variants_aliases_blocks_and_review_conflicts(daemon, tmp_path):
             result = await daemon.review_add_tag(
                 items[0], "racecar, water_fall, grade_d, rain_drops, blocked_tag"
             )
-            assert result == {"found": True, "blocked": ["blocked_tag"]}
+            assert result == {
+                "found": True,
+                "blocked": ["blocked_tag"],
+                "applied_tags": ["grade_d", "race_car", "rain", "waterfall"],
+                "marked_nsfw": False,
+            }
             detail = await daemon.store.portal_item(items[0])
             assert set(detail["tags"]) == {"race_car", "waterfall", "grade_d", "rain"}
             await daemon.store.review_remove_tag(items[0], "water_fall")
@@ -164,7 +169,12 @@ def test_tag_variants_aliases_blocks_and_review_conflicts(daemon, tmp_path):
             assert "waterfall" not in (await daemon.store.portal_item(items[0]))["tags"]
 
             result = await daemon.review_add_tag(items[1], "blue__bird")
-            assert result == {"found": True, "ambiguous": ["blue__bird"]}
+            assert result == {
+                "found": True,
+                "ambiguous": ["blue__bird"],
+                "applied_tags": [],
+                "marked_nsfw": False,
+            }
             review = await daemon.store.review_item(item_id=items[1])
             assert review["tag_conflicts"][0]["candidates"] == ["blue_bird", "bluebird"]
             conflict_id = review["tag_conflicts"][0]["id"]

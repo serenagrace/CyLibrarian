@@ -42,7 +42,9 @@ def test_permanently_deleted_media_stays_suppressed_for_mobile(daemon, monkeypat
             digest = hashlib.sha256(data).hexdigest()
             assert (await queue_mobile(daemon, data, "photo.png"))["queued"]
             await daemon.inbox.process_next()
-            item = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            item = (await daemon.store.portal_list(item_kind="media", query="Mobile"))[
+                "items"
+            ][0]
             assert (await daemon.store.review_trash(item["id"]))["found"]
             assert (await daemon.inbox.mobile_status(digest, "Mobile"))["found"]
             async with await daemon.store.connect() as conn:
@@ -74,7 +76,9 @@ def test_deletion_suppresses_existing_queued_batch_member(daemon, monkeypatch):
             fresh = photo("red")
             assert (await queue_mobile(daemon, deleted, "photo.png"))["queued"]
             await daemon.inbox.process_next()
-            item = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            item = (await daemon.store.portal_list(item_kind="media", query="Mobile"))[
+                "items"
+            ][0]
             batch = io.BytesIO()
             with tarfile.open(fileobj=batch, mode="w:gz") as archive:
                 for name, data in (("deleted.png", deleted), ("fresh.png", fresh)):
@@ -85,7 +89,9 @@ def test_deletion_suppresses_existing_queued_batch_member(daemon, monkeypatch):
             assert (await daemon.store.review_trash(item["id"]))["found"]
             assert (await daemon.store.review_delete(item["id"], True))["found"]
             await daemon.inbox.process_next()
-            items = (await daemon.store.portal_list(item_kind="media"))["items"]
+            items = (await daemon.store.portal_list(item_kind="media", query="Mobile"))[
+                "items"
+            ]
             assert [entry["name"] for entry in items] == ["fresh.png"]
             async with await daemon.store.connect() as conn:
                 cursor = await conn.execute(
@@ -96,7 +102,9 @@ def test_deletion_suppresses_existing_queued_batch_member(daemon, monkeypatch):
                 )
                 assert await cursor.fetchone() == {"status": "stored", "ordinal": 0}
             await daemon.inbox.process_next()
-            assert (await daemon.store.portal_list(item_kind="media"))["total"] == 1
+            assert (await daemon.store.portal_list(item_kind="media", query="Mobile"))[
+                "total"
+            ] == 1
             other = photo("green")
             batch = io.BytesIO()
             with tarfile.open(fileobj=batch, mode="w:gz") as archive:
@@ -106,7 +114,9 @@ def test_deletion_suppresses_existing_queued_batch_member(daemon, monkeypatch):
                     archive.addfile(info, io.BytesIO(data))
             assert (await queue_mobile(daemon, batch.getvalue(), "later.tgz"))["queued"]
             await daemon.inbox.process_next()
-            items = (await daemon.store.portal_list(item_kind="media"))["items"]
+            items = (await daemon.store.portal_list(item_kind="media", query="Mobile"))[
+                "items"
+            ]
             assert {entry["name"] for entry in items} == {"fresh.png", "other.png"}
         finally:
             await daemon.shutdown()
@@ -137,7 +147,9 @@ def test_suppresses_deleted_non_mobile_media(daemon, monkeypatch):
                 file.write(data)
             await daemon.submit("file", staged["token"], "manual.png", False, {})
             await daemon.store.process_next()
-            assert (await daemon.store.portal_list(item_kind="media"))["total"] == 1
+            assert (await daemon.store.portal_list(item_kind="media", query="Serena"))[
+                "total"
+            ] == 1
         finally:
             await daemon.shutdown()
 
@@ -154,7 +166,9 @@ def test_migrates_known_previously_deleted_mobile_media(daemon, monkeypatch):
             digest = hashlib.sha256(data).hexdigest()
             assert (await queue_mobile(daemon, data, "photo.png"))["queued"]
             await daemon.inbox.process_next()
-            item = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            item = (await daemon.store.portal_list(item_kind="media", query="Mobile"))[
+                "items"
+            ][0]
             assert (await daemon.store.review_trash(item["id"]))["found"]
             assert (await daemon.store.review_delete(item["id"], True))["found"]
             async with await daemon.store.connect() as conn:
@@ -192,7 +206,9 @@ def test_mobile_status_waits_for_permanent_deletion(daemon, monkeypatch):
             digest = hashlib.sha256(data).hexdigest()
             assert (await queue_mobile(daemon, data, "photo.png"))["queued"]
             await daemon.inbox.process_next()
-            item = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            item = (await daemon.store.portal_list(item_kind="media", query="Mobile"))[
+                "items"
+            ][0]
             assert (await daemon.store.review_trash(item["id"]))["found"]
             delete_item = daemon.store._delete_item
 
@@ -239,7 +255,9 @@ def test_mobile_exact_duplicate_preserves_classification_and_analysis(daemon):
                 )
             )["queued"]
             await daemon.inbox.process_next()
-            original = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            original = (
+                await daemon.store.portal_list(item_kind="media", query="First")
+            )["items"][0]
             assert (await daemon.store.review_add_tag(original["id"], "nsfw"))["found"]
             async with await daemon.store.connect() as conn:
                 await conn.execute(
@@ -440,7 +458,9 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch, ingest_state):
                 assert (await client.post(status, json={"sha256": digest})).json()[
                     "found"
                 ]
-                results = await daemon.store.portal_list(item_kind="media")
+                results = await daemon.store.portal_list(
+                    item_kind="media", query="Test"
+                )
                 assert results["items"][0]["name"] == "photo.png"
                 photo_id = results["items"][0]["id"]
                 detail = await daemon.store.portal_item(photo_id)
@@ -527,7 +547,9 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch, ingest_state):
                 await daemon.inbox.set_state("running")
                 await daemon.inbox.process_next()
                 assert (await daemon.inbox.status())["duplicate_files"] == 0
-                results = await daemon.store.portal_list(item_kind="media")
+                results = await daemon.store.portal_list(
+                    item_kind="media", query="Test"
+                )
                 assert {item["name"] for item in results["items"]} == {
                     "photo.png",
                     "red.png",
@@ -589,7 +611,9 @@ def test_mobile_backup(daemon, tmp_path, monkeypatch, ingest_state):
                     )
                 await daemon.inbox.set_state("running")
                 await daemon.inbox.process_next()
-                results = await daemon.store.portal_list(item_kind="media")
+                results = await daemon.store.portal_list(
+                    item_kind="media", query="Test"
+                )
                 assert {"green.png", "orange.png"} <= {
                     item["name"] for item in results["items"]
                 }

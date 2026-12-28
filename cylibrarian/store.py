@@ -20,6 +20,7 @@ import psycopg
 from PIL import Image, UnidentifiedImageError
 from psycopg.rows import dict_row
 
+from .duplicates import image_signature, same_image
 from .series import SERIES_SCHEMA, Series
 from .story_ingest import describe_story, story_source
 from .tagger import (
@@ -91,37 +92,67 @@ PORTAL_DATES = """photo_dates AS (
     ORDER BY s.item_id,s.imported_at
 )"""
 
+ANALYSIS_PRIORITY = """coalesce((
+    SELECT min(source.item_count) FROM (
+        SELECT CASE WHEN j.status IN ('stored','expired')
+                    THEN coalesce(j.item_count, 2147483647) ELSE 2147483647 END AS item_count
+        FROM inbox_entries e JOIN inbox_jobs j ON j.id=e.job_id
+        WHERE e.item_id=a.item_id
+        UNION ALL
+        SELECT coalesce(j.item_count, 2147483647)
+        FROM web_ingest_entries e JOIN ingest_jobs j ON j.id=e.job_id
+        WHERE e.item_id=a.item_id
+        UNION ALL
+        SELECT 1 FROM ingest_jobs j
+        WHERE j.item_id=a.item_id AND j.kind NOT IN ('url','story','story_text')
+    ) source
+), 1)"""
+
 PORTAL_SEARCH = """related AS (
     SELECT id AS owner,id AS item_id FROM candidates
     UNION ALL SELECT c.id,sm.item_id FROM candidates c
         JOIN series_members sm ON sm.series_id=c.id
 ), documents AS (
-    SELECT c.id,to_tsvector('simple',coalesce(c.name,'') || ' ' || coalesce(c.content,'')) AS vector
+    SELECT c.id,to_tsvector('simple',CASE WHEN c.kind='text'
+        THEN coalesce(c.name,'') || ' ' || coalesce(c.content,'') ELSE '' END) AS vector
         FROM candidates c
     UNION ALL SELECT r.owner,to_tsvector('simple',coalesce(i.name,'') || ' ' || coalesce(i.content,''))
-        FROM related r JOIN items i ON i.id=r.item_id WHERE r.owner!=r.item_id
-    UNION ALL SELECT c.id,to_tsvector('simple',replace(t.name,'_',' '))
-        FROM candidates c JOIN item_tags it ON it.item_id=c.id JOIN tags t ON t.id=it.tag_id
+        FROM related r JOIN items i ON i.id=r.item_id
+        WHERE r.owner!=r.item_id AND i.kind='text'
     UNION ALL SELECT r.owner,jsonb_to_tsvector('simple',m.value,'"string"'::jsonb)
         FROM related r JOIN metadata m ON m.item_id=r.item_id
-        WHERE m.namespace IN ('google_photos','ocr','web')
+        WHERE m.namespace='ocr'
     UNION ALL SELECT r.owner,to_tsvector('simple',p.name)
         FROM related r JOIN faces f ON f.item_id=r.item_id JOIN people p ON p.id=f.person_id
+    UNION ALL SELECT r.owner,to_tsvector('simple',ic.contributor)
+        FROM related r JOIN item_contributors ic ON ic.item_id=r.item_id
     UNION ALL SELECT r.owner,to_tsvector('simple',
         coalesce(d.title,'') || ' ' || d.author || ' ' || d.description || ' ' ||
         d.publish_date || ' ' || d.site)
         FROM related r JOIN text_documents d ON d.item_id=r.item_id
+), all_words AS (
+    SELECT id,word FROM documents CROSS JOIN LATERAL unnest(tsvector_to_array(vector)) AS word
+    UNION ALL SELECT r.owner,lower(t.name)
+        FROM related r JOIN item_tags it ON it.item_id=r.item_id
+        JOIN tags t ON t.id=it.tag_id
 ), words AS (
-    SELECT id,array_agg(DISTINCT word) AS words
-    FROM documents CROSS JOIN LATERAL unnest(tsvector_to_array(vector)) AS word GROUP BY id
+    SELECT id,array_agg(DISTINCT word) AS words FROM all_words GROUP BY id
 ), filtered AS MATERIALIZED (
-    SELECT c.* FROM candidates c JOIN words w ON w.id=c.id
-    WHERE cardinality(%s::text[]) > 0 AND NOT EXISTS (
-        SELECT 1 FROM unnest(%s::text[],%s::text[]) AS q(term,pattern)
-        WHERE NOT EXISTS (SELECT 1 FROM unnest(w.words) AS word
-            WHERE strpos(word,q.term)>0
-               OR (q.pattern!='' AND length(word)<=255 AND word ~ q.pattern))
-    )
+    SELECT c.*, ranks.relevance, ranks.term_ranks FROM candidates c
+    JOIN words w ON w.id=c.id
+    CROSS JOIN LATERAL (
+        SELECT sum(score * (1 + 3 * power(0.5::numeric, position - 1))) AS relevance,
+               array_agg(score ORDER BY position) AS term_ranks
+        FROM (
+            SELECT q.position, coalesce(max(
+                CASE WHEN word=q.term THEN 2 WHEN strpos(word,q.term)>0 THEN 1 ELSE 0 END
+            ),0) AS score
+            FROM unnest(%s::text[]) WITH ORDINALITY AS q(term,position)
+            CROSS JOIN LATERAL unnest(w.words) AS word
+            GROUP BY q.position
+        ) matches
+    ) ranks
+    WHERE ranks.term_ranks[1] > 0
 )"""
 
 SEARCH_VECTOR = """(
@@ -186,18 +217,8 @@ def fuzzy_pattern(chars):
 async def search_terms(conn, query):
     if not query.strip():
         return [], []
-    cursor = await conn.execute(
-        "SELECT tsvector_to_array(to_tsvector('simple', %s)) AS terms", (query,)
-    )
-    terms = (await cursor.fetchone())["terms"]
-    patterns = []
-    for term in terms:
-        if not 4 <= len(term) <= 255:
-            patterns.append("")
-            continue
-        chars = [re.escape(char) for char in term]
-        patterns.append(fuzzy_pattern(chars))
-    return terms, patterns
+    terms = re.findall(r"[^\W_]+(?:_[^\W_]+)*", query.lower())
+    return terms, [""] * len(terms)
 
 
 def clean_ocr(text):
@@ -339,6 +360,7 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE ingest_jobs ADD COLUMN IF NOT EXISTS item_count bigint;
 CREATE INDEX IF NOT EXISTS items_search_idx ON items USING gin
     (to_tsvector('simple', coalesce(name, '') || ' ' || coalesce(content, '')));
 CREATE INDEX IF NOT EXISTS items_classification_idx ON items (classification);
@@ -352,12 +374,14 @@ CREATE INDEX IF NOT EXISTS metadata_ocr_search_idx ON metadata USING gin
     (to_tsvector('simple', value::text)) WHERE namespace='ocr';
 CREATE INDEX IF NOT EXISTS item_tags_tag_idx ON item_tags (tag_id);
 CREATE INDEX IF NOT EXISTS ingest_jobs_status_idx ON ingest_jobs (status, created_at);
+CREATE INDEX IF NOT EXISTS ingest_jobs_item_idx ON ingest_jobs (item_id);
 CREATE TABLE IF NOT EXISTS web_ingest_entries (
     job_id uuid NOT NULL REFERENCES ingest_jobs(id),
     ordinal integer NOT NULL,
     item_id uuid NOT NULL REFERENCES items(id),
     PRIMARY KEY (job_id, ordinal)
 );
+CREATE INDEX IF NOT EXISTS web_ingest_entries_item_idx ON web_ingest_entries (item_id);
 CREATE TABLE IF NOT EXISTS web_ingest_backups (
     item_id uuid PRIMARY KEY,
     snapshot jsonb NOT NULL,
@@ -460,6 +484,7 @@ CREATE TABLE IF NOT EXISTS inbox_jobs (
 );
 ALTER TABLE inbox_jobs ADD COLUMN IF NOT EXISTS approved boolean NOT NULL DEFAULT false;
 ALTER TABLE inbox_jobs ADD COLUMN IF NOT EXISTS contributor text NOT NULL DEFAULT 'Serena';
+ALTER TABLE inbox_jobs ADD COLUMN IF NOT EXISTS item_count bigint;
 CREATE INDEX IF NOT EXISTS inbox_jobs_status_idx ON inbox_jobs (status, created_at);
 CREATE TABLE IF NOT EXISTS mobile_job_files (
     job_id uuid NOT NULL REFERENCES inbox_jobs(id) ON DELETE CASCADE,
@@ -555,8 +580,60 @@ CREATE INDEX IF NOT EXISTS image_fingerprint_part1_idx ON image_fingerprints (su
 CREATE INDEX IF NOT EXISTS image_fingerprint_part2_idx ON image_fingerprints (substr(dhash,17,16));
 CREATE INDEX IF NOT EXISTS image_fingerprint_part3_idx ON image_fingerprints (substr(dhash,33,16));
 CREATE INDEX IF NOT EXISTS image_fingerprint_part4_idx ON image_fingerprints (substr(dhash,49,16));
+CREATE TABLE IF NOT EXISTS file_variants (
+    sha256 text PRIMARY KEY,
+    item_id uuid NOT NULL REFERENCES items(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS file_variants_item_idx ON file_variants(item_id);
+CREATE TABLE IF NOT EXISTS duplicate_signatures (
+    item_id uuid PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    sha256 text NOT NULL,
+    width integer,
+    height integer,
+    phash text
+);
+CREATE INDEX IF NOT EXISTS duplicate_signatures_hash_idx ON duplicate_signatures(phash);
+UPDATE inbox_jobs j SET item_count=(
+    SELECT count(*) FROM inbox_entries e WHERE e.job_id=j.id)
+    WHERE j.item_count IS NULL AND j.status IN ('stored','expired');
+UPDATE ingest_jobs j SET item_count=greatest(1,(
+    SELECT count(*) FROM web_ingest_entries e WHERE e.job_id=j.id))
+    WHERE j.item_count IS NULL AND j.status='complete';
 """
 )
+
+DATE_INDEX_SCHEMA = f"""
+ALTER TABLE items ADD COLUMN IF NOT EXISTS browse_capture_date text;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS browse_file_date text;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS browse_dates_indexed boolean NOT NULL DEFAULT false;
+CREATE OR REPLACE FUNCTION refresh_browse_dates(target_id uuid) RETURNS void
+LANGUAGE sql AS $$
+    UPDATE items target SET browse_capture_date=coalesce(d.taken,d.exif,d.video),
+        browse_file_date=d.file_date,browse_dates_indexed=true
+    FROM items i {ITEM_DATES} WHERE target.id=i.id AND i.id=target_id
+$$;
+CREATE OR REPLACE FUNCTION changed_browse_dates() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP='DELETE' THEN
+        PERFORM refresh_browse_dates(OLD.item_id);
+    ELSE
+        PERFORM refresh_browse_dates(NEW.item_id);
+        IF TG_OP='UPDATE' AND OLD.item_id IS DISTINCT FROM NEW.item_id THEN
+            PERFORM refresh_browse_dates(OLD.item_id);
+        END IF;
+    END IF;
+    RETURN NULL;
+END
+$$;
+DROP TRIGGER IF EXISTS metadata_browse_dates ON metadata;
+CREATE TRIGGER metadata_browse_dates AFTER INSERT OR UPDATE OR DELETE ON metadata
+    FOR EACH ROW EXECUTE FUNCTION changed_browse_dates();
+DROP TRIGGER IF EXISTS sources_browse_dates ON sources;
+CREATE TRIGGER sources_browse_dates AFTER INSERT OR UPDATE OR DELETE ON sources
+    FOR EACH ROW EXECUTE FUNCTION changed_browse_dates();
+SELECT refresh_browse_dates(id) FROM items WHERE NOT browse_dates_indexed;
+"""
 
 
 def sync_directory(path):
@@ -598,6 +675,7 @@ class Store:
             if version is not None and version not in (1, 2):
                 raise RuntimeError("Unsupported Canalave schema version")
             await conn.execute(SCHEMA)
+            await conn.execute(DATE_INDEX_SCHEMA)
             await conn.execute("""INSERT INTO mobile_deleted_files (sha256)
                        SELECT DISTINCT f.sha256 FROM inbox_removed_entries r
                        JOIN mobile_job_files f ON f.job_id=r.job_id AND f.ordinal=r.ordinal
@@ -712,8 +790,9 @@ class Store:
                 )
                 cursor = await conn.execute(
                     """SELECT EXISTS(SELECT 1 FROM items WHERE sha256=%s
-                       UNION ALL SELECT 1 FROM inbox_metadata WHERE sha256=%s) AS used""",
-                    (digest, digest),
+                       UNION ALL SELECT 1 FROM inbox_metadata WHERE sha256=%s
+                       UNION ALL SELECT 1 FROM file_variants WHERE sha256=%s) AS used""",
+                    (digest, digest, digest),
                 )
                 if not (await cursor.fetchone())["used"]:
                     path = self.root / "blobs" / digest[:2] / digest
@@ -736,6 +815,7 @@ class Store:
         if confirmed is not True or type(include_nsfw) is not bool:
             raise ValueError("Confirm permanent item deletion")
         async with await self.connect() as conn:
+            await conn.execute("SELECT pg_advisory_xact_lock(647392801)")
             cursor = await conn.execute(
                 "SELECT kind,sha256 FROM items WHERE id=%s", (item_id,)
             )
@@ -766,6 +846,18 @@ class Store:
                 return {"found": False, "changed": True}
             if item["sha256"]:
                 if item["kind"] == "file":
+                    await conn.execute(
+                        """INSERT INTO mobile_deleted_files(sha256)
+                           SELECT sha256 FROM file_variants WHERE item_id=%s
+                           ON CONFLICT DO NOTHING""",
+                        (item_id,),
+                    )
+                    await conn.execute(
+                        """INSERT INTO pending_blob_deletions(sha256)
+                           SELECT sha256 FROM file_variants WHERE item_id=%s
+                           ON CONFLICT DO NOTHING""",
+                        (item_id,),
+                    )
                     await conn.execute(
                         """INSERT INTO mobile_deleted_files (sha256) VALUES (%s)
                            ON CONFLICT DO NOTHING""",
@@ -939,28 +1031,31 @@ class Store:
         ):
             raise ValueError("Invalid trash filter")
         async with await self.connect() as conn:
-            terms, patterns = await search_terms(conn, query)
+            terms, _ = await search_terms(conn, query)
+            searching = bool(query.strip())
             cursor = await conn.execute(
-                f"""SELECT i.id,i.name,i.kind,i.archived_at FROM items i
+                f"""WITH candidates AS MATERIALIZED (
+                   SELECT i.id,i.name,i.kind,i.archived_at,i.classification,
+                          i.created_at,i.trashed_at,i.content FROM items i
                    WHERE i.trashed_at IS NOT NULL
                    AND (i.classification!='nsfw' OR %s)
                    AND (NOT %s OR i.classification='nsfw')
                    AND (%s='all' OR (%s='text' AND i.kind='text')
                         OR (%s='media' AND i.kind!='text'))
-                   AND (%s = '' OR {SEARCH_MATCH})
                    AND NOT EXISTS (SELECT 1 FROM trash_purge_items p
                        WHERE p.item_id=i.id AND p.trashed_at=i.trashed_at)
-                   ORDER BY i.trashed_at DESC,i.id DESC LIMIT 31 OFFSET %s""",
+                   ){f", {PORTAL_SEARCH}" if searching else ""}
+                   SELECT i.id,i.name,i.kind,i.archived_at
+                   FROM {"filtered" if searching else "candidates"} i
+                   ORDER BY {"i.relevance DESC,i.term_ranks DESC," if searching else ""}
+                       i.trashed_at DESC,i.id DESC LIMIT 31 OFFSET %s""",
                 (
                     include_nsfw,
                     nsfw_only,
                     item_kind,
                     item_kind,
                     item_kind,
-                    query.strip(),
-                    terms,
-                    terms,
-                    patterns,
+                    *((terms,) if searching else ()),
                     offset,
                 ),
             )
@@ -1124,6 +1219,8 @@ class Store:
             "analysis_jobs",
             "analysis_metrics",
             "image_fingerprints",
+            "file_variants",
+            "duplicate_signatures",
             "faces",
             "inbox_entries",
             "ingest_jobs",
@@ -1177,6 +1274,7 @@ class Store:
             await self._delete_item(conn, item_id)
 
     async def _deduplicate_file(self, conn, item_id, count_ingest=False):
+        await conn.execute("SELECT pg_advisory_xact_lock(647392801)")
         cursor = await conn.execute(
             "SELECT sha256 FROM items WHERE id=%s AND kind='file'", (item_id,)
         )
@@ -1189,18 +1287,125 @@ class Store:
         cursor = await conn.execute(
             """SELECT i.id,i.size_bytes,sm.series_id FROM items i
                LEFT JOIN series_members sm ON sm.item_id=i.id
-               WHERE i.kind='file' AND i.sha256=%s
-               ORDER BY (sm.series_id IS NOT NULL) DESC,i.created_at,i.id
-               FOR UPDATE OF i""",
-            (item["sha256"],),
+               WHERE i.kind='file' AND (i.sha256=%s OR i.id IN (
+                   SELECT item_id FROM file_variants WHERE sha256=%s))
+               ORDER BY (sm.series_id IS NOT NULL) DESC,i.created_at,i.id""",
+            (item["sha256"], item["sha256"]),
         )
         matches = await cursor.fetchall()
         if sum(row["series_id"] is not None for row in matches) > 1:
             raise ValueError("Duplicate files belong to multiple series pages")
         target = matches[0]["id"]
-        if len(matches) == 1:
+        if len(matches) > 1 and len({row["size_bytes"] for row in matches}) != 1:
+            cursor = await conn.execute(
+                "SELECT count(DISTINCT sha256) AS n FROM items WHERE id=ANY(%s::uuid[])",
+                ([row["id"] for row in matches],),
+            )
+            if (await cursor.fetchone())["n"] == 1:
+                raise ValueError("Identical file digests have inconsistent sizes")
+        for row in matches:
+            await conn.execute(
+                """INSERT INTO file_variants(sha256,item_id)
+                   SELECT sha256,%s FROM items WHERE id=%s ON CONFLICT DO NOTHING""",
+                (target, row["id"]),
+            )
+        if len(matches) > 1:
+            target = await self._merge_file_matches(conn, matches, count_ingest)
+        return await self._deduplicate_image(conn, target, count_ingest)
+
+    async def _deduplicate_image(self, conn, item_id, count_ingest=False):
+        cursor = await conn.execute(
+            """SELECT i.id,i.sha256,i.trashed_at,sm.series_id FROM items i
+               LEFT JOIN series_members sm ON sm.item_id=i.id WHERE i.id=%s""",
+            (item_id,),
+        )
+        item = await cursor.fetchone()
+        if not item or item["trashed_at"]:
+            return item_id
+        path = self.root / "blobs" / item["sha256"][:2] / item["sha256"]
+        signature = await asyncio.to_thread(image_signature, path)
+        await conn.execute(
+            """INSERT INTO duplicate_signatures(item_id,sha256,width,height,phash)
+               VALUES (%s,%s,%s,%s,%s) ON CONFLICT(item_id) DO UPDATE SET
+               sha256=excluded.sha256,width=excluded.width,height=excluded.height,phash=excluded.phash""",
+            (
+                item_id,
+                item["sha256"],
+                *(signature[:3] if signature else (None, None, None)),
+            ),
+        )
+        if signature is None:
+            return item_id
+        fingerprint = signature[2]
+        cursor = await conn.execute(
+            """SELECT i.id,i.sha256,i.size_bytes,sm.series_id,d.width*d.height AS pixels
+               FROM duplicate_signatures d
+               JOIN items i ON i.id=d.item_id
+               LEFT JOIN series_members sm ON sm.item_id=i.id
+               WHERE d.item_id!=%s AND i.trashed_at IS NULL
+                 AND d.sha256=i.sha256 AND d.phash IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM analysis_jobs a WHERE a.item_id=i.id
+                     AND a.remote_lease_until > clock_timestamp())
+                 AND abs(d.width::float/d.height - %s) <= %s
+                 AND bit_count(d.phash::bit(64) # %s::bit(64)) <= 8
+                 AND NOT (sm.series_id IS NOT NULL AND %s::uuid IS NOT NULL)
+               ORDER BY (sm.series_id IS NOT NULL) DESC,i.created_at,i.id""",
+            (
+                item_id,
+                signature[0] / signature[1],
+                signature[0] / signature[1] * 0.003,
+                fingerprint,
+                item["series_id"],
+            ),
+        )
+        for candidate in await cursor.fetchall():
+            other = self.root / "blobs" / candidate["sha256"][:2] / candidate["sha256"]
+            comparison = await asyncio.to_thread(image_signature, other)
+            if not await asyncio.to_thread(same_image, signature, comparison):
+                continue
+            matches = [candidate, item]
+            if item["series_id"] is not None or (
+                candidate["series_id"] is None
+                and signature[0] * signature[1] > candidate["pixels"]
+            ):
+                matches.reverse()
+            return await self._merge_file_matches(conn, matches, count_ingest)
+        return item_id
+
+    async def deduplicate_next(self):
+        async with await self.connect() as conn:
+            await conn.execute("SELECT pg_advisory_xact_lock(647392801)")
+            cursor = await conn.execute(
+                """SELECT i.id FROM items i LEFT JOIN duplicate_signatures d ON d.item_id=i.id
+                   WHERE i.kind='file' AND i.sha256 IS NOT NULL AND i.archived_at IS NOT NULL
+                     AND i.trashed_at IS NULL AND (d.item_id IS NULL OR d.sha256!=i.sha256)
+                     AND NOT EXISTS (SELECT 1 FROM analysis_jobs a WHERE a.item_id=i.id
+                         AND a.remote_lease_until > clock_timestamp())
+                   ORDER BY i.created_at,i.id LIMIT 1"""
+            )
+            item = await cursor.fetchone()
+            if not item:
+                return False
+            await self._deduplicate_file(conn, item["id"], count_ingest=True)
+            return True
+
+    async def _merge_file_matches(self, conn, matches, count_ingest):
+        target = matches[0]["id"]
+        if sum(row["series_id"] is not None for row in matches) > 1:
+            raise ValueError("Duplicate files belong to multiple series pages")
+        if len(matches) < 2:
             return target
-        if len({row["size_bytes"] for row in matches}) != 1:
+        ids = [row["id"] for row in matches]
+        await conn.execute(
+            """SELECT item_id FROM analysis_jobs WHERE item_id=ANY(%s::uuid[])
+               ORDER BY item_id FOR UPDATE""",
+            (ids,),
+        )
+        await conn.execute(
+            "SELECT id FROM items WHERE id=ANY(%s::uuid[]) ORDER BY id FOR UPDATE",
+            (ids,),
+        )
+        if any(row["id"] == target for row in matches[1:]):
             raise ValueError("Identical file digests have inconsistent sizes")
         await self._backup_item(conn, target)
         for duplicate in matches[1:]:
@@ -1212,6 +1417,7 @@ class Store:
                 "ingest_jobs",
                 "inbox_entries",
                 "web_ingest_entries",
+                "file_variants",
             ):
                 await conn.execute(
                     f"UPDATE {table} SET item_id=%s WHERE item_id=%s",
@@ -1316,8 +1522,9 @@ class Store:
             await self._delete_item(conn, original)
         if count_ingest:
             await conn.execute(
-                """UPDATE ingest_statistics SET duplicate_files=duplicate_files+1
-                   WHERE singleton"""
+                """UPDATE ingest_statistics SET duplicate_files=duplicate_files+%s
+                   WHERE singleton""",
+                (len(matches) - 1,),
             )
         await conn.execute(
             """DELETE FROM item_tags it USING tags t,review_queue r
@@ -1500,6 +1707,7 @@ class Store:
         if story:
             kind = "url"
             nsfw = True
+        staged_size = None
         if kind == "file":
             try:
                 if uuid.UUID(value).hex != value:
@@ -1508,11 +1716,15 @@ class Store:
                 raise ValueError("Invalid staged file") from exc
             if not (self.root / "staging" / value).is_file():
                 raise ValueError("Staged file is missing")
+            try:
+                staged_size = (self.root / "staging" / value).stat().st_size
+            except OSError as exc:
+                raise ValueError("Staged file is missing") from exc
         item_id, job_id, source_id = (uuid.uuid4() for _ in range(3))
         async with await self.connect() as conn:
             await conn.execute(
-                """INSERT INTO items (id, kind, name, content, classification)
-                   VALUES (%s, %s, %s, %s, %s)""",
+                """INSERT INTO items (id, kind, name, content, classification, size_bytes)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
                 (
                     item_id,
                     (
@@ -1523,6 +1735,7 @@ class Store:
                     name,
                     value if kind != "file" and not story else None,
                     "nsfw" if nsfw else "unknown",
+                    staged_size,
                 ),
             )
             await conn.execute(
@@ -1577,7 +1790,10 @@ class Store:
                              AND s.kind IN ('discord','android') ORDER BY s.imported_at LIMIT 1)
                           ELSE i.content END AS content
                    FROM ingest_jobs j JOIN items i ON i.id = j.item_id
-                   WHERE j.status = 'queued' AND i.trashed_at IS NULL ORDER BY j.created_at
+                   WHERE j.status = 'queued' AND i.trashed_at IS NULL
+                   ORDER BY CASE WHEN j.kind='file' THEN 0 WHEN j.kind='url' THEN 1 ELSE 2 END,
+                            CASE WHEN j.kind='file' THEN i.size_bytes END NULLS LAST,
+                            j.created_at,j.id
                    FOR UPDATE OF j SKIP LOCKED LIMIT 1"""
             )
             job = await cursor.fetchone()
@@ -1877,8 +2093,10 @@ class Store:
                 existing = await conn.execute(
                     """SELECT s.id AS source_id,s.item_id FROM sources s JOIN items i ON i.id=s.item_id
                        WHERE s.kind=%s AND s.reference=%s AND s.metadata->>'ordinal'=%s
-                         AND i.sha256=%s LIMIT 1""",
-                    (post["site"], post["url"], str(ordinal), digest),
+                         AND (i.sha256=%s OR EXISTS (
+                             SELECT 1 FROM file_variants v WHERE v.item_id=i.id AND v.sha256=%s))
+                         LIMIT 1""",
+                    (post["site"], post["url"], str(ordinal), digest, digest),
                 )
                 previous = await existing.fetchone()
                 metadata = {
@@ -1968,8 +2186,10 @@ class Store:
                     (job["id"], ordinal, item_id),
                 )
             await conn.execute(
-                "UPDATE ingest_jobs SET status='complete', error=NULL, updated_at=now() WHERE id=%s",
-                (job["id"],),
+                """UPDATE ingest_jobs SET status='complete', error=NULL, updated_at=now(),
+                   item_count=(SELECT count(*) FROM web_ingest_entries WHERE job_id=%s)
+                   WHERE id=%s""",
+                (job["id"], job["id"]),
             )
             await self._retire_web_item(conn, job["id"])
         finally:
@@ -2132,6 +2352,7 @@ class Store:
         return True
 
     async def store_blob(self, conn, job):
+        await conn.execute("SELECT pg_advisory_xact_lock(647392801)")
         identity = await asyncio.to_thread(self._blob_identity, job)
         await conn.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (identity[0],)
@@ -2411,12 +2632,12 @@ class Store:
     async def analysis_batch_items(self, limit=64):
         async with await self.connect() as conn:
             cursor = await conn.execute(
-                """SELECT a.item_id FROM analysis_jobs a JOIN items i ON i.id=a.item_id
+                f"""SELECT a.item_id FROM analysis_jobs a JOIN items i ON i.id=a.item_id
                    WHERE a.status='queued' AND a.next_attempt_at <= now()
                      AND (a.remote_lease_until IS NULL OR a.remote_lease_until <= clock_timestamp())
                      AND i.trashed_at IS NULL AND i.archived_at IS NOT NULL
                      AND i.kind IN ('text','file')
-                   ORDER BY a.next_attempt_at, i.created_at LIMIT %s""",
+                   ORDER BY {ANALYSIS_PRIORITY}, a.next_attempt_at, i.created_at LIMIT %s""",
                 (limit,),
             )
             return [row["item_id"] for row in await cursor.fetchall()]
@@ -2588,7 +2809,7 @@ class Store:
     ):
         async with await self.connect() as conn:
             cursor = await conn.execute(
-                """SELECT a.item_id, a.updated_at, a.batch_checkpoint,
+                f"""SELECT a.item_id, a.updated_at, a.batch_checkpoint,
                           i.kind, i.name, i.content, i.sha256, i.classification,
                           a.reviewed_nsfw
                    FROM analysis_jobs a JOIN items i ON i.id = a.item_id
@@ -2600,7 +2821,7 @@ class Store:
                      AND i.trashed_at IS NULL
                      AND i.archived_at IS NOT NULL AND i.kind IN ('text', 'file')
                      AND (%s::uuid IS NULL OR a.item_id=%s)
-                   ORDER BY a.next_attempt_at, i.created_at
+                   ORDER BY {ANALYSIS_PRIORITY}, a.next_attempt_at, i.created_at
                    FOR UPDATE OF a SKIP LOCKED LIMIT 1""",
                 (remote_lease, remote_lease, item_id, item_id),
             )
@@ -3464,6 +3685,8 @@ class Store:
             await self._add_tags(conn, item_id, resolved, "user")
             return {
                 "found": True,
+                "applied_tags": resolved,
+                "marked_nsfw": "nsfw" in names,
                 **{key: value for key, value in problems.items() if value},
             }
 
@@ -3690,14 +3913,18 @@ class Store:
         if not isinstance(query, str) or not query or type(include_nsfw) is not bool:
             raise ValueError("Invalid search")
         async with await self.connect() as conn:
-            terms, patterns = await search_terms(conn, query)
+            terms, _ = await search_terms(conn, query)
             cursor = await conn.execute(
-                f"""SELECT i.id, i.name, i.kind, i.classification, i.archived_at
-                   FROM items i WHERE i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
-                   AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
-                   AND {SEARCH_MATCH}
-                   ORDER BY i.created_at DESC LIMIT 10""",
-                (include_nsfw, terms, terms, patterns),
+                f"""WITH candidates AS MATERIALIZED (
+                       SELECT i.id,i.name,i.kind,i.classification,i.archived_at,i.created_at,i.content
+                       FROM items i WHERE i.trashed_at IS NULL
+                       AND (i.classification != 'nsfw' OR %s)
+                       AND NOT EXISTS (SELECT 1 FROM series_members sm WHERE sm.item_id=i.id)
+                   ), {PORTAL_SEARCH}
+                   SELECT i.id, i.name, i.kind, i.classification, i.archived_at
+                   FROM filtered i
+                   ORDER BY i.relevance DESC, i.term_ranks DESC, i.created_at DESC LIMIT 10""",
+                (include_nsfw, terms),
             )
             rows = await cursor.fetchall()
         return {
@@ -3852,6 +4079,25 @@ class Store:
         exclude_item = uuid.UUID(exclude_item) if exclude_item is not None else None
         collection_id = uuid.UUID(collection_id) if collection_id is not None else None
         filters = f"""i.trashed_at IS NULL AND (i.classification != 'nsfw' OR %s)
+                   AND (%s OR (
+                       EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM series_members sm
+                           JOIN items child ON child.id=sm.item_id
+                           WHERE sm.series_id=i.id AND child.kind='file'
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM analysis_jobs reviewed
+                                 WHERE reviewed.item_id=child.id AND reviewed.status='complete'
+                                   AND (reviewed.safety IN ('safe','nsfw')
+                                        OR reviewed.reviewed_nsfw IS NOT NULL
+                                        OR child.classification='nsfw')))
+                       OR NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)
+                          AND (i.kind != 'file' OR EXISTS (
+                              SELECT 1 FROM analysis_jobs reviewed
+                              WHERE reviewed.item_id=i.id AND reviewed.status='complete'
+                                AND (reviewed.safety IN ('safe','nsfw')
+                                     OR reviewed.reviewed_nsfw IS NOT NULL
+                                     OR i.classification='nsfw')))))
                    AND (%s = 'all' OR
                         (%s = 'text' AND (
                             (i.kind='text' AND NOT EXISTS
@@ -3904,9 +4150,11 @@ class Store:
                        WHERE it.item_id=i.id AND t.name=ANY(%s::text[]))
                    """
         async with await self.connect() as conn:
+            await conn.execute("SET LOCAL jit=off")
             terms, patterns = await search_terms(conn, query)
             parameters = (
                 include_nsfw,
+                bool(query or tag or collection_id or deletion_suggested),
                 item_kind,
                 item_kind,
                 item_kind,
@@ -3930,9 +4178,10 @@ class Store:
                 else "filtered AS MATERIALIZED (SELECT * FROM candidates)"
             )
             if query:
-                parameters += (terms, terms, patterns)
+                parameters += (terms,)
             candidate_columns = (
                 "i.id,i.name,i.kind,i.classification,i.archived_at,i.created_at"
+                ",i.browse_capture_date,i.browse_file_date"
                 + (",i.content" if query else "")
             )
             capture_order = chronological and item_kind == "media"
@@ -3964,6 +4213,11 @@ class Store:
                     )
                 )
             )
+            if query:
+                order = "i.relevance DESC, i.term_ranks DESC, " + order
+                result_order = (
+                    "result.relevance DESC, result.term_ranks DESC, " + result_order
+                )
             year_expression = (
                 "CASE WHEN date_source='capture' THEN left(date, 4) ELSE 'No Date' END"
                 if capture_order
@@ -3975,7 +4229,7 @@ class Store:
                                        '[]'::json)
                        FROM (SELECT {year_expression} AS year, count(*) AS count
                              FROM date_filtered GROUP BY 1) years) AS timeline"""
-                if timeline
+                if timeline and not query
                 else ""
             )
             filtered_date = (
@@ -3986,18 +4240,14 @@ class Store:
             cur = await conn.execute(
                 f"""WITH candidates AS MATERIALIZED (
                        SELECT {candidate_columns} FROM items i WHERE {filters}
-                   ), {search}, {PORTAL_DATES},
+                   ), {search},
                    dated AS MATERIALIZED (
                        SELECT i.*,
-                           COALESCE(p.taken,exif.date,video.date,f.file_date,
+                           COALESCE(i.browse_capture_date,i.browse_file_date,
                                to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD')) AS date,
-                           CASE WHEN p.taken IS NOT NULL OR exif.date IS NOT NULL OR video.date IS NOT NULL THEN 'capture'
-                                WHEN f.file_date IS NOT NULL THEN 'file' ELSE 'ingest' END AS date_source
+                           CASE WHEN i.browse_capture_date IS NOT NULL THEN 'capture'
+                                WHEN i.browse_file_date IS NOT NULL THEN 'file' ELSE 'ingest' END AS date_source
                        FROM filtered i
-                       LEFT JOIN photo_dates p ON p.item_id=i.id
-                       LEFT JOIN capture_dates exif ON exif.item_id=i.id AND exif.namespace='image'
-                       LEFT JOIN capture_dates video ON video.item_id=i.id AND video.namespace='video'
-                       LEFT JOIN file_dates f ON f.item_id=i.id
                    ), date_filtered AS MATERIALIZED (
                        SELECT * FROM dated WHERE (%s::text IS NULL OR ({filtered_date}) >= %s::text)
                            AND (%s::text IS NULL OR ({filtered_date}) <= %s::text)
@@ -4009,6 +4259,7 @@ class Store:
                    SELECT totals.total {timeline_sql}, result.* FROM (SELECT count(*) AS total FROM date_filtered) totals
                    LEFT JOIN LATERAL (
                    SELECT i.id, i.name, i.kind, i.classification, i.archived_at,
+                          {"i.relevance, i.term_ranks," if query else ""}
                           EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id) AS is_series,
                           EXISTS (SELECT 1 FROM collection_items ci
                               JOIN collections c ON c.id=ci.collection_id
@@ -4058,12 +4309,12 @@ class Store:
             )
             rows = await cur.fetchall()
             total = rows[0]["total"]
-            years = rows[0]["timeline"] if timeline else None
+            years = rows[0]["timeline"] if timeline and not query else []
             rows = [
                 {
                     key: value
                     for key, value in row.items()
-                    if key not in ("total", "timeline")
+                    if key not in ("total", "timeline", "relevance", "term_ranks")
                 }
                 for row in rows
                 if row["id"] is not None

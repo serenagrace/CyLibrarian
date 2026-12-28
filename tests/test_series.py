@@ -7,6 +7,41 @@ from test_canalave import daemon
 from cylibrarian.series import SERIES_SCHEMA, Series
 
 
+def test_browse_excludes_series_with_unclassified_media(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            pages = [uuid.uuid4(), uuid.uuid4()]
+            async with await daemon.store.connect() as conn:
+                for page in pages:
+                    await conn.execute(
+                        """INSERT INTO items(id,kind,name,classification,archived_at)
+                           VALUES (%s,'file','photo.jpg','unknown',now())""",
+                        (page,),
+                    )
+                await conn.execute(
+                    """INSERT INTO analysis_jobs(item_id,status,safety)
+                       VALUES (%s,'complete','safe'),(%s,'queued',NULL)""",
+                    pages,
+                )
+            parent = (await daemon.store.series.create(str(pages[0])))["series_id"]
+            await daemon.store.series.add(parent, str(pages[1]))
+            assert not (await daemon.store.portal_list(item_kind="media"))["items"]
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE analysis_jobs SET status='complete',safety='safe' WHERE item_id=%s",
+                    (pages[1],),
+                )
+            assert [
+                item["id"]
+                for item in (await daemon.store.portal_list(item_kind="media"))["items"]
+            ] == [parent]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_series_preserves_pages_and_shared_tags(daemon):
     async def run():
         await daemon.initialize()
@@ -20,6 +55,10 @@ def test_series_preserves_pages_and_shared_tags(daemon):
                            (id,kind,name,sha256,size_bytes,classification,archived_at)
                            VALUES (%s,'file',%s,%s,1,'unknown',now())""",
                         (item, f"{index}.png", str(index) * 64),
+                    )
+                    await conn.execute(
+                        "INSERT INTO analysis_jobs(item_id,status,safety) VALUES (%s,'complete','safe')",
+                        (item,),
                     )
                     await daemon.store._add_tags(conn, item, [f"page_{index}"], "user")
             series = Series(daemon.store)

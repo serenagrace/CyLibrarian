@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 
+from .store import ANALYSIS_PRIORITY
 from .tagger import analysis_protocol, normalize_tag, parse_response
 
 LEASE_SECONDS = 300
@@ -213,14 +214,14 @@ class RemoteWorker:
                     if owned >= share:
                         return {"job": None}
                 cursor = await conn.execute(
-                    """SELECT a.item_id, a.updated_at, i.kind, i.name, i.content,
+                    f"""SELECT a.item_id, a.updated_at, i.kind, i.name, i.content,
                               i.sha256, i.size_bytes
                        FROM analysis_jobs a JOIN items i ON i.id=a.item_id
                        WHERE a.status='queued' AND a.next_attempt_at <= now()
                          AND (a.remote_lease_until IS NULL OR a.remote_lease_until <= clock_timestamp())
                          AND i.trashed_at IS NULL AND i.archived_at IS NOT NULL
                          AND i.kind='file' AND NOT (a.item_id=ANY(%s::uuid[]))
-                       ORDER BY a.next_attempt_at, i.created_at
+                       ORDER BY {ANALYSIS_PRIORITY}, a.next_attempt_at, i.created_at
                        FOR UPDATE OF a SKIP LOCKED LIMIT 1""",
                     (excluded,),
                 )

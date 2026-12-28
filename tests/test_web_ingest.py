@@ -244,9 +244,11 @@ def test_web_jobs_retry_atomically_and_deduplicate(daemon, monkeypatch):
                 for item in (await daemon.store.portal_list())["items"]
                 if item["kind"] == "file"
             ]
-            items = (await daemon.store.portal_list(include_nsfw=True, nsfw_only=True))[
-                "items"
-            ]
+            items = (
+                await daemon.store.portal_list(
+                    include_nsfw=True, nsfw_only=True, query="Serena"
+                )
+            )["items"]
             assert len(items) == 2
             detail = await daemon.store.portal_item(items[0]["id"], True, True)
             assert detail["tags"] == ["blue_sky"]
@@ -266,9 +268,11 @@ def test_web_jobs_retry_atomically_and_deduplicate(daemon, monkeypatch):
             assert "new_site_tag" in updated["tags"]
             assert (
                 len(
-                    (await daemon.store.portal_list(include_nsfw=True, nsfw_only=True))[
-                        "items"
-                    ]
+                    (
+                        await daemon.store.portal_list(
+                            include_nsfw=True, nsfw_only=True, query="Serena"
+                        )
+                    )["items"]
                 )
                 == 2
             )
@@ -301,7 +305,9 @@ def test_web_jobs_retry_atomically_and_deduplicate(daemon, monkeypatch):
             assert (await daemon.job_status(failing["job_id"]))["status"] == "complete"
             assert {
                 item["id"]
-                for item in (await daemon.store.portal_list(include_nsfw=True))["items"]
+                for item in (
+                    await daemon.store.portal_list(include_nsfw=True, query="Serena")
+                )["items"]
             } == {item["id"] for item in items}
             updated = await daemon.store.portal_item(items[0]["id"], True)
             assert set(updated["source_links"]) == {

@@ -27,8 +27,9 @@ the supplied contributor, and are queued without inbox approval. A matching
 archived or pending photo gains the contributor without another upload or
 duplicate count. Permanently deleting a file from Trash records its content
 digest so mobile backups cannot reimport the same bytes, including from queued
-archives or other devices. Edited or otherwise byte-different copies are
-separate files. Older mobile deletions are recovered when their ingest history
+archives or other devices. Verified re-encodings retain their original digests,
+so deleting the shared item also suppresses those known variants. Genuinely edited
+copies remain separate files. Older mobile deletions are recovered when their ingest history
 still contains the digest; other past deletions cannot be reconstructed.
 Manual, non-mobile imports are unaffected. A server downgrade will not enforce
 the mobile deletion records. Mobile archives can contain up to 2 GiB of photos
@@ -83,15 +84,34 @@ to refresh the listing.
 Media browse orders items by capture date, with items lacking one last under
 No Date, even when an ingest or archive-member date exists. Date-range filters
 match capture dates rather than these fallback dates.
+Normal browse excludes media until analysis completes and safety is classified
+or reviewed. Search, collections, and review can still expose unclassified
+items. Media search matches tags, OCR, contributors, and named faces; text
+search also matches document text. The first term is required. Results rank
+exact matches at twice the weight of partial matches. Earlier terms receive a
+strong additional weight, not just a tie-breaker.
+The date rail is hidden during relevance-ranked searches.
 The date handle jumps through the infinite-scrolling library; drag the handle,
 not the surrounding rail. Browsers can cache previews privately, but revalidate
 each preview with the server, including its access and trash state.
 
 **Are duplicate imports tracked?** Ingest shows a cumulative duplicate-files
-discarded count. Exact-byte duplicates share one file; their contributors,
-sources, and recognized metadata remain attached. The counter survives restarts
+discarded count. Exact-byte duplicates and verified still-image re-encodings share
+one library item. Perceptual fingerprints select candidates; aspect ratio, color,
+and multiscale local structure must also agree. Animated and low-detail images
+are not automatically perceptually merged, nor are separate pages of two series.
+Checks run before new media is queued for analysis. Existing files are checked in
+resumable background transactions while ingest runs. Contributors, sources,
+collections, safety decisions, metadata, and original blobs remain available;
+merge snapshots preserve the original records. Permanently deleting the shared
+item deletes its retained variants too. The counter survives restarts
 and emptying Trash. It starts at zero on upgrade because historical cleanup
 records do not reliably distinguish queued imports from other merges.
+
+Smaller inbox files can interrupt larger imports between entries. Staged file
+submissions are processed by size. Analysis favors items from completed source
+jobs with fewer entries; work from an unfinished archive waits behind completed
+small jobs. Completed jobs leave the ingest overview after 24 hours.
 
 **What do average ingest times measure?** Completed photos contribute their
 actual processing durations, not queue, prefetch, or buffer time. Batch timing
@@ -117,7 +137,17 @@ series is created, older plugin versions cannot open the archive safely.
 
 **What are Archive and Favorites?** Both are protected media collections.
 Archived media is hidden from the normal browse view but remains available in
-Archive and other collections. The star adds or removes an item from Favorites.
+Archive and other collections. The star in the individual item view adds or removes
+an item from Favorites; the web grid has no favorite controls.
+
+**What keeps browse responsive?** Capture and archive-member dates are projected
+transactionally when their source records change, instead of being reconstructed
+for every page. Browse transactions disable PostgreSQL JIT compilation because
+its startup cost dominates these short requests; other database workloads keep
+their existing settings. Returning from an unchanged item view reuses the loaded
+web grid. Bulk actions retain unaffected cards and anchor the visible position.
+Both clients support pulling down at the top to refresh. These changes do not
+alter WireGuard, proxy, or global PostgreSQL configuration.
 
 **How do suggested deletions work?** The local image model checks newly analyzed
 media and backfills previously analyzed media. Suggestions remain in Browse
@@ -134,7 +164,7 @@ safely handle unnamed face groups. Do not point an older version at an upgraded
 archive. Restore the matching pre-upgrade backups if rolling back.
 
 **Are classifications reliable?** Tags, face matches, and NSFW labels are
-suggestions. Unclassified items remain visible and may contain explicit material.
+suggestions. Unclassified items remain accessible outside normal browse and may contain explicit material.
 Owner decisions override AI classifications.
 
 **What should I back up?** Blobs and a PostgreSQL-aware database backup, not a

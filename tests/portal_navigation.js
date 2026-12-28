@@ -109,7 +109,8 @@ const context = vm.createContext({
   },
   window: {
     addEventListener(name, callback) { listeners[name] = callback; },
-    scrollBy(x, y) { this.scrollAdjustment = (this.scrollAdjustment || 0) + y; }
+    scrollBy(x, y) { this.scrollAdjustment = (this.scrollAdjustment || 0) + y; },
+    scrollTo(position) { this.scrollY = position.top; }
   },
   location, history,
   URL, URLSearchParams, AbortController, console, process,
@@ -124,6 +125,7 @@ context.navigation = navigation;
 context.ingest = ingest;
 context.sideEntries = sideEntries;
 context.sections = sections;
+context.listeners = listeners;
 context.tick = () => new Promise(resolve => setImmediate(resolve));
 const deadline = setTimeout(() => { throw new Error("Portal test did not finish"); }, 5000);
 context.finish = () => clearTimeout(deadline);
@@ -176,6 +178,7 @@ vm.runInContext(`
   const choices = $("results").querySelectorAll();
   assert.equal(choices.map(choice => choice.value).join(","), "video,photo");
   const testGrid = document.createElement("div");
+  lastCollections = [{id: "favorites", system_role: "favorites"}];
   renderBrowseItems(testGrid, [
     {id: "dated", name: "dated.jpg", date: "2019-01-01", date_source: "capture"},
     {id: "undated", name: "undated.jpg", date: "2025-01-01", date_source: "ingest"}
@@ -184,6 +187,8 @@ vm.runInContext(`
   assert.equal(testGrid.children.map(child => child.className).join(","), "item,no-date-heading,item");
   assert.equal(testGrid.children[2].dataset.index, "30");
   assert.equal(testGrid.children[2].dataset.date, "");
+  assert(testGrid.children.every(card => !card.children.some(child => child.className === "favorite-star")),
+    "grid items do not show favorite controls");
   updateNoDateHeading(testGrid);
   assert.equal(testGrid.children.length, 3, "heading must not duplicate during pagination");
   assert.equal($("date-rail").listeners.pointerdown, undefined, "rail background must not intercept scrolling");
@@ -214,10 +219,72 @@ vm.runInContext(`
   assert.equal(mutations[0].body.include_nsfw, true);
   await browseApply("collection-change", {collection_id: "collection", add: true, item_kind: "media"}, "Added");
   assert.equal(mutations[1].body.item_id, "video");
+  window.innerHeight = 500;
+  const surviving = liveGrid.querySelectorAll(".item").find(card => card.browseItem.id === "photo");
+  for (const card of liveGrid.querySelectorAll(".item")) {
+    card.getBoundingClientRect = card === surviving
+      ? () => ({top: 100 + liveGrid.children.indexOf(card) * 100, bottom: 500})
+      : () => ({top: -200, bottom: -100});
+  }
+  const previousAdjustment = window.scrollAdjustment;
   await browseApply("item-trash", {}, "Moved");
   assert.equal(mutations[2].body.item_id, "video");
   assert.equal(browseSelected.size, 0);
+  assert.equal(liveGrid.querySelectorAll(".item").includes(surviving), true);
+  assert.equal(window.scrollAdjustment, previousAdjustment - 100, "deleting preserves the surviving visible anchor");
+  $("nsfw").checked = false;
+  browseSelected.add("photo");
+  let tagReloads = 0;
+  browse = async () => { tagReloads++; return true; };
+  api = async () => ({found: true, blocked: ["nsfw"]});
+  await browseApply("tag", {tag_name: "nsfw"}, "Tagged");
+  assert.equal(tagReloads, 1, "uncertain safety changes reload rather than removing an unconfirmed item");
+  assert(liveGrid.querySelectorAll(".item").includes(surviving));
+  $("query").value = "shirt";
+  $("exclude-tags").value = "baseball";
+  api = async () => ({found: true, applied_tags: ["blue_shirt"], marked_nsfw: false});
+  await browseApply("tag", {tag_name: "blue_shirt"}, "Tagged");
+  assert.equal(tagReloads, 1, "non-disruptive tags retain filtered search cards");
+  assert(liveGrid.querySelectorAll(".item").includes(surviving));
+  const cachedResults = $("results").children;
+  currentBrowsePayload.include_nsfw = includeNsfw();
+  const cachedView = {canalave: true, panel: "browse", kind: libraryKind,
+    browseToken: browseRequest, nsfw: includeNsfw(), scroll: 234};
+  panel("item-page");
+  await restoreView(cachedView);
+  assert.equal(tagReloads, 1, "returning from an item reuses the loaded browse view");
+  assert.equal($("results").children, cachedResults);
+  assert.equal(window.scrollY, 234);
+  api = async () => ({found: true, applied_tags: ["baseball"], marked_nsfw: false});
+  await browseApply("tag", {tag_name: "baseball"}, "Tagged");
+  assert(!liveGrid.querySelectorAll(".item").includes(surviving), "excluded tags remove only affected cards");
+  $("query").value = "";
+  $("exclude-tags").value = "";
+  browseSelected.clear();
+  $("nsfw").checked = true;
   browse = savedBrowse;
+  let pullRefreshes = 0;
+  browse = async () => { pullRefreshes++; };
+  window.scrollY = 0;
+  listeners.touchstart({touches: [{clientX: 10, clientY: 10}], target: {closest: () => null}});
+  listeners.touchend({changedTouches: [{clientX: 15, clientY: 120}]});
+  assert.equal(pullRefreshes, 1, "pulling down at the top refreshes browse");
+  window.scrollY = 30;
+  listeners.touchstart({touches: [{clientX: 10, clientY: 10}], target: {closest: () => null}});
+  listeners.touchend({changedTouches: [{clientX: 15, clientY: 120}]});
+  assert.equal(pullRefreshes, 1, "pulling while scrolled does not refresh");
+  browse = savedBrowse;
+  const realSetTimeout = setTimeout;
+  let browseTimeout;
+  setTimeout = (callback, delay, ...args) => delay === 30000
+    ? (browseTimeout = callback, 0) : realSetTimeout(callback, delay, ...args);
+  api = (path, body, signal) => new Promise((resolve, reject) => {
+    signal.addEventListener("abort", () => reject(Object.assign(new Error("Aborted"), {name: "AbortError"})));
+  });
+  const timedBrowse = browse();
+  browseTimeout();
+  await assert.rejects(timedBrowse, /Browse timed out/);
+  setTimeout = realSetTimeout;
 
   const filters = [];
   api = async (path, body = {}) => {

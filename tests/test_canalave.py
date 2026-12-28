@@ -51,6 +51,31 @@ def interaction(request):
     )
 
 
+def test_staged_file_jobs_prioritize_smaller_uploads(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            large = await daemon.prepare_upload()
+            Path(large["path"]).write_bytes(b"x" * 100)
+            large_job = await daemon.submit(
+                "file", large["token"], "large.jpg", False, {}
+            )
+            small = await daemon.prepare_upload()
+            Path(small["path"]).write_bytes(b"x")
+            small_job = await daemon.submit(
+                "file", small["token"], "small.jpg", False, {}
+            )
+            await daemon.store.process_next()
+            assert (await daemon.job_status(small_job["job_id"]))[
+                "status"
+            ] == "complete"
+            assert (await daemon.job_status(large_job["job_id"]))["status"] == "queued"
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_real_database_queue_search_and_restart(daemon):
     async def run():
         await daemon.initialize()

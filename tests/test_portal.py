@@ -209,6 +209,57 @@ vm.runInContext(`
     )
 
 
+def test_browse_dates_follow_metadata_changes_and_rebuild_on_upgrade(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4(), uuid.uuid4()]
+            async with await daemon.store.connect() as conn:
+                for item_id in ids:
+                    await conn.execute(
+                        """INSERT INTO items(id,kind,name,classification,archived_at)
+                           VALUES (%s,'file','photo.jpg','unknown',now())""",
+                        (item_id,),
+                    )
+                    await conn.execute(
+                        "INSERT INTO analysis_jobs(item_id,status,safety) VALUES (%s,'complete','safe')",
+                        (item_id,),
+                    )
+                await conn.execute(
+                    """INSERT INTO metadata(item_id,namespace,key,value,source)
+                       VALUES (%s,'image','capture_date','"2020-01-02"'::jsonb,'test')""",
+                    (ids[0],),
+                )
+            listed = await daemon.store.portal_list(
+                item_kind="media", chronological=True
+            )
+            assert listed["items"][0]["date"] == "2020-01-02"
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE metadata SET item_id=%s,value='\"2021-02-03\"'::jsonb WHERE item_id=%s",
+                    (ids[1], ids[0]),
+                )
+                await conn.execute(
+                    "UPDATE items SET browse_dates_indexed=false,browse_capture_date=NULL"
+                )
+            await daemon.store.initialize()
+            listed = await daemon.store.portal_list(
+                item_kind="media", chronological=True
+            )
+            assert listed["items"][0]["id"] == str(ids[1])
+            assert listed["items"][0]["date"] == "2021-02-03"
+            async with await daemon.store.connect() as conn:
+                await conn.execute("DELETE FROM metadata WHERE item_id=%s", (ids[1],))
+            assert all(
+                item["date_source"] == "ingest"
+                for item in (await daemon.store.portal_list())["items"]
+            )
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
     async def run():
         await daemon.initialize()
@@ -217,6 +268,8 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
                 await conn.execute("""INSERT INTO items(id,kind,name,classification)
                        SELECT md5(n::text)::uuid,'file','photo.jpg','unknown'
                        FROM generate_series(1,10000) n""")
+                await conn.execute("""INSERT INTO analysis_jobs(item_id,status,safety)
+                       SELECT id,'complete','safe' FROM items""")
                 await conn.execute(
                     """INSERT INTO metadata(item_id,namespace,key,value,source)
                        SELECT id,'image','capture_date','"2020-01-01"'::jsonb,'test'
@@ -235,7 +288,9 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
                     plan = await execute(
                         conn, "EXPLAIN (ANALYZE,FORMAT JSON) " + query, params
                     )
-                    plans.append((await plan.fetchone())["QUERY PLAN"][0]["Plan"])
+                    explained = (await plan.fetchone())["QUERY PLAN"][0]
+                    assert "JIT" not in explained
+                    plans.append(explained["Plan"])
                 return result
 
             monkeypatch.setattr(psycopg.AsyncConnection, "execute", inspect)
@@ -253,7 +308,7 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
                     yield from scans(child)
 
             assert plans
-            assert max(scans(plans[0])) <= 31
+            assert max(scans(plans[0]), default=0) <= 31
             async with await daemon.store.connect() as conn:
                 await conn.execute("""UPDATE items SET classification='nsfw'
                        WHERE id IN (SELECT id FROM items ORDER BY id LIMIT 8)""")
@@ -271,7 +326,7 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
                 for child in plan.get("Plans", []):
                     yield from date_sorts(child)
 
-            assert max(date_sorts(plans[-1])) <= flagged["total"] + 1
+            assert max(date_sorts(plans[-1]), default=0) <= flagged["total"] + 1
         finally:
             await daemon.shutdown()
 
@@ -407,7 +462,7 @@ def test_video_capture_dates_override_archive_timestamp(daemon, tmp_path, monkey
                     await daemon.store.backfill_capture_date()
             assert await daemon.store.backfill_capture_date()
             assert not await daemon.store.backfill_capture_date()
-            listing = (await daemon.store.portal_list())["items"][0]
+            listing = (await daemon.store.portal_list(query="Serena"))["items"][0]
             assert (listing["date"], listing["date_source"]) == (
                 "2020-06-07",
                 "capture",
@@ -424,6 +479,49 @@ def test_video_capture_dates_override_archive_timestamp(daemon, tmp_path, monkey
             assert (await daemon.store.portal_item(item["item_id"]))[
                 "date"
             ] == "2020-06-07"
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_normal_browse_hides_unprocessed_and_unclassified_media(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4() for _ in range(6)]
+            async with await daemon.store.connect() as conn:
+                for item_id in ids:
+                    await conn.execute(
+                        """INSERT INTO items(id,kind,name,classification,archived_at)
+                           VALUES (%s,'file','photo.jpg','unknown',now())""",
+                        (item_id,),
+                    )
+                    await daemon.store._add_tags(conn, item_id, ["photo"], "user")
+                for item_id, status, safety, reviewed in zip(
+                    ids,
+                    ["queued", "complete", "complete", "complete", "skipped"],
+                    [None, "safe", "uncertain", "uncertain", None],
+                    [None, None, None, False, None],
+                ):
+                    await conn.execute(
+                        """INSERT INTO analysis_jobs(item_id,status,safety,reviewed_nsfw)
+                           VALUES (%s,%s,%s,%s)""",
+                        (item_id, status, safety, reviewed),
+                    )
+            browse = await daemon.store.portal_list(
+                item_kind="media", timeline=True, chronological=True
+            )
+            assert {item["id"] for item in browse["items"]} == {
+                str(ids[1]),
+                str(ids[3]),
+            }
+            assert browse["total"] == 2
+            assert sum(year["count"] for year in browse["timeline"]) == 2
+            search = await daemon.store.portal_list(item_kind="media", query="photo")
+            assert {item["id"] for item in search["items"]} == {
+                str(item_id) for item_id in ids
+            }
         finally:
             await daemon.shutdown()
 
@@ -474,6 +572,10 @@ def test_media_timeline_matches_filtered_page_offsets(daemon):
                     await conn.execute(
                         """INSERT INTO items(id,kind,name,classification,created_at)
                            VALUES (%s,'file','photo','unknown','2021-01-01')""",
+                        (item_id,),
+                    )
+                    await conn.execute(
+                        "INSERT INTO analysis_jobs(item_id,status,safety) VALUES (%s,'complete','safe')",
                         (item_id,),
                     )
                     if index < 60:
@@ -559,6 +661,10 @@ def test_system_collections_hide_archive_and_preserve_favorites(daemon):
                            VALUES (%s,'file','photo','unknown',now())""",
                         (item_id,),
                     )
+                    await conn.execute(
+                        "INSERT INTO analysis_jobs(item_id,status,safety) VALUES (%s,'complete','safe')",
+                        (item_id,),
+                    )
             listed = await daemon.store.portal_collections()
             roles = {
                 entry["system_role"]: entry["id"] for entry in listed["collections"]
@@ -617,7 +723,7 @@ def test_system_collections_hide_archive_and_preserve_favorites(daemon):
     asyncio.run(run())
 
 
-def test_search_matches_tag_components_and_close_spelling(daemon):
+def test_search_matches_tag_components_without_close_spelling(daemon):
     async def run():
         await daemon.initialize()
         try:
@@ -634,15 +740,67 @@ def test_search_matches_tag_components_and_close_spelling(daemon):
             assert {item["id"] for item in result["items"]} == {
                 str(ids[0]),
                 str(ids[1]),
-                str(ids[2]),
             }
+            assert [
+                item["id"]
+                for item in (await daemon.store.portal_list(query="red_shirt"))["items"]
+            ] == [str(ids[0])]
         finally:
             await daemon.shutdown()
 
     asyncio.run(run())
 
 
-def test_fuzzy_search_across_fields_and_views(daemon):
+def test_search_requires_first_term_and_ranks_tag_matches(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            ids = [uuid.uuid4() for _ in range(7)]
+            tag_sets = [
+                ["beach", "pool", "towel"],
+                ["beach", "pool", "beach_towel"],
+                ["beach", "pool"],
+                ["beach", "swimming_pool"],
+                ["beach"],
+                ["pool", "towel"],
+                ["foot", "ball"],
+            ]
+            async with await daemon.store.connect() as conn:
+                for item_id, tags in zip(ids, tag_sets):
+                    await conn.execute(
+                        """INSERT INTO items(id,kind,name,classification)
+                           VALUES (%s,'file','unrelated.jpg','unknown')""",
+                        (item_id,),
+                    )
+                    await daemon.store._add_tags(conn, item_id, tags, "user")
+            result = await daemon.store.portal_list(
+                item_kind="media", query="beach, pool, towel"
+            )
+            assert [item["id"] for item in result["items"]] == [
+                str(item_id) for item_id in ids[:5]
+            ]
+            assert not (await daemon.store.portal_list(query="football"))["items"]
+            assert [
+                item["id"]
+                for item in (await daemon.store.portal_list(query="shirt"))["items"]
+            ] == []
+            async with await daemon.store.connect() as conn:
+                await daemon.store._add_tags(conn, ids[4], ["pool"], "user")
+                await daemon.store._add_tags(
+                    conn, ids[6], ["beach", "towel", "beach_sand"], "user"
+                )
+            ranked = (await daemon.store.portal_list(query="beach pool towel sand"))[
+                "items"
+            ]
+            positions = {item["id"]: index for index, item in enumerate(ranked)}
+            assert positions[str(ids[4])] < positions[str(ids[6])]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_strict_search_across_fields_and_views(daemon):
     async def run():
         await daemon.initialize()
         try:
@@ -689,17 +847,17 @@ def test_fuzzy_search_across_fields_and_views(daemon):
                 )
             for query, expected in (
                 ("tionsun", {ids[0]}),
-                ("tionsut", {ids[0]}),
+                ("tionsut", set()),
                 ("vacationsunset.jgp", {ids[0]}),
-                ("waterfll", {ids[1]}),
+                ("waterfll", set()),
                 ("RED_SHIRT", {ids[1], ids[2]}),
-                ("shrit", {ids[1], ids[2]}),
-                ("burtterfly", {ids[3]}),
-                ("evergren", {ids[4]}),
-                ("lighthouze", {ids[5]}),
+                ("shrit", set()),
+                ("butterfly", {ids[3]}),
+                ("evergreen", set()),
+                ("lighthouse", set()),
                 ("example.cmo", {ids[5]}),
-                ("peneolpe", {ids[6]}),
-                ("waterfll shrit", {ids[1]}),
+                ("penelope", {ids[6]}),
+                ("waterfll shrit", set()),
             ):
                 expected = {str(item_id) for item_id in expected}
                 assert {
@@ -780,6 +938,8 @@ def test_trash_queue_search_and_recovery(daemon, monkeypatch):
                         ),
                     )
                 await daemon.store._add_tags(conn, ids[1], ["red_shirt"], "user")
+                await daemon.store._add_tags(conn, ids[0], ["shirt", "blue"], "user")
+                await daemon.store._add_tags(conn, ids[3], ["red_shirt"], "user")
             listing = await daemon.store.trash_list()
             assert [item["id"] for item in listing["items"]] == [
                 str(ids[3]),
@@ -789,7 +949,12 @@ def test_trash_queue_search_and_recovery(daemon, monkeypatch):
             assert [
                 item["id"]
                 for item in (await daemon.store.trash_list(query="shirt"))["items"]
-            ] == [str(ids[1])]
+            ] == [str(ids[0]), str(ids[3]), str(ids[1])]
+            assert [
+                item["id"]
+                for item in (await daemon.store.trash_list(query="shirt blue"))["items"]
+            ] == [str(ids[0]), str(ids[3]), str(ids[1])]
+            assert not (await daemon.store.trash_list(query="football shirt"))["items"]
             assert (await daemon.store.trash_queue_purge(True))["queued"] == 3
             assert not (await daemon.store.trash_list())["items"]
             assert (await daemon.store.trash_purge_status())["pending"] == 3
@@ -2372,9 +2537,12 @@ def test_cyapi_private_portal_auth_and_browsing(daemon, tmp_path, monkeypatch):
                     assert (await daemon.search(query))["items"][0]["id"] == visible[
                         "item_id"
                     ]
-                all_items = (await client.post("/canalave/api/browse", json={})).json()[
+                assert not (await client.post("/canalave/api/browse", json={})).json()[
                     "items"
                 ]
+                all_items = (
+                    await client.post("/canalave/api/browse", json={"query": "Serena"})
+                ).json()["items"]
                 by_id = {row["id"]: row for row in all_items}
                 assert set(by_id) == {visible["item_id"], pending["item_id"]}
                 assert by_id[visible["item_id"]]["analysis_status"] == "complete"
