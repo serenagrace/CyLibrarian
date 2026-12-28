@@ -4116,23 +4116,13 @@ class Store:
                          dc.item_id=i.id AND dc.status='suggested'
                          AND NOT EXISTS (SELECT 1 FROM series s WHERE s.item_id=i.id)))
                    AND (%s::uuid IS NOT NULL OR NOT EXISTS (
-                       SELECT 1 FROM collection_items ci JOIN collections c ON c.id=ci.collection_id
+                       SELECT 1 FROM effective_collections ci JOIN collections c ON c.id=ci.collection_id
                        WHERE c.system_role='archive'
-                         AND (ci.item_id=i.id OR ci.item_id IN (
-                             SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id))
-                         AND NOT EXISTS (
-                             SELECT 1 FROM series_collection_overrides sco
-                             WHERE sco.series_id=i.id AND sco.collection_id=ci.collection_id
-                               AND NOT sco.included)))
+                         AND ci.item_id=i.id))
                    AND (%s::uuid IS NULL OR EXISTS (
-                       SELECT 1 FROM collection_items ci
+                       SELECT 1 FROM effective_collections ci
                        WHERE ci.collection_id=%s::uuid
-                         AND (ci.item_id=i.id OR ci.item_id IN (
-                           SELECT sm.item_id FROM series_members sm WHERE sm.series_id=i.id))
-                         AND NOT EXISTS (
-                           SELECT 1 FROM series_collection_overrides sco
-                           WHERE sco.series_id=i.id AND sco.collection_id=ci.collection_id
-                             AND NOT sco.included)))
+                         AND ci.item_id=i.id))
                    AND (%s::uuid IS NULL OR i.id != %s::uuid)
                    AND (%s = '' OR EXISTS (
                        SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
@@ -4140,14 +4130,14 @@ class Store:
                    AND (cardinality(%s::text[]) = 0 OR EXISTS (
                        SELECT 1 FROM item_contributors ic WHERE ic.item_id=i.id
                        AND ic.contributor_key=ANY(%s::text[])))
-                   AND NOT EXISTS (
+                   AND (cardinality(%s::text[]) = 0 OR NOT EXISTS (
                        SELECT 1 FROM unnest(%s::text[]) wanted
                        WHERE NOT EXISTS (
                            SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
-                           WHERE it.item_id=i.id AND t.name=wanted))
-                   AND NOT EXISTS (
+                           WHERE it.item_id=i.id AND t.name=wanted)))
+                   AND (cardinality(%s::text[]) = 0 OR NOT EXISTS (
                        SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
-                       WHERE it.item_id=i.id AND t.name=ANY(%s::text[]))
+                       WHERE it.item_id=i.id AND t.name=ANY(%s::text[])))
                    """
         async with await self.connect() as conn:
             await conn.execute("SET LOCAL jit=off")
@@ -4170,12 +4160,14 @@ class Store:
                 contributors,
                 contributors,
                 include_tags,
+                include_tags,
+                exclude_tags,
                 exclude_tags,
             )
             search = (
                 PORTAL_SEARCH
                 if query
-                else "filtered AS MATERIALIZED (SELECT * FROM candidates)"
+                else "filtered AS NOT MATERIALIZED (SELECT * FROM candidates)"
             )
             if query:
                 parameters += (terms,)
@@ -4238,10 +4230,20 @@ class Store:
                 else "date"
             )
             cur = await conn.execute(
-                f"""WITH candidates AS MATERIALIZED (
+                f"""WITH effective_collections AS MATERIALIZED (
+                       SELECT expanded.item_id,expanded.collection_id FROM (
+                           SELECT item_id,collection_id FROM collection_items
+                           UNION
+                           SELECT sm.series_id,ci.collection_id FROM collection_items ci
+                           JOIN series_members sm ON sm.item_id=ci.item_id
+                       ) expanded WHERE NOT EXISTS (
+                           SELECT 1 FROM series_collection_overrides sco
+                           WHERE sco.series_id=expanded.item_id
+                             AND sco.collection_id=expanded.collection_id AND NOT sco.included)
+                   ), candidates AS {"MATERIALIZED" if query else "NOT MATERIALIZED"} (
                        SELECT {candidate_columns} FROM items i WHERE {filters}
                    ), {search},
-                   dated AS MATERIALIZED (
+                   dated AS NOT MATERIALIZED (
                        SELECT i.*,
                            COALESCE(i.browse_capture_date,i.browse_file_date,
                                to_char(COALESCE(i.archived_at,i.created_at) AT TIME ZONE 'UTC','YYYY-MM-DD')) AS date,

@@ -142,7 +142,9 @@ an item from Favorites; the web grid has no favorite controls.
 
 **What keeps browse responsive?** Capture and archive-member dates are projected
 transactionally when their source records change, instead of being reconstructed
-for every page. Browse transactions disable PostgreSQL JIT compilation because
+for every page. Collection membership is resolved once per request, including
+series overrides, and empty tag filters skip tag lookups.
+Browse transactions disable PostgreSQL JIT compilation because
 its startup cost dominates these short requests; other database workloads keep
 their existing settings. Returning from an unchanged item view reuses the loaded
 web grid. Bulk actions retain unaffected cards and anchor the visible position.
