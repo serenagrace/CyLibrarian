@@ -11,19 +11,45 @@ class Element {
     this.listeners = {};
     this.attributes = {};
     this.dataset = {};
+    this.style = {};
     this.checked = false;
     this.hidden = true;
     this.value = "";
     this.classList = {add() {}, toggle() {}};
   }
-  append(...children) { this.children.push(...children); }
-  replaceChildren(...children) { this.children = children; }
+  append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } }
+  prepend(...children) { for (const child of children) child.parent = this; this.children.unshift(...children); }
+  replaceChildren(...children) { this.children = []; this.append(...children); }
+  remove() {
+    if (!this.parent) return;
+    const index = this.parent.children.indexOf(this);
+    if (index >= 0) this.parent.children.splice(index, 1);
+    this.parent = null;
+  }
+  before(element) { element.parent = this.parent; this.parent.children.splice(this.parent.children.indexOf(this), 0, element); }
+  insertBefore(element, next) {
+    if (element.parent) element.remove();
+    element.parent = this;
+    this.children.splice(this.children.indexOf(next), 0, element);
+  }
   addEventListener(name, callback) { this.listeners[name] = callback; }
   setAttribute(name, value) { this.attributes[name] = value; }
   removeAttribute(name) { delete this.attributes[name]; }
+  setPointerCapture() {}
+  getBoundingClientRect() { return {top: 100, bottom: 200, height: 100}; }
   contains() { return false; }
   get options() { return this.children; }
-  querySelectorAll() {
+  querySelector(selector) {
+    return this.children.find(child =>
+      selector === ".no-date-heading" ? child.className === "no-date-heading" :
+      selector === '.item[data-undated="true"]' ? child.className === "item" && child.dataset.undated === "true" :
+      selector === ".grid" ? child.className === "grid" : false) || null;
+  }
+  querySelectorAll(selector) {
+    if (selector === ".item") return this.children.flatMap(child => [
+      ...(child.className === "item" ? [child] : []),
+      ...(child.querySelectorAll?.(".item") || [])
+    ]);
     return this.children.flatMap(child => [
       ...(child.tag === "input" && child.type === "checkbox" ? [child] : []),
       ...(child.querySelectorAll?.() || [])
@@ -43,16 +69,49 @@ const navigation = ["browse", "tag-page", "reviews", "pending-review", "faces", 
 });
 const ingest = new Element("button");
 ingest.dataset.panel = "ingest";
+const sideEntries = ["photos-browse", "text-browse", "settings"].map(side => {
+  const entry = new Element("button");
+  entry.dataset.side = side;
+  return entry;
+});
+const sections = [new Element("details"), new Element("details"), new Element("details")];
+const location = new URL("https://canalave.test/canalave/");
+const listeners = {};
+const entries = [{state: {}, url: location.href}];
+let position = 0;
+const history = {
+  get state() { return entries[position].state; },
+  pushState(state, unused, path) {
+    location.href = new URL(path, location.href).href;
+    entries.splice(++position);
+    entries.push({state, url: location.href});
+  },
+  replaceState(state, unused, path) {
+    location.href = new URL(path, location.href).href;
+    entries[position] = {state, url: location.href};
+  },
+  back() {
+    if (!position) return;
+    const entry = entries[--position];
+    location.href = entry.url;
+    listeners.popstate({state: entry.state});
+  }
+};
 const context = vm.createContext({
   document: {
     getElementById: $,
     createElement: tag => new Element(tag),
     createTextNode: text => ({textContent: text}),
-    querySelectorAll: selector => selector.startsWith("nav[") ? navigation : selector === "[data-panel]" ? [...navigation, ingest] : []
+    querySelectorAll: selector => selector.startsWith("nav[") ? navigation :
+      selector === "[data-panel]" ? [...navigation, ingest] :
+      selector === "[data-side]" ? sideEntries :
+      selector === ".sidebar-sections > details" ? sections : []
   },
-  window: {addEventListener() {}},
-  location: new URL("https://canalave.test/canalave/"),
-  history: {pushState() {}, replaceState() {}},
+  window: {
+    addEventListener(name, callback) { listeners[name] = callback; },
+    scrollBy(x, y) { this.scrollAdjustment = (this.scrollAdjustment || 0) + y; }
+  },
+  location, history,
   URL, URLSearchParams, AbortController, console, process,
   Option: function(text, value) { this.textContent = text; this.value = value; },
   fetch: () => new Promise(() => {}),
@@ -63,12 +122,23 @@ context.assert = assert;
 context.$ = $;
 context.navigation = navigation;
 context.ingest = ingest;
+context.sideEntries = sideEntries;
+context.sections = sections;
 context.tick = () => new Promise(resolve => setImmediate(resolve));
 const deadline = setTimeout(() => { throw new Error("Portal test did not finish"); }, 5000);
 context.finish = () => clearTimeout(deadline);
 
 vm.runInContext(`
 (async () => {
+  sections[0].open = true;
+  sections[1].open = true;
+  sections[1].listeners.toggle();
+  assert.equal(sections[0].open, false, "opening a sidebar section closes the others");
+  selectSidebar("text-browse");
+  assert.equal(sideEntries[1].attributes["aria-current"], "page");
+  selectSidebar("photos-browse");
+  assert.equal(sideEntries[0].attributes["aria-current"], "page");
+  assert.equal(sideEntries[1].attributes["aria-current"], undefined);
   const calls = [];
   api = (path, body, signal) => new Promise((resolve, reject) => {
     calls.push({path, body, signal, resolve, reject});
@@ -85,14 +155,16 @@ vm.runInContext(`
   assert.equal(calls[5].body.offset, 30);
   assert.equal(calls[5].body.include_nsfw, true);
   assert.equal(calls[5].body.nsfw_only, false);
-  calls[3].resolve({collections: []});
-  calls[4].resolve({contributors: ["Serena"]});
   calls[5].resolve({total: 60, more: false, items: [
     {id: "video", name: "clip.mp4", kind: "file", archived_at: true},
     {id: "photo", name: "photo.jpg", kind: "file", archived_at: true},
     {id: "other", name: "archive.zip", kind: "file", archived_at: true}
   ]});
   assert.equal(await latest, true);
+  assert($("results").querySelector(".grid"), "media must render without waiting for filter requests");
+  calls[3].resolve({collections: []});
+  calls[4].resolve({contributors: ["Serena"]});
+  await tick();
   const rendered = $("results").children;
   calls[0].resolve({collections: []});
   calls[1].resolve({contributors: []});
@@ -101,6 +173,33 @@ vm.runInContext(`
   assert.equal($("results").children, rendered, "stale requests must not replace results");
   const choices = $("results").querySelectorAll();
   assert.equal(choices.map(choice => choice.value).join(","), "video,photo");
+  const testGrid = document.createElement("div");
+  renderBrowseItems(testGrid, [
+    {id: "dated", name: "dated.jpg", date: "2019-01-01", date_source: "capture"},
+    {id: "undated", name: "undated.jpg", date: "2025-01-01", date_source: "ingest"}
+  ], new Set(), 29);
+  updateNoDateHeading(testGrid);
+  assert.equal(testGrid.children.map(child => child.className).join(","), "item,no-date-heading,item");
+  assert.equal(testGrid.children[2].dataset.index, "30");
+  assert.equal(testGrid.children[2].dataset.date, "");
+  updateNoDateHeading(testGrid);
+  assert.equal(testGrid.children.length, 3, "heading must not duplicate during pagination");
+  assert.equal($("date-rail").listeners.pointerdown, undefined, "rail background must not intercept scrolling");
+  assert.equal(typeof $("date-handle").listeners.pointerdown, "function");
+  const liveGrid = $("results").querySelector(".grid");
+  const anchor = liveGrid.querySelectorAll(".item")[0];
+  anchor.getBoundingClientRect = () => ({top: 100 + liveGrid.children.indexOf(anchor) * 100, bottom: 200});
+  timelineStart = 60;
+  timelineEnd = 63;
+  timelineTotal = 100;
+  currentBrowsePayload = {item_kind: "media"};
+  browseController = new AbortController();
+  $("browse").hidden = false;
+  api = async () => ({items: [{id: "earlier", name: "earlier.jpg", date_source: "capture"}]});
+  await loadPreviousBrowse();
+  assert.equal(timelineStart, 30);
+  assert.equal(liveGrid.children[0].dataset.index, "30");
+  assert.equal(window.scrollAdjustment, 100, "prepending preserves the visible anchor");
   choices[0].checked = true;
   choices[0].listeners.change();
   assert(browseSelected.has("video"));
@@ -134,16 +233,32 @@ vm.runInContext(`
   assert.equal(reloads, 0, "progress polling must not reload browse or change its offset");
   assert.equal(offset, 30);
   assert.equal($("results").children, rendered);
+  api = async () => ({
+    state: "running", analysis: {}, analysis_eta_seconds: null,
+    analysis_eta_reason: "No timed analysis samples", average_analysis_seconds: null,
+    average_ingest_uptime_seconds: null,
+    remote_worker_statistics: {files_processed: 2, untimed_files: 2, average_seconds: null, workers: []}
+  });
+  await status();
+  assert($("analysis-eta").textContent.includes("No timed analysis samples"));
+  assert($("status").textContent.includes("No timing reported; update the worker"));
 
   await setLibraryKind("text");
   assert.equal(navigation.filter(entry => !entry.hidden).map(entry => entry.dataset.panel).join(","), "browse,trash");
   api = async path => path === "inbox-pending" ? {jobs: []} : {state: "running", analysis: {}};
-  $("portal-menu").open = true;
   ingest.listeners.click();
   await tick();
   assert.equal($("ingest").hidden, false);
-  assert.equal($("portal-menu").open, false);
   assert.equal($("message").textContent, "");
+  panel("collection-page");
+  $("page-title").textContent = "Collections";
+  showItem = async () => { panel("item-page"); };
+  await openItem("00000000-0000-0000-0000-000000000001");
+  assert.equal($("item-page").hidden, false);
+  await backFromItem();
+  await tick();
+  assert.equal($("collection-page").hidden, false, "browser Back restores the previous view");
+  assert.equal($("page-title").textContent, "Collections");
   await setLibraryKind("media");
   assert(navigation.every(entry => !entry.hidden));
   let resolveBrowse;
@@ -153,7 +268,7 @@ vm.runInContext(`
   resolveBrowse(true);
   await starting;
   assert.equal($("trash").hidden, false, "late login browse must not override navigation");
-  assert.equal($("portal-menu").hidden, false);
+  assert.equal($("logout").hidden, false);
   let resolveStatus;
   api = () => new Promise(resolve => { resolveStatus = resolve; });
   const pendingStatus = status();
@@ -161,7 +276,7 @@ vm.runInContext(`
   resolveStatus({state: "running", archived_files: 999});
   await pendingStatus;
   assert.equal($("archive-stats").textContent, "", "late status must not repopulate logged-out UI");
-  assert.equal($("portal-menu").hidden, true);
+  assert.equal($("logout").hidden, true);
   finish();
 })().catch(error => { finish(); console.error(error); process.exitCode = 1; });
 `, context);

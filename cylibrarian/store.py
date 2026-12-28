@@ -3859,31 +3859,53 @@ class Store:
                 "i.id,i.name,i.kind,i.classification,i.archived_at,i.created_at"
                 + (",i.content" if query else "")
             )
+            capture_order = chronological and item_kind == "media"
             order = (
                 "lower(coalesce(td.title,i.name)),i.id"
                 if item_kind == "text"
                 else (
-                    "i.date DESC, i.id DESC"
-                    if chronological
-                    else "CASE WHEN i.date_source='ingest' THEN 1 ELSE 0 END, i.date DESC, i.id DESC"
+                    "CASE WHEN i.date_source='capture' THEN 0 ELSE 1 END, "
+                    "CASE WHEN i.date_source='capture' THEN i.date END DESC NULLS LAST, i.id DESC"
+                    if capture_order
+                    else (
+                        "i.date DESC, i.id DESC"
+                        if chronological
+                        else "CASE WHEN i.date_source='ingest' THEN 1 ELSE 0 END, i.date DESC, i.id DESC"
+                    )
                 )
             )
             result_order = (
                 "lower(coalesce(result.text_title,result.name)),result.id"
                 if item_kind == "text"
                 else (
-                    "result.date DESC,result.id DESC"
-                    if chronological
-                    else "CASE WHEN result.date_source='ingest' THEN 1 ELSE 0 END,result.date DESC,result.id DESC"
+                    "CASE WHEN result.date_source='capture' THEN 0 ELSE 1 END, "
+                    "CASE WHEN result.date_source='capture' THEN result.date END DESC NULLS LAST, result.id DESC"
+                    if capture_order
+                    else (
+                        "result.date DESC,result.id DESC"
+                        if chronological
+                        else "CASE WHEN result.date_source='ingest' THEN 1 ELSE 0 END,result.date DESC,result.id DESC"
+                    )
                 )
             )
+            year_expression = (
+                "CASE WHEN date_source='capture' THEN left(date, 4) ELSE 'No Date' END"
+                if capture_order
+                else "left(date, 4)"
+            )
             timeline_sql = (
-                """, (SELECT COALESCE(json_agg(row_to_json(years) ORDER BY years.year DESC),
-                                      '[]'::json)
-                      FROM (SELECT left(date, 4) AS year, count(*) AS count
-                            FROM date_filtered GROUP BY left(date, 4)) years) AS timeline"""
+                f""", (SELECT COALESCE(json_agg(row_to_json(years)
+                                                ORDER BY (years.year='No Date'), years.year DESC),
+                                       '[]'::json)
+                       FROM (SELECT {year_expression} AS year, count(*) AS count
+                             FROM date_filtered GROUP BY 1) years) AS timeline"""
                 if timeline
                 else ""
+            )
+            filtered_date = (
+                "CASE WHEN date_source='capture' THEN date END"
+                if capture_order
+                else "date"
             )
             cur = await conn.execute(
                 f"""WITH candidates AS MATERIALIZED (
@@ -3901,8 +3923,8 @@ class Store:
                        LEFT JOIN capture_dates video ON video.item_id=i.id AND video.namespace='video'
                        LEFT JOIN file_dates f ON f.item_id=i.id
                    ), date_filtered AS MATERIALIZED (
-                       SELECT * FROM dated WHERE (%s::text IS NULL OR date >= %s::text)
-                           AND (%s::text IS NULL OR date <= %s::text)
+                       SELECT * FROM dated WHERE (%s::text IS NULL OR ({filtered_date}) >= %s::text)
+                           AND (%s::text IS NULL OR ({filtered_date}) <= %s::text)
                    ), page AS MATERIALIZED (
                        SELECT i.* FROM date_filtered i
                        LEFT JOIN text_documents td ON td.item_id=i.id

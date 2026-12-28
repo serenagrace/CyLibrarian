@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from PIL import Image
 
-from .inbox import IMAGE_SUFFIXES
+from .inbox import IMAGE_SUFFIXES, VIDEO_SUFFIXES
 from .media import ImagePreviewCache, MediaError, VideoCache
 from .portal_auth import load_credentials, verify_password
 from .remote_auth import load_token
@@ -311,6 +311,9 @@ def create_router(context):
                         "worker_claim",
                         "worker_complete",
                         "mobile_queue",
+                        "portal_list",
+                        "portal_collections",
+                        "portal_contributors",
                     }
                     else 15
                 ),
@@ -599,7 +602,7 @@ def create_router(context):
                 or not filename.isprintable()
                 or len(filename.encode("utf-8")) > 160
                 or not (
-                    Path(filename).suffix.lower() in IMAGE_SUFFIXES
+                    Path(filename).suffix.lower() in IMAGE_SUFFIXES | VIDEO_SUFFIXES
                     or filename.lower().endswith((".tgz", ".tar.gz"))
                 )
             ):
@@ -842,6 +845,22 @@ def create_router(context):
             except OSError:
                 os.close(fd)
                 raise HTTPException(404) from None
+        preview_headers = None
+        if preview:
+            etag = (
+                f'"preview-v1-{digest}-{info.st_size:x}-'
+                f"{info.st_mtime_ns:x}-{info.st_ctime_ns:x}-"
+                f'{hashlib.sha256(item["name"].encode()).hexdigest()[:16]}"'
+            )
+            preview_headers = {
+                **SECURITY_HEADERS,
+                "Cache-Control": "private, max-age=0, must-revalidate",
+                "ETag": etag,
+                "Vary": "Cookie",
+            }
+            if request.headers.get("if-none-match") == etag:
+                os.close(fd)
+                return Response(status_code=304, headers=preview_headers)
         if playback or (preview and is_video_name):
             if not video_type:
                 os.close(fd)
@@ -904,7 +923,7 @@ def create_router(context):
             return Response(
                 preview_data,
                 media_type="image/jpeg",
-                headers=SECURITY_HEADERS,
+                headers=preview_headers,
             )
         else:
             derived_type = None
@@ -951,7 +970,7 @@ def create_router(context):
         if not inline:
             media_type = "application/octet-stream"
         headers = {
-            **SECURITY_HEADERS,
+            **(preview_headers if preview else SECURITY_HEADERS),
             "Content-Disposition": (
                 "inline" if inline else 'attachment; filename="canalave-download"'
             ),

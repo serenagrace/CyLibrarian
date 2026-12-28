@@ -17,6 +17,7 @@ import pytest
 from PIL import Image
 from test_canalave import daemon
 
+from cylibrarian.daemon import parallel_analysis_eta
 from cylibrarian.inbox import Inbox
 
 
@@ -524,8 +525,25 @@ def test_status_counts_files_and_estimates_current_analysis_queue(daemon):
             assert status["disk_usage_bytes"] > 0
             assert status["submission_jobs"] == {"complete": 4}
             assert len(status["recent_submissions"]) == 4
+            daemon.remote_worker.enabled = True
+            client = daemon.remote_worker._client(str(uuid.uuid4()))
+            waiting = await daemon.ingest_status()
+            assert waiting["analysis_eta_seconds"] is None
+            assert "timing samples" in waiting["analysis_eta_reason"]
+            daemon.remote_worker.statistics[client].update(
+                completed=1, timed=1, seconds=5
+            )
+            parallel = await daemon.ingest_status()
+            assert parallel["analysis_eta_seconds"] == pytest.approx(10)
+            daemon.local_batch.add(uuid.UUID(ids[1]))
+            reserved = await daemon.ingest_status()
+            assert reserved["analysis_eta_seconds"] == pytest.approx(20)
+            daemon.local_batch.clear()
+            daemon.remote_worker.clients.clear()
             await daemon.inbox.set_state("paused")
-            assert (await daemon.ingest_status())["analysis_eta_seconds"] is None
+            paused = await daemon.ingest_status()
+            assert paused["analysis_eta_seconds"] is None
+            assert paused["analysis_eta_reason"] == "Ingest is not running"
             await daemon.inbox.set_state("running")
             async with await daemon.store.connect() as conn:
                 await conn.execute(
@@ -533,11 +551,31 @@ def test_status_counts_files_and_estimates_current_analysis_queue(daemon):
                        WHERE item_id=%s""",
                     (uuid.UUID(ids[1]),),
                 )
-            assert (await daemon.ingest_status())["analysis_eta_seconds"] is None
+            delayed = await daemon.ingest_status()
+            assert 300 <= delayed["analysis_eta_seconds"] <= 310
+            assert delayed["analysis_eta_reason"] is None
         finally:
             await daemon.shutdown()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("queued", "local_only", "local_reserved", "reserved_local_only", "workers", "eta"),
+    [
+        (1, 0, 0, 0, [(10, 0), (5, 0)], 5),
+        (7, 0, 0, 0, [(10, 0), (20, 0), (5, 0)], 20),
+        (3, 1, 0, 0, [(10, 0), (5, 0)], 10),
+        (5, 0, 3, 0, [(10, 0), (5, 2)], 30),
+        (4, 1, 2, 1, [(10, 0), (5, 1)], 20),
+    ],
+)
+def test_parallel_analysis_eta_respects_worker_speeds_and_reservations(
+    queued, local_only, local_reserved, reserved_local_only, workers, eta
+):
+    assert parallel_analysis_eta(
+        queued, local_only, local_reserved, reserved_local_only, workers
+    ) == pytest.approx(eta)
 
 
 def test_inbox_json_stays_internal_while_sidecars_wait_for_media(daemon, monkeypatch):

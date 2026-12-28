@@ -66,14 +66,20 @@ an unnamed group names its member faces. Merge groups when they represent the
 same person; both groups' fingerprints can then match future photos. Historical
 pending faces are reconsidered in the background. You can reassign or remove a
 face, or rename a person across the archive. Removing a face does not delete its photo; later
-reanalysis may detect it again. The Include NSFW switch is in Settings and at the
+reanalysis may detect it again. The NSFW switch is in Settings and at the
 bottom of the sidebar. It starts off at each login and changes only when toggled,
-not from links or browser history. The top-right Menu also contains Ingest and
-Log out. Appearance and accent colors are separate settings; the system accent
+not from links or browser history. Ingest and Log out are in the sidebar.
+Appearance and accent colors are separate settings; the system accent
 depends on what the browser exposes. Texts show only Browse and Trash navigation.
 Media selection supports photos and videos.
 Ingest progress updates do not reload the current browse page; search or navigate
 to refresh the listing.
+Media browse orders items by capture date, with items lacking one last under
+No Date, even when an ingest or archive-member date exists. Date-range filters
+match capture dates rather than these fallback dates.
+The date handle jumps through the infinite-scrolling library; drag the handle,
+not the surrounding rail. Browsers can cache previews privately, but revalidate
+each preview with the server, including its access and trash state.
 
 **Are duplicate imports tracked?** Ingest shows a cumulative duplicate-files
 discarded count. Exact-byte duplicates share one file; their contributors,
@@ -87,7 +93,14 @@ sums each photo's processing passes without waits for other photos. The local
 uptime average excludes remote work; remote averages use measured worker
 processing plus server finalization. Update desktop workers for timing reports.
 Older workers still complete jobs, but untimed jobs and legacy timing records
-do not contribute to averages.
+do not contribute to averages. The analysis queue ETA models the local worker
+and each connected desktop worker at its measured speed, including their
+reserved files and local-only work. It assumes workers remain connected at
+the same speed; an unfinished file counts as a full file because its remaining
+processing time is not reported. An unavailable estimate identifies a paused
+ingest, unavailable resources, missing worker timing samples, or an untracked
+lease awaiting expiry. Retry-delayed items are included using their next retry
+time; further failures or changes in concurrency can change the estimate.
 
 **How do series work?** Create a series from an archived item and add other
 items in the portal. A series can contain media files and text documents.

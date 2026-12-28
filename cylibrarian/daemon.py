@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import os
 import pwd
 import shlex
@@ -28,6 +29,38 @@ from .tagger import EnsembleTagger, LocalRuntime, Tagger
 from .vision import VisualAnalyzer
 
 logger = logging.getLogger(__name__)
+
+
+def parallel_analysis_eta(
+    queued, local_only, local_reserved, reserved_local_only, workers
+):
+    """Estimate completion time with serial workers and already-reserved jobs."""
+    reserved = [local_reserved, *(worker[1] for worker in workers[1:])]
+    speeds = [worker[0] for worker in workers]
+    reserved[0] += local_only - reserved_local_only
+    unassigned = max(0, queued - sum(reserved))
+
+    def fits(seconds):
+        capacity = [math.floor(seconds / speed) for speed in speeds]
+        return (
+            all(capacity[index] >= count for index, count in enumerate(reserved))
+            and sum(
+                max(0, available - count)
+                for available, count in zip(capacity, reserved)
+            )
+            >= unassigned
+        )
+
+    upper = sum(count * speed for count, speed in zip(reserved, speeds))
+    upper += unassigned * min(speeds)
+    lower = 0.0
+    for _ in range(60):
+        middle = (lower + upper) / 2
+        if fits(middle):
+            upper = middle
+        else:
+            lower = middle
+    return upper
 
 
 def private_directory(path, owner=None, allowed_owners=None):
@@ -562,19 +595,30 @@ class LibrarianDaemon(ServiceDaemon):
                 self.ingest_status_task = None
 
     async def _ingest_status(self):
-        result = await self.inbox.status()
+        local_only = set(self.remote_worker.local_only)
+        local_batch = set(self.local_batch)
+        jobs = {lease: job["client"] for lease, job in self.remote_worker.jobs.items()}
+        result = await self.inbox.status(local_only, local_batch)
         result["gpu_enabled"] = bool(self.runtime.gpu)
         result["connected_workers"] = self.remote_worker.connected()
         result["remote_worker_statistics"] = self.remote_worker.status()
         async with await self.store.connect() as conn:
             cursor = await conn.execute(
-                """SELECT avg(processing_seconds) AS seconds FROM analysis_metrics
-                   WHERE completed_at >= %s AND NOT remote""",
+                """SELECT avg(m.processing_seconds) FILTER (WHERE m.completed_at >= %s) AS uptime,
+                          avg(m.processing_seconds) FILTER (WHERE i.trashed_at IS NULL) AS historical
+                   FROM analysis_metrics m JOIN items i ON i.id=m.item_id
+                   WHERE NOT m.remote""",
                 (self.started_at,),
             )
-            result["average_ingest_uptime_seconds"] = (await cursor.fetchone())[
-                "seconds"
-            ]
+            local_timing = await cursor.fetchone()
+            result["average_ingest_uptime_seconds"] = local_timing["uptime"]
+            cursor = await conn.execute("""SELECT a.remote_lease FROM analysis_jobs a
+                   JOIN items i ON i.id=a.item_id
+                   WHERE a.status='queued' AND a.next_attempt_at <= now()
+                     AND a.remote_lease IS NOT NULL AND a.remote_lease_until > now()
+                     AND i.kind IN ('text','file') AND i.archived_at IS NOT NULL
+                     AND i.trashed_at IS NULL""")
+            leases = [row["remote_lease"] for row in await cursor.fetchall()]
         now = time.monotonic()
         task = self.disk_usage_task
         if task is not None and task.done():
@@ -595,18 +639,72 @@ class LibrarianDaemon(ServiceDaemon):
         result["active_seconds"] = self.work_seconds + (
             now - self.work_started if self.work_started is not None else 0
         )
-        average = result["average_analysis_seconds"]
         queued = result["queued_analysis"]
-        result["analysis_eta_seconds"] = (
-            0
-            if queued == 0
+        remote = result["remote_worker_statistics"]["workers"]
+        counts = {worker["id"]: 0 for worker in remote}
+        unknown_leases = False
+        for lease in leases:
+            client = str(jobs.get(lease))
+            if client not in counts:
+                unknown_leases = True
+            else:
+                counts[client] += 1
+        local_average = local_timing["uptime"] or local_timing["historical"]
+        workers = [(local_average, 0)] + [
+            (worker["average_seconds"], counts[worker["id"]]) for worker in remote
+        ]
+        timed = all(
+            speed is not None and math.isfinite(speed) and speed > 0
+            for speed, _ in workers
+        )
+        result["analysis_eta_seconds"] = None
+        if queued == 0:
+            result["analysis_eta_seconds"] = 0
+        elif (
+            result["state"] == "running"
+            and self.ingest_permit.is_set()
+            and timed
+            and not unknown_leases
+        ):
+            estimate = parallel_analysis_eta(
+                queued,
+                result["local_only_analysis"],
+                result["local_reserved_analysis"],
+                result["reserved_local_only_analysis"],
+                workers,
+            )
+            if result["delayed_analysis"]:
+                delayed = parallel_analysis_eta(
+                    result["delayed_analysis"],
+                    result["delayed_local_only_analysis"],
+                    0,
+                    0,
+                    [(speed, 0) for speed, _ in workers],
+                )
+                estimate = max(
+                    estimate,
+                    result["analysis_retry_wait_seconds"] + delayed,
+                )
+            result["analysis_eta_seconds"] = estimate
+        result["analysis_eta_reason"] = (
+            None
+            if result["analysis_eta_seconds"] is not None
             else (
-                average * queued
-                if average is not None
-                and result["state"] == "running"
-                and self.ingest_permit.is_set()
-                and not result["delayed_analysis"]
-                else None
+                "Ingest is not running"
+                if result["state"] != "running"
+                else (
+                    "Waiting for processing resources"
+                    if not self.ingest_permit.is_set()
+                    else (
+                        "Waiting for an untracked worker lease to expire"
+                        if unknown_leases
+                        else (
+                            "Waiting for timing samples from all connected workers"
+                            if remote and local_average
+                            else "No timed analysis samples"
+                        )
+                    )
+                )
             )
         )
         return result

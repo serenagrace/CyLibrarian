@@ -41,6 +41,15 @@ let moreLoading = false;
 let timelineTimer = null;
 let currentBrowsePayload = null;
 let viewerMessage = null;
+let selectedSide = "photos-browse";
+
+function selectSidebar(side) {
+  selectedSide = side;
+  document.querySelectorAll("[data-side]").forEach(entry => {
+    if (entry.dataset.side === side) entry.setAttribute("aria-current", "page");
+    else entry.removeAttribute("aria-current");
+  });
+}
 
 function message(text) {
   clearTimeout(messageTimer);
@@ -85,8 +94,6 @@ function showLogin() {
   navigationRevision++;
   browseController?.abort();
   statusRequest = null;
-  $("portal-menu").hidden = true;
-  $("portal-menu").open = false;
   $("sidebar").hidden = true;
   $("sidebar-toggle").hidden = true;
   $("filter-toggle").hidden = true;
@@ -164,7 +171,7 @@ function panel(name) {
   $("filter-toggle").hidden = name !== "browse";
   $("search-toggle").hidden = name !== "browse";
   $("date-rail").hidden = name !== "browse" || libraryKind !== "media";
-  const titles = {"browse": libraryKind === "text" ? "Text" : "Photos", "collection-page": "Collections",
+  const titles = {"browse": libraryKind === "text" ? "Text" : "Media", "collection-page": "Collections",
     "contributor-page": "Contributors", "tag-page": "Tags", "reviews": "Tag Review",
     "pending-review": "Pending", "faces": "Face Review", "face-gallery": "Faces",
     "ingest": "Ingest", "trash": "Trash", "settings-page": "Settings", "deletion-review": "Suggested Deletions"};
@@ -174,6 +181,57 @@ function panel(name) {
     else entry.removeAttribute("aria-current");
   });
 }
+function viewState() {
+  const panels = ["browse", "item-page", "tag-page", "reviews", "pending-review", "faces",
+    "face-gallery", "ingest", "trash", "collection-page", "contributor-page",
+    "deletion-review", "settings-page"];
+  const current = panels.find(name => !$(name).hidden) || "browse";
+  const item = location.pathname.match(/^\/canalave\/item\/([0-9a-f-]{36})$/i);
+  return {canalave: true, panel: current, item: item?.[1] || null, kind: libraryKind,
+    sidebar: selectedSide,
+    returnable: !!history.state?.returnable,
+    offset, scroll: window.scrollY, collection: $("collection-filter").value, activeTag, excludedItem,
+    contributors: [...contributorSelection], title: $("page-title").textContent,
+    fields: Object.fromEntries(["query", "date-from", "date-to", "include-tags", "exclude-tags",
+      "filter-contributors"].map(id => [id, $(id).value]))};
+}
+function rememberView() {
+  history.replaceState(viewState(), "", location.href);
+}
+function pushView(state = {}, path = browsePath()) {
+  rememberView();
+  history.pushState({canalave: true, ...state}, "", path);
+}
+async function restoreView(state) {
+  if (!state?.canalave) {
+    if (await browse()) await openCurrentPath();
+    return;
+  }
+  if (state.side) {
+    await navigateSide(state.side);
+    return;
+  }
+  libraryKind = state.kind || "media";
+  libraryNavigation();
+  selectSidebar(state.sidebar || (libraryKind === "text" ? "text-browse" : "photos-browse"));
+  contributorSelection = state.contributors || [];
+  contributorSelections[libraryKind] = contributorSelection;
+  offset = state.offset || 0;
+  activeTag = state.activeTag || "";
+  excludedItem = state.excludedItem || null;
+  for (const [id, value] of Object.entries(state.fields || {})) $(id).value = value;
+  $("collection-filter").value = state.collection || "";
+  if (state.panel === "item-page" && state.item) {
+    await showItem(state.item);
+  } else {
+    panel(state.panel || "browse");
+    if (state.panel === "browse") {
+      await browse();
+      if (Number.isFinite(state.scroll)) window.scrollTo({top: state.scroll});
+    }
+    if (state.title) $("page-title").textContent = state.title;
+  }
+}
 function libraryNavigation() {
   document.querySelectorAll('nav[aria-label="Portal sections"] [data-panel]').forEach((entry) => {
     entry.hidden = libraryKind === "text" && !["browse", "trash"].includes(entry.dataset.panel);
@@ -181,8 +239,7 @@ function libraryNavigation() {
 }
 document.querySelectorAll("[data-panel]").forEach((entry) => {
   entry.addEventListener("click", () => {
-    $("portal-menu").open = false;
-    if (location.pathname.startsWith("/canalave/item/")) history.pushState({}, "", browsePath());
+    pushView({panel: entry.dataset.panel, kind: libraryKind});
     panel(entry.dataset.panel);
     if (entry.dataset.panel === "ingest") run(status);
     if (entry.dataset.panel === "tag-page") run(loadTags);
@@ -213,8 +270,8 @@ async function startApp(showLogout) {
   $("nsfw-control").hidden = false;
   $("app").hidden = false;
   $("sidebar-toggle").hidden = false;
-  $("portal-menu").hidden = false;
   libraryNavigation();
+  selectSidebar("photos-browse");
   panel("browse");
   const navigation = navigationRevision;
   clearInterval(progressTimer);
@@ -244,7 +301,7 @@ function itemPath(id) {
 }
 function browsePath() { return `/canalave/${includeNsfw() ? "?nsfw=1" : ""}`; }
 async function openItem(id) {
-  history.pushState({}, "", itemPath(id));
+  pushView({panel: "item-page", item: id, kind: libraryKind, returnable: true}, itemPath(id));
   await showItem(id);
 }
 async function openCurrentPath() {
@@ -252,14 +309,18 @@ async function openCurrentPath() {
   if (match) await showItem(match[1]);
   else panel("browse");
 }
-window.addEventListener("popstate", () => run(async () => {
-  const navigation = navigationRevision;
-  if (await browse() && navigation === navigationRevision) await openCurrentPath();
-}));
+window.addEventListener("popstate", event => run(() => restoreView(event.state)));
+async function backFromItem() {
+  if (history.state?.returnable) {
+    history.back();
+  } else {
+    pushView({panel: "browse", kind: libraryKind});
+    panel("browse");
+    await browse();
+  }
+}
 $("back-to-browse").addEventListener("click", () => run(async () => {
-  history.pushState({}, "", browsePath());
-  panel("browse");
-  await browse();
+  await backFromItem();
 }));
 $("nsfw").addEventListener("change", () => run(async () => {
   $("settings-nsfw").checked = $("nsfw").checked;
@@ -387,7 +448,7 @@ $("search-form").addEventListener("submit", (event) => {
 function browseCount() {
   const checkboxes = $("results").querySelectorAll('input[type="checkbox"]');
   checkboxes.forEach((entry) => { entry.disabled = browseBusy; });
-  $("browse-count").textContent = `${browseSelected.size} media item${browseSelected.size === 1 ? "" : "s"} selected on this page.`;
+  $("browse-count").textContent = `${browseSelected.size} media item${browseSelected.size === 1 ? "" : "s"} selected.`;
   $("browse-select-all").disabled = browseBusy || !checkboxes.length;
   $("browse-clear").disabled = browseBusy || !browseSelected.size;
   $("browse-trash-selected").disabled = browseBusy || !browseSelected.size;
@@ -408,23 +469,26 @@ async function browse(preserveSelection = false) {
   const filterContributors = csv("filter-contributors");
   const payload = {query: $("query").value, offset, include_nsfw: nsfw, nsfw_only: false, collection_id: selection || null, tag: activeTag, exclude_item: excludedItem, contributors: filterContributors.length ? filterContributors : [...contributorSelection], item_kind: kind, date_from: $("date-from").value || null, date_to: $("date-to").value || null, include_tags: csv("include-tags"), exclude_tags: csv("exclude-tags"), deletion_suggested: $("suggested-only").checked, chronological: kind === "media", timeline: kind === "media"};
   if (!preserveSelection) browseSelected.clear();
-  $("results").replaceChildren(node("p", libraryKind === "text" ? "Loading texts." : "Loading media."));
+  const placeholderGrid = node("div");
+  placeholderGrid.className = "grid";
+  placeholderGrid.append(...previewPlaceholders(30));
+  $("results").replaceChildren(node("p", libraryKind === "text" ? "Loading texts." : "Loading media."), placeholderGrid);
   $("media-actions").hidden = libraryKind === "text";
   browseCount();
-  let collections, contributors, data;
+  const choices = Promise.allSettled([
+    api("collections", {include_nsfw: nsfw, nsfw_only: false, item_kind: kind}, controller.signal),
+    api("contributors", {include_nsfw: nsfw, nsfw_only: false}, controller.signal)
+  ]);
+  let data;
   try {
-    [collections, contributors, data] = await Promise.all([
-      api("collections", {include_nsfw: nsfw, nsfw_only: false, item_kind: kind}, controller.signal),
-      api("contributors", {include_nsfw: nsfw, nsfw_only: false}, controller.signal),
-      api("browse", payload, controller.signal)
-    ]);
+    data = await api("browse", payload, controller.signal);
   } catch (error) {
     if (controller.signal.aborted || request !== browseRequest) return false;
     controller.abort();
+    $("results").replaceChildren(node("p", kind === "text" ? "Could not load texts." : "Could not load media."));
     throw error;
   }
   if (request !== browseRequest) return false;
-  lastCollections = collections.collections;
   currentBrowsePayload = payload;
   timelineYears = data.timeline || [];
   timelineTotal = data.total;
@@ -433,32 +497,46 @@ async function browse(preserveSelection = false) {
   moreLoading = false;
   const lastOffset = Math.max(0, (Math.ceil(data.total / 30) - 1) * 30);
   if (offset > lastOffset) { offset = lastOffset; return browse(preserveSelection); }
-  const contributorOptions = $("contributors");
-  contributorOptions.replaceChildren();
-  for (const name of [...new Set(["Serena", ...contributors.contributors])]) {
-    const label = node("label");
-    const checkbox = node("input");
-    checkbox.type = "checkbox";
-    checkbox.checked = contributorSelection.some((selected) => selected.toLowerCase() === name.toLowerCase());
-    checkbox.addEventListener("change", () => {
-      contributorSelection = contributorSelection.filter((selected) => selected.toLowerCase() !== name.toLowerCase());
-      if (checkbox.checked) contributorSelection.push(name);
-      contributorSelections[libraryKind] = contributorSelection;
-      offset = 0;
-      run(() => browse());
-    });
-    label.append(checkbox, document.createTextNode(` ${name}`));
-    contributorOptions.append(label);
-  }
-  $("collection-filter").replaceChildren(new Option("All collections", ""));
-  $("browse-collection").replaceChildren(new Option("Choose collection", ""));
-  for (const collection of collections.collections) {
-    $("collection-filter").append(new Option(`${collection.name} (${collection.item_count})`, collection.id));
-    $("browse-collection").append(new Option(collection.name, collection.id));
-  }
-  $("collection-filter").value = selection;
-  $("collection-dissolve").disabled = !$("collection-filter").value || !!collections.collections.find(c => c.id === selection && c.system_role);
-  $("browse-collection").value = bulkCollection || "";
+  choices.then(([collectionsResult, contributorsResult]) => {
+    if (controller.signal.aborted || request !== browseRequest) return;
+    const errors = [collectionsResult, contributorsResult].filter(result => result.status === "rejected");
+    if (errors.some(result => result.reason?.status === 401)) { showLogin(); return; }
+    if (errors.length) message("Some browse filters could not be loaded.");
+    if (contributorsResult.status === "fulfilled") {
+      const contributorOptions = $("contributors");
+      contributorOptions.replaceChildren();
+      for (const name of [...new Set(["Serena", ...contributorsResult.value.contributors])]) {
+        const label = node("label");
+        const checkbox = node("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = contributorSelection.some((selected) => selected.toLowerCase() === name.toLowerCase());
+        checkbox.addEventListener("change", () => {
+          contributorSelection = contributorSelection.filter((selected) => selected.toLowerCase() !== name.toLowerCase());
+          if (checkbox.checked) contributorSelection.push(name);
+          contributorSelections[libraryKind] = contributorSelection;
+          offset = 0;
+          run(() => browse());
+        });
+        label.append(checkbox, document.createTextNode(` ${name}`));
+        contributorOptions.append(label);
+      }
+    }
+    if (collectionsResult.status === "fulfilled") {
+      const collections = collectionsResult.value.collections;
+      lastCollections = collections;
+      $("collection-filter").replaceChildren(new Option("All collections", ""));
+      $("browse-collection").replaceChildren(new Option("Choose collection", ""));
+      for (const collection of collections) {
+        $("collection-filter").append(new Option(`${collection.name} (${collection.item_count})`, collection.id));
+        $("browse-collection").append(new Option(collection.name, collection.id));
+      }
+      $("collection-filter").value = selection;
+      $("collection-dissolve").disabled = !$("collection-filter").value || !!collections.find(c => c.id === selection && c.system_role);
+      $("browse-collection").value = bulkCollection || "";
+      $("results").querySelectorAll(".item").forEach(card => addFavoriteButton(card, card.browseItem));
+      browseCount();
+    }
+  });
   const filter = $("tag-filter");
   filter.replaceChildren();
   if (activeTag) {
@@ -476,29 +554,23 @@ async function browse(preserveSelection = false) {
   grid.className = "grid";
   if (data.items.length) target.append(grid);
   const visibleMedia = new Set();
-  renderBrowseItems(grid, data.items, visibleMedia);
+  renderBrowseItems(grid, data.items, visibleMedia, offset);
+  updateNoDateHeading(grid);
   for (const id of browseSelected) if (!visibleMedia.has(id)) browseSelected.delete(id);
   browseCount();
-  $("previous").hidden = offset === 0;
-  $("next").hidden = !data.more;
-  const pages = $("page-numbers");
-  pages.replaceChildren();
-  const current = Math.floor(offset / 30) + 1;
-  for (const page of browsePages(current, Math.ceil(data.total / 30))) {
-    if (page === null) { pages.append(node("span", "\u2026")); continue; }
-    const control = button(String(page), async () => { offset = (page - 1) * 30; await browse(); });
-    control.setAttribute("aria-label", `Page ${page}`);
-    if (page === current) {
-      control.setAttribute("aria-current", "page");
-      control.disabled = true;
-    }
-    pages.append(control);
-  }
   updateDateRail();
   if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(maybeLoadMore);
   return true;
 }
-function renderBrowseItems(grid, items, visibleMedia = new Set(), firstIndex = timelineStart + grid.children.length) {
+function previewPlaceholders(count) {
+  return Array.from({length: count}, () => {
+    const placeholder = node("div");
+    placeholder.className = "placeholder";
+    placeholder.setAttribute("aria-hidden", "true");
+    return placeholder;
+  });
+}
+function renderBrowseItems(grid, items, visibleMedia = new Set(), firstIndex = timelineStart) {
   for (const item of items) {
     if (libraryKind === "text") {
       const row = node("article");
@@ -511,7 +583,9 @@ function renderBrowseItems(grid, items, visibleMedia = new Set(), firstIndex = t
     }
     const card = node("article");
     card.className = "item";
-    card.dataset.date = item.date || "";
+    card.browseItem = item;
+    card.dataset.undated = String(item.date_source === "file" || item.date_source === "ingest");
+    card.dataset.date = card.dataset.undated === "true" ? "" : item.date || "";
     card.dataset.index = String(firstIndex++);
     const open = button("", () => openItem(item.id));
     const coverName = item.cover_name || item.name;
@@ -540,20 +614,7 @@ function renderBrowseItems(grid, items, visibleMedia = new Set(), firstIndex = t
       open.append(badge);
     }
     card.append(open);
-    const favorites = lastCollections.find(collection => collection.system_role === "favorites");
-    if (favorites) {
-      const star = button(item.favorite ? "\u2605" : "\u2606", async () => {
-        const result = await api("collection-change", {collection_id: favorites.id,
-          item_id: item.id, add: !item.favorite, item_kind: "media", include_nsfw: includeNsfw()});
-        if (!result.found) throw new Error("Could not change Favorites.");
-        item.favorite = !item.favorite;
-        star.textContent = item.favorite ? "\u2605" : "\u2606";
-        star.setAttribute("aria-label", item.favorite ? "Remove from Favorites" : "Add to Favorites");
-      });
-      star.className = "favorite-star";
-      star.setAttribute("aria-label", item.favorite ? "Remove from Favorites" : "Add to Favorites");
-      card.append(star);
-    }
+    addFavoriteButton(card, item);
     if (coverKind === "file" && item.archived_at && (imageType(coverName) || videoType(coverName))) {
       visibleMedia.add(item.id);
       const label = node("label");
@@ -579,6 +640,30 @@ function renderBrowseItems(grid, items, visibleMedia = new Set(), firstIndex = t
       card.append(badge);
     }
     grid.append(card);
+  }
+}
+function addFavoriteButton(card, item) {
+  const favorites = lastCollections.find(collection => collection.system_role === "favorites");
+  if (!item || !favorites || card.querySelector(".favorite-star")) return;
+  const star = button(item.favorite ? "\u2605" : "\u2606", async () => {
+    const result = await api("collection-change", {collection_id: favorites.id,
+      item_id: item.id, add: !item.favorite, item_kind: "media", include_nsfw: includeNsfw()});
+    if (!result.found) throw new Error("Could not change Favorites.");
+    item.favorite = !item.favorite;
+    star.textContent = item.favorite ? "\u2605" : "\u2606";
+    star.setAttribute("aria-label", item.favorite ? "Remove from Favorites" : "Add to Favorites");
+  });
+  star.className = "favorite-star";
+  star.setAttribute("aria-label", item.favorite ? "Remove from Favorites" : "Add to Favorites");
+  card.append(star);
+}
+function updateNoDateHeading(grid) {
+  grid.querySelector(".no-date-heading")?.remove();
+  const first = grid.querySelector('.item[data-undated="true"]');
+  if (first) {
+    const heading = node("h2", "No Date");
+    heading.className = "no-date-heading";
+    first.before(heading);
   }
 }
 function updateDateRail(index = timelineStart, date = "") {
@@ -610,19 +695,26 @@ function updateDateRail(index = timelineStart, date = "") {
 
     async function loadMoreBrowse() {
       if (moreLoading || !currentBrowsePayload || timelineEnd >= timelineTotal || $("browse").hidden) return;
+      const grid = $("results").querySelector(".grid");
+      if (!grid) return;
       moreLoading = true;
       const request = browseRequest;
+      const placeholders = previewPlaceholders(Math.min(30, timelineTotal - timelineEnd));
+      grid.append(...placeholders);
       try {
         const data = await api("browse", {...currentBrowsePayload, offset: timelineEnd, timeline: false}, browseController.signal);
         if (request !== browseRequest || $("browse").hidden) return;
-        const grid = $("results").querySelector(".grid");
-        if (!grid) return;
-        renderBrowseItems(grid, data.items);
+        const temporary = node("div");
+        renderBrowseItems(temporary, data.items, new Set(), timelineEnd);
+        for (const card of [...temporary.children]) grid.insertBefore(card, placeholders[0]);
+        placeholders.forEach(item => item.remove());
+        updateNoDateHeading(grid);
         timelineEnd += data.items.length;
         if (!data.items.length) timelineEnd = timelineTotal;
         browseCount();
         if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(maybeLoadMore);
       } finally {
+        placeholders.forEach(item => item.remove());
         if (request === browseRequest) moreLoading = false;
       }
     }
@@ -646,54 +738,70 @@ function updateDateRail(index = timelineStart, date = "") {
     }
     async function loadPreviousBrowse() {
       if (moreLoading || !currentBrowsePayload || timelineStart <= 0 || $("browse").hidden) return;
+      const grid = $("results").querySelector(".grid");
+      if (!grid) return;
       moreLoading = true;
       const request = browseRequest;
       const start = Math.max(0, timelineStart - 30);
+      const placeholders = previewPlaceholders(timelineStart - start);
+      preserveBrowseAnchor(grid, () => grid.prepend(...placeholders));
       try {
         const data = await api("browse", {...currentBrowsePayload, offset: start, timeline: false}, browseController.signal);
         if (request !== browseRequest || $("browse").hidden) return;
-        const grid = $("results").querySelector(".grid");
-        if (!grid) return;
-        const oldHeight = grid.getBoundingClientRect().height;
         const temporary = node("div");
         renderBrowseItems(temporary, data.items, new Set(), start);
-        grid.prepend(...temporary.children);
+        preserveBrowseAnchor(grid, () => {
+          for (const card of [...temporary.children]) grid.insertBefore(card, placeholders[0]);
+          placeholders.forEach(item => item.remove());
+          updateNoDateHeading(grid);
+        });
         timelineStart = start;
-        window.scrollBy(0, grid.getBoundingClientRect().height - oldHeight);
         browseCount();
       } finally {
+        preserveBrowseAnchor(grid, () => placeholders.forEach(item => item.remove()));
         if (request === browseRequest) moreLoading = false;
       }
+    }
+    function preserveBrowseAnchor(grid, change) {
+      const anchor = [...grid.querySelectorAll(".item")].find(entry => entry.getBoundingClientRect().bottom > 80);
+      const top = anchor?.getBoundingClientRect().top;
+      change();
+      if (anchor) window.scrollBy(0, anchor.getBoundingClientRect().top - top);
     }
     window.addEventListener("scroll", () => {
       if ($("browse").hidden) return;
       const grid = $("results").querySelector(".grid");
       if (grid && libraryKind === "media") {
-        const visible = [...grid.children].find(entry => entry.getBoundingClientRect().bottom > 80);
+        const visible = [...grid.querySelectorAll(".item")].find(entry => entry.getBoundingClientRect().bottom > 80);
         if (visible) updateDateRail(Number(visible.dataset.index), visible.dataset.date);
         showDateRail();
       }
-      if (window.scrollY < previousScroll && window.scrollY < 300 && timelineStart > 0)
+      if (window.scrollY < previousScroll && grid && grid.getBoundingClientRect().top > -600 && timelineStart > 0)
         run(loadPreviousBrowse, false);
       previousScroll = window.scrollY;
       maybeLoadMore();
     }, {passive: true});
-    $("date-rail").addEventListener("pointerdown", (event) => {
+    $("date-handle").addEventListener("pointerdown", (event) => {
       if (!timelineTotal) return;
       railDragging = true;
-      $("date-rail").setPointerCapture(event.pointerId);
+      event.preventDefault();
+      $("date-handle").setPointerCapture(event.pointerId);
       moveDateRail(event);
     });
-    $("date-rail").addEventListener("pointermove", (event) => {
+    $("date-handle").addEventListener("pointermove", (event) => {
       if (railDragging) moveDateRail(event);
     });
-    $("date-rail").addEventListener("pointerup", (event) => {
+    $("date-handle").addEventListener("pointerup", (event) => {
       if (!railDragging) return;
       railDragging = false;
       moveDateRail(event);
       showDateRail();
     });
-    $("date-rail").addEventListener("pointercancel", () => { railDragging = false; showDateRail(); });
+    $("date-handle").addEventListener("pointercancel", () => {
+      railDragging = false;
+      clearTimeout(railJumpTimer);
+      showDateRail();
+    });
     function moveDateRail(event) {
       const rect = $("date-rail").getBoundingClientRect();
       const fraction = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
@@ -701,9 +809,12 @@ function updateDateRail(index = timelineStart, date = "") {
       updateDateRail(index);
       clearTimeout(railJumpTimer);
       railJumpTimer = setTimeout(() => run(async () => {
-        offset = Math.floor(index / 30) * 30;
-        await browse();
-        window.scrollTo({top: 0});
+        const target = Math.floor(index / 30) * 30;
+        offset = target;
+        if (await browse() && offset === target) {
+          window.scrollTo({top: 0});
+          await loadPreviousBrowse();
+        }
       }), railDragging ? 150 : 0);
     }
 $("browse-select-all").addEventListener("click", () => {
@@ -775,21 +886,6 @@ $("browse-trash-selected").addEventListener("click", () => {
   if (!browseSelected.size || !window.confirm(`Move ${browseSelected.size} selected media items to Trash?`)) return;
   run(() => browseApply("item-trash", {}, "Moved to Trash:"));
 });
-function browsePages(current, last) {
-  if (last < 1) return [];
-  const numbers = new Set([1, last]);
-  for (let page = Math.max(1, current - 2); page <= Math.min(last, current + 2); page++) numbers.add(page);
-  const result = [];
-  for (const page of [...numbers].sort((a, b) => a - b)) {
-    const previous = result[result.length - 1];
-    if (previous !== undefined && page - previous > 1) {
-      if (page - previous === 2) result.push(previous + 1);
-      else result.push(null);
-    }
-    result.push(page);
-  }
-  return result;
-}
 $("collection-filter").addEventListener("change", () => run(async () => { offset = 0; await browse(); }));
 $("collection-dissolve").addEventListener("click", () => run(async () => {
   const collection_id = $("collection-filter").value;
@@ -803,7 +899,9 @@ $("collection-dissolve").addEventListener("click", () => run(async () => {
 }));
 $("mode-media").addEventListener("click", () => run(() => setLibraryKind("media")));
 $("mode-text").addEventListener("click", () => run(() => setLibraryKind("text")));
-async function setLibraryKind(kind) {
+async function setLibraryKind(kind, record = true) {
+  if (record) pushView({panel: "browse", kind});
+  if (record) selectSidebar(kind === "text" ? "text-browse" : "photos-browse");
   contributorSelections[libraryKind] = contributorSelection;
   libraryKind = kind;
   libraryNavigation();
@@ -815,7 +913,6 @@ async function setLibraryKind(kind) {
   activeTag = "";
   excludedItem = null;
   offset = 0;
-  history.pushState({}, "", browsePath());
   panel("browse");
   await browse();
 }
@@ -833,8 +930,6 @@ $("contributors-all").addEventListener("click", () => {
   offset = 0;
   run(() => browse());
 });
-$("previous").addEventListener("click", () => run(async () => { offset = Math.max(0, offset - 30); await browse(); }));
-$("next").addEventListener("click", () => run(async () => { offset += 30; await browse(); }));
 async function textOptions(id, target, request) {
   const details = await api("text-read", {item_id: id, page: 0, include_nsfw: includeNsfw()});
   if (request !== textRequest || !details.found) return;
@@ -1391,11 +1486,9 @@ function showMediaViewer(target, item, mediaItem, series, pageIndex, collections
   viewer.className = "media-viewer";
   const top = node("div");
   top.className = "viewer-top";
-  top.append(button("Back", async () => {
-    history.pushState({}, "", browsePath());
-    panel("browse");
-    await browse();
-  }));
+  const back = button("\u2190", backFromItem);
+  back.setAttribute("aria-label", "Back");
+  top.append(back);
   const date = node("strong", item.date || item.name);
   top.append(date);
   const favorites = collections.find(collection => collection.system_role === "favorites");
@@ -1805,6 +1898,14 @@ function duration(seconds) {
   }
   return parts.join(" ") || "0s";
 }
+function timing(data, key, reason) {
+  return key in data && data[key] == null ? reason : duration(data[key]);
+}
+function remoteTiming(data) {
+  return data.average_seconds == null && data.untimed_files > 0
+    ? "No timing reported; update the worker"
+    : timing(data, "average_seconds", "No timed completions this uptime");
+}
 function diskSize(bytes) {
   if (bytes == null) return "Calculating or unavailable";
   const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -1825,15 +1926,15 @@ async function updateStatus() {
   const data = await api("status");
   if (revision !== sessionRevision) return;
   $("archive-stats").textContent = `Archived files (including Trash): ${data.archived_files ?? "Unavailable"}; Canalave disk usage: ${diskSize(data.disk_usage_bytes)}.`;
-  $("analysis-eta").textContent = `Analysis queue ETA: ${duration(data.analysis_eta_seconds)} (current queue only; excludes future imports).`;
+  $("analysis-eta").textContent = `Analysis queue ETA: ${timing(data, "analysis_eta_seconds", data.analysis_eta_reason || "Unavailable")} (current queue only; excludes future imports).`;
   const jobs = Object.entries(data.jobs || {}).map(([key, count]) => `${key}: ${count}`).join(", ") || "none";
   const submissions = Object.entries(data.submission_jobs || {}).map(([key, count]) => `${key}: ${count}`).join(", ") || "none";
   const recent = (data.recent_jobs || []).map((job) => `${job.id} ${job.name}: ${job.status} (${job.processed} entries)${job.error ? `: ${job.error}` : ""}`);
   const recentSubmissions = (data.recent_submissions || []).map((job) => `${job.id} ${job.name}: ${job.status}${job.error ? `: ${job.error}` : ""}`);
   const remote = data.remote_worker_statistics;
   const remoteStats = remote ? [
-    `Remote analyses this uptime: ${remote.files_processed}; average time: ${duration(remote.average_seconds)}`,
-    ...remote.workers.map((worker) => `Worker ${worker.id.slice(0, 8)}: ${worker.files_processed} files; average time: ${duration(worker.average_seconds)}`)
+    `Remote analyses this uptime: ${remote.files_processed}; average time: ${remoteTiming(remote)}`,
+    ...remote.workers.map((worker) => `Worker ${worker.id.slice(0, 8)}: ${worker.files_processed} files; average time: ${remoteTiming(worker)}`)
   ] : [];
   $("status").textContent = [
     `State: ${data.state}`,
@@ -1844,8 +1945,8 @@ async function updateStatus() {
     `Files queued for analysis: ${data.queued_files ?? "Unavailable"}`,
     `Files analyzed or skipped: ${data.processed_files ?? "Unavailable"}`,
     `Active ingest time since startup: ${duration(data.active_seconds)}`,
-    `Average analysis time: ${duration(data.average_analysis_seconds)}`,
-    `Average local processing time this uptime: ${duration(data.average_ingest_uptime_seconds)}`,
+    `Average analysis time: ${timing(data, "average_analysis_seconds", "No timed analysis samples")}`,
+    `Average local processing time this uptime: ${timing(data, "average_ingest_uptime_seconds", "No timed local completions this uptime")}`,
     ...remoteStats,
     ...(recent.length ? ["Recent inbox jobs:", ...recent] : []),
     ...(recentSubmissions.length ? ["Recent submission jobs:", ...recentSubmissions] : [])
@@ -1929,6 +2030,10 @@ $("sidebar-toggle").addEventListener("click", () => {
   sidebar.hidden = !sidebar.hidden;
   $("sidebar-toggle").setAttribute("aria-expanded", String(!sidebar.hidden));
 });
+const sidebarSections = document.querySelectorAll(".sidebar-sections > details");
+sidebarSections.forEach(section => section.addEventListener("toggle", () => {
+  if (section.open) sidebarSections.forEach(other => { if (other !== section) other.open = false; });
+}));
 $("search-toggle").addEventListener("click", () => {
   $("search-form").hidden = !$("search-form").hidden;
   if (!$("search-form").hidden) $("query").focus();
@@ -1956,14 +2061,27 @@ $("filters-form").addEventListener("submit", (event) => {
 
 document.querySelectorAll("[data-side]").forEach((entry) => {
   entry.addEventListener("click", () => run(async () => {
+    const side = entry.dataset.side;
+    pushView({side});
+    await navigateSide(side);
+  }));
+});
+
+async function navigateSide(side) {
+    selectSidebar(side);
     $("sidebar").hidden = true;
     $("sidebar-toggle").setAttribute("aria-expanded", "false");
-    const side = entry.dataset.side;
     const wanted = side.startsWith("text-") ? "text" : "media";
     if (side.startsWith("photos-") || side.startsWith("text-") || ["archive", "collections", "contributors", "tags", "face-gallery"].includes(side)) {
-      if (libraryKind !== wanted) await setLibraryKind(wanted);
+      if (libraryKind !== wanted) await setLibraryKind(wanted, false);
     }
     if (side === "photos-browse" || side === "text-browse" || side === "archive") {
+      if (side === "archive" && !lastCollections.length) {
+        lastCollections = (await api("collections", {include_nsfw: includeNsfw(), nsfw_only: false, item_kind: "media"})).collections;
+        const archive = lastCollections.find(collection => collection.system_role === "archive");
+        if (archive && !$("collection-filter").querySelector(`option[value="${archive.id}"]`))
+          $("collection-filter").append(new Option(archive.name, archive.id));
+      }
       $("collection-filter").value = side === "archive"
         ? lastCollections.find(collection => collection.system_role === "archive")?.id || "" : "";
       if (side === "archive" && !$("collection-filter").value) throw new Error("Archive is unavailable.");
@@ -2000,8 +2118,7 @@ document.querySelectorAll("[data-side]").forEach((entry) => {
       if (side === "reviews") await loadReview();
       if (side === "faces") await loadFace();
     }
-  }));
-});
+}
 
 async function loadCollections() {
   const result = await api("collections", {include_nsfw: includeNsfw(), item_kind: "media"});
@@ -2018,7 +2135,8 @@ async function loadCollections() {
     const row = node("div");
     row.className = "collection-row";
     row.append(button(`${collection.name} (${collection.item_count})`, async () => {
-      if (libraryKind !== "media") await setLibraryKind("media");
+      pushView({panel: "browse", kind: "media", collection: collection.id});
+      if (libraryKind !== "media") await setLibraryKind("media", false);
       $("collection-filter").value = collection.id;
       offset = 0;
       panel("browse");
@@ -2047,6 +2165,7 @@ async function loadContributors() {
   const list = $("contributor-list");
   list.replaceChildren();
   for (const name of result.contributors) list.append(button(name, async () => {
+    pushView({panel: "browse", kind: "media", contributors: [name]});
     contributorSelection = [name];
     contributorSelections.media = contributorSelection;
     $("filter-contributors").value = "";

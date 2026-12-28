@@ -638,6 +638,57 @@ def test_batch_refinement_failure_keeps_baseline_and_other_items(monkeypatch):
     asyncio.run(run())
 
 
+def test_parallel_eta_counts_actual_worker_leases_and_local_batches(daemon):
+    async def run():
+        await daemon.initialize()
+        daemon.remote_worker.enabled = True
+        try:
+            await daemon.inbox.set_state("running")
+            text = await daemon.submit("text", "sample", "note", False, {})
+            await daemon.store.process_next()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE analysis_jobs SET status='complete' WHERE item_id=%s",
+                    (uuid.UUID(text["item_id"]),),
+                )
+                await conn.execute(
+                    """INSERT INTO analysis_metrics
+                       (item_id,kind,duration_seconds,processing_seconds)
+                       VALUES (%s,'text',10,10)""",
+                    (uuid.UUID(text["item_id"]),),
+                )
+            images = [
+                await add_image(daemon, color)
+                for color in ("blue", "red", "green", "yellow")
+            ]
+            client = str(uuid.uuid4())
+            lease = (await daemon.remote_worker.claim(client))["job"]["lease"]
+            daemon.remote_worker.statistics[uuid.UUID(client)].update(
+                completed=1, timed=1, seconds=5
+            )
+            status = await daemon.ingest_status()
+            assert status["queued_analysis"] == 4
+            assert status["analysis_eta_seconds"] == pytest.approx(15)
+
+            assigned = daemon.remote_worker.jobs[uuid.UUID(lease)]["item"]["item_id"]
+            daemon.local_batch.update(
+                uuid.UUID(item["item_id"])
+                for item, _ in images
+                if uuid.UUID(item["item_id"]) != assigned
+            )
+            status = await daemon.ingest_status()
+            assert status["analysis_eta_seconds"] == pytest.approx(30)
+            daemon.local_batch.clear()
+            daemon.remote_worker.clients.clear()
+            status = await daemon.ingest_status()
+            assert status["analysis_eta_seconds"] is None
+            assert "lease" in status["analysis_eta_reason"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_remote_worker_leases_and_completes_without_local_duplication(daemon):
     async def run():
         await daemon.initialize()
@@ -739,6 +790,7 @@ def test_remote_worker_leases_and_completes_without_local_duplication(daemon):
             )
             await daemon.remote_worker.complete(other_client, untimed["lease"], visual)
             assert daemon.remote_worker.status()["files_processed"] == 3
+            assert daemon.remote_worker.status()["untimed_files"] == 1
             assert (
                 daemon.remote_worker.status()["average_seconds"]
                 == status["average_seconds"]

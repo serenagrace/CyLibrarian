@@ -120,11 +120,13 @@ class RemoteWorker:
                 {
                     "id": str(client),
                     "files_processed": count,
+                    "untimed_files": count - timed,
                     "average_seconds": stats["seconds"] / timed if timed else None,
                 }
             )
         return {
             "files_processed": self.completed,
+            "untimed_files": self.completed - self.timed_completed,
             "average_seconds": (
                 self.completed_seconds / self.timed_completed
                 if self.timed_completed

@@ -14,13 +14,6 @@
       <div><h1 id="page-title">Canalave</h1></div>
     </div>
     <div class="header-actions">
-      <details id="portal-menu" class="portal-menu" hidden>
-        <summary aria-label="Portal menu">Menu</summary>
-        <div class="portal-menu-content">
-          <button type="button" data-panel="ingest">Ingest</button>
-          <button id="logout" hidden>Log out</button>
-        </div>
-      </details>
       <button id="filter-toggle" class="icon-button" aria-label="Filters" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8z"/></svg></button>
       <button id="search-toggle" class="icon-button" aria-label="Search" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg></button>
     </div>
@@ -37,20 +30,20 @@
     <div id="app" hidden>
       <aside id="sidebar" class="sidebar" aria-label="Navigation" hidden>
         <div class="sidebar-sections">
-        <details open><summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>Photos</summary>
+        <details name="sidebar-sections" open><summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>Media</summary>
           <button data-side="photos-browse">Browse</button>
-          <button data-side="archive">Archive</button>
           <button data-side="collections">Collections</button>
           <button data-side="contributors">Contributors</button>
           <button data-side="tags">Tags</button>
           <button data-side="face-gallery">Faces</button>
+          <button data-side="archive">Archive</button>
           <button data-side="photos-trash">Trash</button>
         </details>
-        <details><summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>Text</summary>
+        <details name="sidebar-sections"><summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>Text</summary>
           <button data-side="text-browse">Browse</button>
           <button data-side="text-trash">Trash</button>
         </details>
-        <details><summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>Review</summary>
+        <details name="sidebar-sections"><summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>Review</summary>
           <button data-side="pending-review">Pending</button>
           <button data-side="reviews">Tag Review</button>
           <button data-side="faces">Face Review</button>
@@ -60,8 +53,9 @@
         <div class="sidebar-bottom">
           <button data-side="ingest"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6M10 22h4M8 14c-1.3-1.1-2-2.7-2-4a6 6 0 1 1 12 0c0 1.3-.7 2.9-2 4-.7.6-1 1.2-1 2H9c0-.8-.3-1.4-1-2z"/></svg>Ingest</button>
           <button data-side="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2h4l.5 2.3a8 8 0 0 1 1.8.8l2-1.2 2.8 2.8-1.2 2a8 8 0 0 1 .8 1.8L23 11v3l-2.3.5a8 8 0 0 1-.8 1.8l1.2 2-2.8 2.8-2-1.2a8 8 0 0 1-1.8.8L14 23h-4l-.5-2.3a8 8 0 0 1-1.8-.8l-2 1.2-2.8-2.8 1.2-2a8 8 0 0 1-.8-1.8L1 14v-3l2.3-.5a8 8 0 0 1 .8-1.8l-1.2-2 2.8-2.8 2 1.2a8 8 0 0 1 1.8-.8z"/><circle cx="12" cy="12.5" r="3"/></svg>Settings</button>
+          <button id="logout" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6M14 8l4 4-4 4M8 12h10"/></svg>Log out</button>
           <label id="nsfw-control" class="nsfw-control" title="Include items marked NSFW" hidden>
-            <span>Include NSFW</span>
+            <span>NSFW</span>
             <input id="nsfw" type="checkbox" role="switch" aria-label="Include NSFW items" autocomplete="off">
             <span class="switch-track" aria-hidden="true"></span>
           </label>
@@ -72,13 +66,6 @@
         <button id="mode-text" type="button" aria-pressed="false">Texts</button>
       </nav>
       <p class="notice">Images may contain explicit content, even after classification.</p>
-      <section class="progress-panel" aria-label="Ingest progress" hidden>
-        <h2>Ingest progress</h2>
-        <progress id="progress" max="1" value="0"></progress>
-        <p id="progress-label">Loading progress…</p>
-        <p id="archive-stats">Loading archive statistics…</p>
-        <p id="analysis-eta">Loading analysis ETA…</p>
-      </section>
       <nav aria-label="Portal sections" class="legacy-nav">
         <button data-panel="browse">Browse</button>
         <button data-panel="tag-page">Tags</button>
@@ -106,11 +93,11 @@
         <div id="tag-filter"></div>
         <details id="media-actions"><summary>Selection tools</summary>
         <div class="row">
-          <button type="button" id="browse-select-all">Select media on page</button>
+          <button type="button" id="browse-select-all">Select loaded media</button>
           <button type="button" id="browse-clear">Clear selection</button>
           <button type="button" id="browse-trash-selected">Move selected to Trash</button>
         </div>
-        <p id="browse-count" aria-live="polite">0 media items selected on this page.</p>
+        <p id="browse-count" aria-live="polite">0 media items selected.</p>
         <form id="browse-tag-form" class="row">
           <label>Tags <input id="browse-tag-input" maxlength="1024" placeholder="Tags separated by commas" required></label>
           <button type="submit" id="browse-tag-selected">Add tags to selected</button>
@@ -124,9 +111,8 @@
         <div id="load-more" aria-hidden="true"></div>
         <div id="date-rail" class="date-rail" hidden aria-label="Browse by date">
           <div id="date-years"></div>
-          <button id="date-handle" type="button" aria-label="Drag to browse photos by date"></button>
+          <button id="date-handle" type="button" aria-label="Drag to browse media by date"></button>
         </div>
-        <nav class="row" aria-label="Browse pages"><button id="previous" hidden>Previous</button><span id="page-numbers" class="row"></span><button id="next" hidden>Next</button></nav>
       </section>
       <section id="collection-page" hidden><h2>Collections</h2>
         <form id="new-collection"><label>Name <input id="new-collection-name" maxlength="100" required></label><button>Create</button></form>
@@ -215,6 +201,13 @@
       </section>
       <section id="ingest" hidden>
         <h2>Ingest</h2>
+        <section class="progress-panel" aria-label="Ingest progress">
+          <h3>Ingest progress</h3>
+          <progress id="progress" max="1" value="0"></progress>
+          <p id="progress-label">Loading progress…</p>
+          <p id="archive-stats">Loading archive statistics…</p>
+          <p id="analysis-eta">Loading analysis ETA…</p>
+        </section>
         <div class="row">
           <button id="refresh-status">Refresh</button>
           <button data-ingest="paused">Pause</button>
