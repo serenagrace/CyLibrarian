@@ -839,15 +839,20 @@ class Inbox:
             )
             await self._associate_sidecars(conn, str(path.parent), path.name, sidecar)
 
-    async def _associate_sidecars(self, conn, parent, basename, sidecar):
+    async def _associate_sidecars(
+        self, conn, parent, basename, sidecar, *, recovery_id=None
+    ):
         title = sidecar["title"] if sidecar else basename
         cur = await conn.execute(
-            """SELECT e.id AS item_id, e.basename, e.sidecar FROM inbox_metadata e
+            """SELECT e.id AS item_id, e.job_id, e.basename, e.sidecar FROM inbox_metadata e
                WHERE e.parent=%s AND e.sidecar IS NOT NULL
+                 AND (%s::uuid IS NULL OR e.id=%s)
                  AND (e.sidecar->>'title'=%s OR e.basename=%s
                       OR e.basename=%s OR e.basename=%s)""",
             (
                 parent,
+                recovery_id,
+                recovery_id,
                 title,
                 basename,
                 basename + ".supplemental-metadata.json",
@@ -857,9 +862,15 @@ class Inbox:
         for candidate in await cur.fetchall():
             source = f"google_takeout:{candidate['item_id']}"
             await conn.execute(
-                "DELETE FROM metadata WHERE source=%s AND namespace='google_photos'",
-                (source,),
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (source,)
             )
+            if recovery_id is not None:
+                existing = await conn.execute(
+                    "SELECT 1 FROM metadata WHERE namespace='google_photos' AND source=%s",
+                    (source,),
+                )
+                if await existing.fetchone():
+                    continue
             sidecar_name = candidate["basename"]
             suffix = next(
                 (
@@ -871,24 +882,80 @@ class Inbox:
             )
             filename = sidecar_name[: -len(suffix)] if suffix else ""
             media = []
+            fallback = []
+            same_job = False
             for name in dict.fromkeys((filename, candidate["sidecar"]["title"])):
                 if not name:
                     continue
                 cur = await conn.execute(
-                    """SELECT DISTINCT e.item_id, i.sha256 FROM inbox_entries e JOIN items i ON i.id=e.item_id
+                    """SELECT DISTINCT e.item_id, i.sha256, e.job_id
+                       FROM inbox_entries e JOIN items i ON i.id=e.item_id
                        WHERE e.parent=%s AND e.basename=%s AND e.sidecar IS NULL""",
                     (parent, name),
                 )
-                media = await cur.fetchall()
+                matches = await cur.fetchall()
+                media = [
+                    item for item in matches if item["job_id"] == candidate["job_id"]
+                ]
                 if media:
+                    same_job = True
                     break
+                if matches and not fallback:
+                    fallback = matches
+            if not media:
+                media = fallback
+            if recovery_id is not None and not same_job:
+                continue
             if media and len({row["sha256"] for row in media}) == 1:
+                ids = list({row["item_id"] for row in media})
+                await conn.execute(
+                    """DELETE FROM metadata WHERE source=%s AND namespace='google_photos'
+                       AND NOT (item_id=ANY(%s::uuid[]))""",
+                    (source, ids),
+                )
                 for row in media:
                     await conn.execute(
                         """INSERT INTO metadata (item_id,namespace,key,value,source)
-                           VALUES (%s,'google_photos','sidecar',%s::jsonb,%s)""",
-                        (row["item_id"], json.dumps(candidate["sidecar"]), source),
+                           SELECT %s,'google_photos','sidecar',%s::jsonb,%s
+                           WHERE NOT EXISTS (SELECT 1 FROM metadata
+                               WHERE item_id=%s AND namespace='google_photos' AND source=%s)""",
+                        (
+                            row["item_id"],
+                            json.dumps(candidate["sidecar"]),
+                            source,
+                            row["item_id"],
+                            source,
+                        ),
                     )
+            elif same_job:
+                await conn.execute(
+                    "DELETE FROM metadata WHERE source=%s AND namespace='google_photos'",
+                    (source,),
+                )
+
+    async def restore_missing_sidecars(self, after=None, limit=100):
+        async with await self.store.connect() as conn:
+            cur = await conn.execute(
+                """SELECT m.id,m.parent,m.basename,m.sidecar FROM inbox_metadata m
+                   WHERE jsonb_typeof(m.sidecar)='object'
+                     AND jsonb_typeof(m.sidecar->'title')='string'
+                     AND (%s::uuid IS NULL OR m.id > %s)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM metadata WHERE namespace='google_photos'
+                         AND source='google_takeout:' || m.id::text)
+                   ORDER BY m.id LIMIT %s""",
+                (after, after, limit),
+            )
+            rows = await cur.fetchall()
+            for row in rows:
+                await self._associate_sidecars(
+                    conn,
+                    row["parent"],
+                    row["basename"],
+                    row["sidecar"],
+                    recovery_id=row["id"],
+                )
+        return (rows[-1]["id"] if rows else after), len(rows) < limit
 
     @staticmethod
     def _hash(path):

@@ -996,6 +996,7 @@ def test_sidecar_filename_handles_renamed_media_without_guessing_duplicates(
             )
             await discover(daemon.inbox)
             await daemon.inbox.process_next()
+            await daemon.inbox.restore_missing_sidecars()
             async with await daemon.store.connect() as conn:
                 cur = await conn.execute(
                     """SELECT i.name, m.value FROM metadata m
@@ -1003,6 +1004,80 @@ def test_sidecar_filename_handles_renamed_media_without_guessing_duplicates(
                 )
                 rows = await cur.fetchall()
             assert rows == [{"name": "photo(1).jpg", "value": renamed}]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_later_same_named_archive_preserves_existing_takeout_metadata(
+    daemon, monkeypatch
+):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            folder = daemon.root / "ingest-inbox"
+            sidecar = {
+                "title": "photo.jpg",
+                "photoTakenTime": {"timestamp": "1000000000"},
+            }
+            archive(
+                folder / "first.tgz",
+                [
+                    ("photo.jpg", b"original"),
+                    ("photo.jpg.json", json.dumps(sidecar).encode()),
+                ],
+            )
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            original = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            assert original["date"] == "2001-09-09"
+            await daemon.store.review_add_tag(original["id"], "nsfw")
+
+            archive(folder / "second.tgz", [("photo.jpg", b"different contents")])
+            await discover(daemon.inbox)
+            await daemon.inbox.process_next()
+            detail = await daemon.store.portal_item(original["id"], include_nsfw=True)
+            assert detail["classification"] == "nsfw"
+            assert any(
+                entry["namespace"] == "google_photos"
+                and json.loads(entry["value"]) == sidecar
+                for entry in detail["metadata"]
+            )
+            listed = (
+                await daemon.store.portal_list(include_nsfw=True, item_kind="media")
+            )["items"]
+            assert (
+                next(item for item in listed if item["id"] == original["id"])["date"]
+                == "2001-09-09"
+            )
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "DELETE FROM metadata WHERE item_id=%s AND namespace='google_photos'",
+                    (original["id"],),
+                )
+            _, done = await daemon.inbox.restore_missing_sidecars()
+            assert done
+            await daemon.inbox.restore_missing_sidecars()
+            detail = await daemon.store.portal_item(original["id"], include_nsfw=True)
+            assert detail["classification"] == "nsfw"
+            assert (
+                sum(
+                    entry["namespace"] == "google_photos"
+                    and json.loads(entry["value"]) == sidecar
+                    for entry in detail["metadata"]
+                )
+                == 1
+            )
+            listed = (
+                await daemon.store.portal_list(include_nsfw=True, item_kind="media")
+            )["items"]
+            assert (
+                next(item for item in listed if item["id"] == original["id"])["date"]
+                == "2001-09-09"
+            )
         finally:
             await daemon.shutdown()
 

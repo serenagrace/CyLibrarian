@@ -1330,6 +1330,136 @@ def test_analysis_processing_time_excludes_queue_and_batch_waits(
     asyncio.run(run())
 
 
+def test_nsfw_classification_does_not_wait_for_local_model(daemon):
+    async def run():
+        await daemon.initialize()
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        task = None
+        try:
+            image = io.BytesIO()
+            Image.new("RGB", (10, 10), "blue").save(image, format="PNG")
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as file:
+                file.write(image.getvalue())
+            item = await daemon.submit("file", stage["token"], "photo.png", False, {})
+            await daemon.store.process_next()
+
+            async def first(*args, **kwargs):
+                entered.set()
+                await release.wait()
+                return "first", {"safety": "safe", "tags": []}
+
+            tagger = EnsembleTagger(
+                SimpleNamespace(image_model="first", analyze=first),
+                SimpleNamespace(
+                    image_model="second",
+                    analyze=AsyncMock(
+                        return_value=("second", {"safety": "safe", "tags": []})
+                    ),
+                ),
+            )
+            task = asyncio.create_task(
+                daemon.store.prepare_analysis_pass(
+                    item["item_id"], tagger, None, "first"
+                )
+            )
+            await asyncio.wait_for(entered.wait(), 5)
+            result = await asyncio.wait_for(
+                daemon.store.review_add_tag(item["item_id"], "nsfw"), 1
+            )
+            assert result["found"]
+            release.set()
+            await task
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT batch_checkpoint FROM analysis_jobs WHERE item_id=%s",
+                    (item["item_id"],),
+                )
+                assert (await cursor.fetchone())["batch_checkpoint"] is None
+            await daemon.store.prepare_analysis_pass(
+                item["item_id"], tagger, None, "first"
+            )
+            await daemon.store.prepare_analysis_pass(
+                item["item_id"], tagger, None, "second"
+            )
+            await daemon.store.prepare_analysis_pass(
+                item["item_id"], tagger, None, "refine_first"
+            )
+            await daemon.store.analyze_next(tagger, item_id=item["item_id"])
+            detail = await daemon.store.portal_item(item["item_id"], include_nsfw=True)
+            assert detail["classification"] == "nsfw"
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT reviewed_nsfw FROM analysis_jobs WHERE item_id=%s",
+                    (item["item_id"],),
+                )
+                assert (await cursor.fetchone())["reviewed_nsfw"] is True
+        finally:
+            release.set()
+            if task:
+                await asyncio.gather(task, return_exceptions=True)
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["trash", "model"])
+def test_model_result_is_discarded_when_inputs_change_during_inference(daemon, change):
+    async def run():
+        await daemon.initialize()
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        task = None
+        try:
+            image = io.BytesIO()
+            Image.new("RGB", (10, 10), "blue").save(image, format="PNG")
+            stage = await daemon.prepare_upload()
+            with open(stage["path"], "wb") as file:
+                file.write(image.getvalue())
+            item = await daemon.submit("file", stage["token"], "photo.png", False, {})
+            await daemon.store.process_next()
+
+            async def first(*args, **kwargs):
+                entered.set()
+                await release.wait()
+                return "first", {"safety": "safe", "tags": []}
+
+            tagger = EnsembleTagger(
+                SimpleNamespace(image_model="first", analyze=first),
+                SimpleNamespace(image_model="second", analyze=AsyncMock()),
+            )
+            task = asyncio.create_task(
+                daemon.store.prepare_analysis_pass(
+                    item["item_id"], tagger, None, "first"
+                )
+            )
+            await asyncio.wait_for(entered.wait(), 5)
+            if change == "trash":
+                assert (
+                    await asyncio.wait_for(
+                        daemon.store.review_trash(item["item_id"]), 1
+                    )
+                )["found"]
+            else:
+                tagger.first.image_model = "new-model"
+            release.set()
+            await task
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT batch_checkpoint FROM analysis_jobs WHERE item_id=%s",
+                    (item["item_id"],),
+                )
+                assert (await cursor.fetchone())["batch_checkpoint"] is None
+        finally:
+            release.set()
+            if task:
+                await asyncio.gather(task, return_exceptions=True)
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_model_batch_checkpoint_respects_trash_and_model_changes(daemon):
     async def run():
         await daemon.initialize()

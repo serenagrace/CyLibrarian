@@ -17,6 +17,89 @@ from cylibrarian.inbox import Inbox
 from cylibrarian.portal_auth import create_credentials, load_credentials
 
 
+def test_mobile_exact_duplicate_preserves_classification_and_analysis(daemon):
+    async def run():
+        await daemon.initialize()
+        try:
+            await daemon.inbox.set_state("running")
+            image = io.BytesIO()
+            Image.new("RGB", (8, 8), "blue").save(image, format="PNG")
+            payload = image.getvalue()
+            digest = hashlib.sha256(payload).hexdigest()
+            staged = await daemon.prepare_upload()
+            with open(staged["path"], "wb") as file:
+                file.write(payload)
+            assert (
+                await daemon.inbox.mobile_queue(
+                    staged["token"], digest, "original.png", "First"
+                )
+            )["queued"]
+            await daemon.inbox.process_next()
+            original = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            assert (await daemon.store.review_add_tag(original["id"], "nsfw"))["found"]
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    """UPDATE analysis_jobs SET status='complete',safety='nsfw'
+                       WHERE item_id=%s""",
+                    (original["id"],),
+                )
+                await conn.execute(
+                    """INSERT INTO metadata (item_id,namespace,key,value,source)
+                       VALUES (%s,'image','capture_date','"2001-09-09"'::jsonb,'test')""",
+                    (original["id"],),
+                )
+            assert (await daemon.inbox.mobile_status(digest, "Second"))["found"]
+
+            other = io.BytesIO()
+            Image.new("RGB", (8, 8), "red").save(other, format="PNG")
+            batch = io.BytesIO()
+            with tarfile.open(fileobj=batch, mode="w:gz") as archive:
+                for name, data in (
+                    ("duplicate.png", payload),
+                    ("new.png", other.getvalue()),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            content = batch.getvalue()
+            staged = await daemon.prepare_upload()
+            with open(staged["path"], "wb") as file:
+                file.write(content)
+            assert (
+                await daemon.inbox.mobile_queue(
+                    staged["token"],
+                    hashlib.sha256(content).hexdigest(),
+                    "batch.tgz",
+                    "Second",
+                )
+            )["queued"]
+            await daemon.inbox.process_next()
+            detail = await daemon.store.portal_item(original["id"], include_nsfw=True)
+            assert detail["classification"] == "nsfw"
+            assert set(detail["contributors"]) == {"First", "Second"}
+            items = (
+                await daemon.store.portal_list(include_nsfw=True, item_kind="media")
+            )["items"]
+            assert (
+                next(item for item in items if item["id"] == original["id"])["date"]
+                == "2001-09-09"
+            )
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT status,safety,reviewed_nsfw FROM analysis_jobs WHERE item_id=%s",
+                    (original["id"],),
+                )
+                assert await cursor.fetchone() == {
+                    "status": "complete",
+                    "safety": "nsfw",
+                    "reviewed_nsfw": True,
+                }
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("kind", ["empty", "nested", "link", "non_image", "truncated"])
 def test_mobile_archive_rejects_invalid_entries(tmp_path, kind):
     path = tmp_path / "input.tgz"
