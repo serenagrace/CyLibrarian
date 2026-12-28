@@ -17,6 +17,210 @@ from cylibrarian.inbox import Inbox
 from cylibrarian.portal_auth import create_credentials, load_credentials
 
 
+async def queue_mobile(daemon, content, name):
+    staged = await daemon.prepare_upload()
+    with open(staged["path"], "wb") as file:
+        file.write(content)
+    return await daemon.inbox.mobile_queue(
+        staged["token"], hashlib.sha256(content).hexdigest(), name, "Mobile"
+    )
+
+
+def photo(color):
+    image = io.BytesIO()
+    Image.new("RGB", (8, 8), color).save(image, format="PNG")
+    return image.getvalue()
+
+
+def test_permanently_deleted_media_stays_suppressed_for_mobile(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            data = photo("blue")
+            digest = hashlib.sha256(data).hexdigest()
+            assert (await queue_mobile(daemon, data, "photo.png"))["queued"]
+            await daemon.inbox.process_next()
+            item = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            assert (await daemon.store.review_trash(item["id"]))["found"]
+            assert (await daemon.inbox.mobile_status(digest, "Mobile"))["found"]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT 1 FROM mobile_deleted_files WHERE sha256=%s", (digest,)
+                )
+                assert await cursor.fetchone() is None
+            assert (await daemon.store.trash_restore(item["id"]))["found"]
+            assert (await daemon.store.review_trash(item["id"]))["found"]
+            assert (await daemon.store.review_delete(item["id"], True))["found"]
+            assert (await daemon.inbox.mobile_status(digest, "Another device"))["found"]
+            assert not (await queue_mobile(daemon, data, "renamed.png"))["queued"]
+            assert (await daemon.store.portal_list(item_kind="media"))["total"] == 0
+            await daemon.store.initialize()
+            assert (await daemon.inbox.mobile_status(digest, "Mobile"))["found"]
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_deletion_suppresses_existing_queued_batch_member(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            deleted = photo("blue")
+            fresh = photo("red")
+            assert (await queue_mobile(daemon, deleted, "photo.png"))["queued"]
+            await daemon.inbox.process_next()
+            item = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            batch = io.BytesIO()
+            with tarfile.open(fileobj=batch, mode="w:gz") as archive:
+                for name, data in (("deleted.png", deleted), ("fresh.png", fresh)):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            assert (await queue_mobile(daemon, batch.getvalue(), "batch.tgz"))["queued"]
+            assert (await daemon.store.review_trash(item["id"]))["found"]
+            assert (await daemon.store.review_delete(item["id"], True))["found"]
+            await daemon.inbox.process_next()
+            items = (await daemon.store.portal_list(item_kind="media"))["items"]
+            assert [entry["name"] for entry in items] == ["fresh.png"]
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    """SELECT j.status,r.ordinal FROM inbox_jobs j
+                       JOIN inbox_removed_entries r ON r.job_id=j.id
+                       WHERE j.name LIKE %s""",
+                    ("%.mobile-%-batch.tgz",),
+                )
+                assert await cursor.fetchone() == {"status": "stored", "ordinal": 0}
+            await daemon.inbox.process_next()
+            assert (await daemon.store.portal_list(item_kind="media"))["total"] == 1
+            other = photo("green")
+            batch = io.BytesIO()
+            with tarfile.open(fileobj=batch, mode="w:gz") as archive:
+                for name, data in (("deleted.png", deleted), ("other.png", other)):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            assert (await queue_mobile(daemon, batch.getvalue(), "later.tgz"))["queued"]
+            await daemon.inbox.process_next()
+            items = (await daemon.store.portal_list(item_kind="media"))["items"]
+            assert {entry["name"] for entry in items} == {"fresh.png", "other.png"}
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_suppresses_deleted_non_mobile_media(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            data = photo("blue")
+            staged = await daemon.prepare_upload()
+            with open(staged["path"], "wb") as file:
+                file.write(data)
+            item = await daemon.submit("file", staged["token"], "photo.png", False, {})
+            await daemon.store.process_next()
+            assert (await daemon.store.review_trash(item["item_id"]))["found"]
+            assert (await daemon.store.review_delete(item["item_id"], True))["found"]
+            assert (await daemon.inbox.mobile_status(hashlib.sha256(data).hexdigest()))[
+                "found"
+            ]
+            assert not (await queue_mobile(daemon, data, "photo.png"))["queued"]
+            staged = await daemon.prepare_upload()
+            with open(staged["path"], "wb") as file:
+                file.write(data)
+            await daemon.submit("file", staged["token"], "manual.png", False, {})
+            await daemon.store.process_next()
+            assert (await daemon.store.portal_list(item_kind="media"))["total"] == 1
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_migrates_known_previously_deleted_mobile_media(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        try:
+            data = photo("blue")
+            digest = hashlib.sha256(data).hexdigest()
+            assert (await queue_mobile(daemon, data, "photo.png"))["queued"]
+            await daemon.inbox.process_next()
+            item = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            assert (await daemon.store.review_trash(item["id"]))["found"]
+            assert (await daemon.store.review_delete(item["id"], True))["found"]
+            async with await daemon.store.connect() as conn:
+                await conn.execute("DROP TABLE mobile_deleted_files")
+            await daemon.store.initialize()
+            assert (await daemon.inbox.mobile_status(digest))["found"]
+            assert not (await queue_mobile(daemon, data, "photo.png"))["queued"]
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "DELETE FROM mobile_deleted_files WHERE sha256=%s", (digest,)
+                )
+            await daemon.store.initialize()
+            async with await daemon.store.connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT count(*) AS count FROM mobile_deleted_files WHERE sha256=%s",
+                    (digest,),
+                )
+                assert (await cursor.fetchone())["count"] == 1
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
+def test_mobile_status_waits_for_permanent_deletion(daemon, monkeypatch):
+    monkeypatch.setattr("cylibrarian.inbox.in_use", lambda path: False)
+
+    async def run():
+        await daemon.initialize()
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        deletion = status = None
+        try:
+            data = photo("blue")
+            digest = hashlib.sha256(data).hexdigest()
+            assert (await queue_mobile(daemon, data, "photo.png"))["queued"]
+            await daemon.inbox.process_next()
+            item = (await daemon.store.portal_list(item_kind="media"))["items"][0]
+            assert (await daemon.store.review_trash(item["id"]))["found"]
+            delete_item = daemon.store._delete_item
+
+            async def paused_delete(conn, item_id):
+                entered.set()
+                await release.wait()
+                await delete_item(conn, item_id)
+
+            monkeypatch.setattr(daemon.store, "_delete_item", paused_delete)
+            deletion = asyncio.create_task(daemon.store.review_delete(item["id"], True))
+            await asyncio.wait_for(entered.wait(), 5)
+            status = asyncio.create_task(daemon.inbox.mobile_status(digest))
+            done, _ = await asyncio.wait({status}, timeout=0.1)
+            assert not done
+            release.set()
+            assert (await asyncio.wait_for(deletion, 5))["found"]
+            assert (await asyncio.wait_for(status, 5))["found"]
+            assert (await daemon.store.portal_list(item_kind="media"))["total"] == 0
+        finally:
+            release.set()
+            await asyncio.gather(
+                *(task for task in (deletion, status) if task), return_exceptions=True
+            )
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_mobile_exact_duplicate_preserves_classification_and_analysis(daemon):
     async def run():
         await daemon.initialize()

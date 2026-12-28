@@ -25,10 +25,16 @@ The Android client can submit photos through the private HTTPS portal. Mobile
 uploads use the same portal authentication and network restrictions, preserve
 the supplied contributor, and are queued without inbox approval. A matching
 archived or pending photo gains the contributor without another upload or
-duplicate count. Mobile archives can contain up to 2 GiB of photos and are
-accepted even while ingest is paused or stopped; processing resumes when ingest
-runs. Configure the reverse proxy's `/canalave/mobile/upload` location with
-`client_max_body_size 2g`, `proxy_request_buffering off`, and
+duplicate count. Permanently deleting a file from Trash records its content
+digest so mobile backups cannot reimport the same bytes, including from queued
+archives or other devices. Edited or otherwise byte-different copies are
+separate files. Older mobile deletions are recovered when their ingest history
+still contains the digest; other past deletions cannot be reconstructed.
+Manual, non-mobile imports are unaffected. A server downgrade will not enforce
+the mobile deletion records. Mobile archives can contain up to 2 GiB of photos
+and are accepted even while ingest is paused or stopped; processing resumes
+when ingest runs. Configure the reverse proxy's `/canalave/mobile/upload`
+location with `client_max_body_size 2g`, `proxy_request_buffering off`, and
 `proxy_read_timeout 300s`. The app can also submit a URL using the same
 ingest queue as `/canalave url`; unsupported URLs are recorded for later rather
 than automatically captured.

@@ -474,6 +474,10 @@ CREATE TABLE IF NOT EXISTS mobile_pending_contributors (
     contributor_key text NOT NULL,
     PRIMARY KEY (sha256, contributor_key)
 );
+CREATE TABLE IF NOT EXISTS mobile_deleted_files (
+    sha256 text PRIMARY KEY,
+    deleted_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS inbox_entries (
     job_id uuid NOT NULL REFERENCES inbox_jobs(id),
     ordinal bigint NOT NULL,
@@ -594,6 +598,10 @@ class Store:
             if version is not None and version not in (1, 2):
                 raise RuntimeError("Unsupported Canalave schema version")
             await conn.execute(SCHEMA)
+            await conn.execute("""INSERT INTO mobile_deleted_files (sha256)
+                       SELECT DISTINCT f.sha256 FROM inbox_removed_entries r
+                       JOIN mobile_job_files f ON f.job_id=r.job_id AND f.ordinal=r.ordinal
+                       ON CONFLICT DO NOTHING""")
             await conn.execute("ALTER TABLE people ALTER COLUMN name DROP NOT NULL")
             for role, name in (("archive", "Archive"), ("favorites", "Favorites")):
                 await conn.execute(
@@ -728,12 +736,23 @@ class Store:
         if confirmed is not True or type(include_nsfw) is not bool:
             raise ValueError("Confirm permanent item deletion")
         async with await self.connect() as conn:
+            cursor = await conn.execute(
+                "SELECT kind,sha256 FROM items WHERE id=%s", (item_id,)
+            )
+            snapshot = await cursor.fetchone()
+            if not snapshot:
+                return {"found": False}
+            if snapshot["kind"] == "file" and snapshot["sha256"]:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                    (snapshot["sha256"],),
+                )
             await conn.execute(
                 "SELECT item_id FROM analysis_jobs WHERE item_id=%s FOR UPDATE",
                 (item_id,),
             )
             cursor = await conn.execute(
-                """SELECT sha256 FROM items WHERE id=%s AND trashed_at IS NOT NULL
+                """SELECT kind,sha256 FROM items WHERE id=%s AND trashed_at IS NOT NULL
                    AND (classification!='nsfw' OR %s)
                    AND (%s::timestamptz IS NULL OR trashed_at <= %s::timestamptz)
                    AND (NOT %s OR trashed_at = %s::timestamptz)
@@ -743,7 +762,15 @@ class Store:
             item = await cursor.fetchone()
             if not item:
                 return {"found": False}
+            if item != snapshot:
+                return {"found": False, "changed": True}
             if item["sha256"]:
+                if item["kind"] == "file":
+                    await conn.execute(
+                        """INSERT INTO mobile_deleted_files (sha256) VALUES (%s)
+                           ON CONFLICT DO NOTHING""",
+                        (item["sha256"],),
+                    )
                 await conn.execute(
                     "INSERT INTO pending_blob_deletions VALUES (%s) ON CONFLICT DO NOTHING",
                     (item["sha256"],),
