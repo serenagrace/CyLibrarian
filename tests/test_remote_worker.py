@@ -638,6 +638,47 @@ def test_batch_refinement_failure_keeps_baseline_and_other_items(monkeypatch):
     asyncio.run(run())
 
 
+def test_parallel_eta_tracks_worker_claim_during_status_collection(daemon, monkeypatch):
+    async def run():
+        await daemon.initialize()
+        daemon.remote_worker.enabled = True
+        try:
+            await daemon.inbox.set_state("running")
+            text = await daemon.submit("text", "sample", "note", False, {})
+            await daemon.store.process_next()
+            async with await daemon.store.connect() as conn:
+                await conn.execute(
+                    "UPDATE analysis_jobs SET status='complete' WHERE item_id=%s",
+                    (uuid.UUID(text["item_id"]),),
+                )
+                await conn.execute(
+                    """INSERT INTO analysis_metrics
+                       (item_id,kind,duration_seconds,processing_seconds)
+                       VALUES (%s,'text',10,10)""",
+                    (uuid.UUID(text["item_id"]),),
+                )
+            await add_image(daemon, "blue")
+            client = daemon.remote_worker._client(str(uuid.uuid4()))
+            daemon.remote_worker.statistics[client].update(
+                completed=1, timed=1, seconds=5
+            )
+            original_status = daemon.inbox.status
+
+            async def status_and_claim(*args):
+                result = await original_status(*args)
+                assert (await daemon.remote_worker.claim(str(client)))["job"]
+                return result
+
+            monkeypatch.setattr(daemon.inbox, "status", status_and_claim)
+            status = await daemon.ingest_status()
+            assert status["analysis_eta_seconds"] == pytest.approx(5)
+            assert status["analysis_eta_reason"] is None
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(run())
+
+
 def test_parallel_eta_counts_actual_worker_leases_and_local_batches(daemon):
     async def run():
         await daemon.initialize()
