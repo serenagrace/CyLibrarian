@@ -193,6 +193,11 @@ class Inbox:
             await self._apply_mobile_contributors(conn, digest, item["id"])
             return True
         cur = await conn.execute(
+            "SELECT 1 FROM mobile_deleted_files WHERE sha256=%s", (digest,)
+        )
+        if await cur.fetchone():
+            return True
+        cur = await conn.execute(
             """SELECT DISTINCT j.id,j.status,j.name,j.device,j.inode,j.size_bytes,j.mtime_ns
                FROM inbox_jobs j LEFT JOIN mobile_job_files f
                  ON f.job_id=j.id
@@ -729,6 +734,29 @@ class Inbox:
                 await conn.execute(
                     "SELECT to_tsvector('simple', %s)", (path.name + " " + content,)
                 )
+            cursor = await conn.execute(
+                "SELECT sha256 FROM mobile_job_files WHERE job_id=%s AND ordinal=%s",
+                (job["id"], ordinal),
+            )
+            mobile = await cursor.fetchone()
+            if mobile:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                    (mobile["sha256"],),
+                )
+                cursor = await conn.execute(
+                    "SELECT 1 FROM mobile_deleted_files WHERE sha256=%s",
+                    (mobile["sha256"],),
+                )
+                if await cursor.fetchone():
+                    if await asyncio.to_thread(self._hash, stage) != mobile["sha256"]:
+                        raise ValueError("Mobile archive member changed")
+                    await conn.execute(
+                        """INSERT INTO inbox_removed_entries (job_id,ordinal)
+                           VALUES (%s,%s) ON CONFLICT DO NOTHING""",
+                        (job["id"], ordinal),
+                    )
+                    return
             digest, size = await self.store.store_blob(
                 conn, {"kind": "file", "staging_name": token}
             )
@@ -760,18 +788,10 @@ class Inbox:
                 return
             if kind == "text" and original_digest != digest:
                 raise ValueError("Text file changed during import")
-            cursor = await conn.execute(
-                "SELECT sha256 FROM mobile_job_files WHERE job_id=%s AND ordinal=%s",
-                (job["id"], ordinal),
-            )
-            mobile = await cursor.fetchone()
             existing = None
             if mobile:
                 if mobile["sha256"] != digest:
                     raise ValueError("Mobile archive member changed")
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (digest,)
-                )
                 cursor = await conn.execute(
                     """SELECT id FROM items WHERE kind='file' AND sha256=%s
                        AND archived_at IS NOT NULL ORDER BY created_at,id LIMIT 1""",
