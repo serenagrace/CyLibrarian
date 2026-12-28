@@ -597,11 +597,8 @@ class LibrarianDaemon(ServiceDaemon):
     async def _ingest_status(self):
         local_only = set(self.remote_worker.local_only)
         local_batch = set(self.local_batch)
-        jobs = {lease: job["client"] for lease, job in self.remote_worker.jobs.items()}
         result = await self.inbox.status(local_only, local_batch)
         result["gpu_enabled"] = bool(self.runtime.gpu)
-        result["connected_workers"] = self.remote_worker.connected()
-        result["remote_worker_statistics"] = self.remote_worker.status()
         async with await self.store.connect() as conn:
             cursor = await conn.execute(
                 """SELECT avg(m.processing_seconds) FILTER (WHERE m.completed_at >= %s) AS uptime,
@@ -612,13 +609,24 @@ class LibrarianDaemon(ServiceDaemon):
             )
             local_timing = await cursor.fetchone()
             result["average_ingest_uptime_seconds"] = local_timing["uptime"]
-            cursor = await conn.execute("""SELECT a.remote_lease FROM analysis_jobs a
-                   JOIN items i ON i.id=a.item_id
-                   WHERE a.status='queued' AND a.next_attempt_at <= now()
-                     AND a.remote_lease IS NOT NULL AND a.remote_lease_until > now()
-                     AND i.kind IN ('text','file') AND i.archived_at IS NOT NULL
-                     AND i.trashed_at IS NULL""")
-            leases = [row["remote_lease"] for row in await cursor.fetchall()]
+            async with self.remote_worker.lock:
+                cursor = await conn.execute(
+                    """SELECT a.remote_lease FROM analysis_jobs a
+                       JOIN items i ON i.id=a.item_id
+                       WHERE a.status='queued' AND a.next_attempt_at <= now()
+                         AND a.remote_lease IS NOT NULL AND a.remote_lease_until > now()
+                         AND i.kind IN ('text','file') AND i.archived_at IS NOT NULL
+                         AND i.trashed_at IS NULL"""
+                )
+                leases = [row["remote_lease"] for row in await cursor.fetchall()]
+                jobs = {
+                    lease: job["client"]
+                    for lease, job in self.remote_worker.jobs.items()
+                }
+                result["remote_worker_statistics"] = self.remote_worker.status()
+                result["connected_workers"] = len(
+                    result["remote_worker_statistics"]["workers"]
+                )
         now = time.monotonic()
         task = self.disk_usage_task
         if task is not None and task.done():
