@@ -178,9 +178,10 @@ class Inbox:
 
     async def _mobile_found(self, conn, digest, contributor=None):
         cur = await conn.execute(
-            """SELECT id FROM items WHERE kind='file' AND sha256=%s
+            """SELECT id FROM items WHERE kind='file' AND (sha256=%s OR id IN (
+                   SELECT item_id FROM file_variants WHERE sha256=%s))
                AND archived_at IS NOT NULL ORDER BY created_at,id LIMIT 1""",
-            (digest,),
+            (digest, digest),
         )
         item = await cur.fetchone()
         if item:
@@ -422,7 +423,11 @@ class Inbox:
                           ((SELECT count(*) FROM inbox_entries e WHERE e.job_id=j.id)
                            + (SELECT count(*) FROM inbox_metadata m WHERE m.job_id=j.id)
                            + (SELECT count(*) FROM inbox_removed_entries r WHERE r.job_id=j.id)) AS processed
-                   FROM inbox_jobs j ORDER BY j.created_at DESC LIMIT 5""")
+                   FROM inbox_jobs j
+                   WHERE j.status NOT IN ('stored','expired')
+                      OR j.completed_at IS NULL
+                      OR j.completed_at > now() - interval '24 hours'
+                   ORDER BY j.created_at DESC LIMIT 5""")
             recent_jobs = await cur.fetchall()
             for job in recent_jobs:
                 job["id"] = str(job["id"])
@@ -432,8 +437,14 @@ class Inbox:
             submission_jobs = {
                 row["status"]: row["count"] for row in await cur.fetchall()
             }
-            cur = await conn.execute("""SELECT j.id, i.name, j.status, j.error
+            cur = await conn.execute("""SELECT j.id,
+                          CASE WHEN j.kind IN ('url','story','story_text')
+                                    AND i.classification='nsfw'
+                               THEN 'NSFW URL submission' ELSE i.name END AS name,
+                          j.status, j.error
                    FROM ingest_jobs j JOIN items i ON i.id=j.item_id
+                   WHERE j.status != 'complete'
+                      OR j.updated_at > now() - interval '24 hours'
                    ORDER BY j.created_at DESC LIMIT 5""")
             recent_submissions = await cur.fetchall()
             for job in recent_submissions:
@@ -555,7 +566,7 @@ class Inbox:
             cur = await conn.execute(
                 """SELECT * FROM inbox_jobs WHERE status='processing'
                    OR (status='queued' AND approved)
-                   ORDER BY created_at LIMIT 1"""
+                   ORDER BY size_bytes,created_at,id LIMIT 1"""
             )
             job = await cur.fetchone()
             if not job:
@@ -583,6 +594,7 @@ class Inbox:
                 raise ValueError("Source changed or is missing")
             iterator = self._entries(path, processed, expected)
             try:
+                next_priority_check = 0.0
                 while running() and await self.state() == "running":
                     entry = await asyncio.to_thread(next, iterator, None)
                     if entry is None:
@@ -592,6 +604,17 @@ class Inbox:
                         await self._record(job, ordinal, name, token, info)
                     finally:
                         (self.store.root / "staging" / token).unlink(missing_ok=True)
+                    if time.monotonic() >= next_priority_check:
+                        async with await self.store.connect() as conn:
+                            cur = await conn.execute(
+                                """SELECT 1 FROM inbox_jobs
+                                   WHERE status IN ('queued','processing') AND approved
+                                     AND size_bytes < %s LIMIT 1""",
+                                (job["size_bytes"],),
+                            )
+                            if await cur.fetchone():
+                                return
+                        next_priority_check = time.monotonic() + 1
                 else:
                     return
             finally:
@@ -621,8 +644,10 @@ class Inbox:
             async with await self.store.connect() as conn:
                 await conn.execute(
                     """UPDATE inbox_jobs SET status='stored', source_sha256=%s,
-                       completed_at=now(), error=NULL WHERE id=%s""",
-                    (digest, job["id"]),
+                       completed_at=now(), error=NULL,
+                       item_count=(SELECT count(*) FROM inbox_entries WHERE job_id=%s)
+                       WHERE id=%s""",
+                    (digest, job["id"], job["id"]),
                 )
             if fingerprint(path.lstat()) == expected:
                 path.unlink()
@@ -730,6 +755,7 @@ class Inbox:
                 pass
         item_id, source_id = uuid.uuid4(), uuid.uuid4()
         async with await self.store.connect() as conn:
+            await conn.execute("SELECT pg_advisory_xact_lock(647392801)")
             if kind == "text":
                 await conn.execute(
                     "SELECT to_tsvector('simple', %s)", (path.name + " " + content,)
@@ -793,9 +819,10 @@ class Inbox:
                 if mobile["sha256"] != digest:
                     raise ValueError("Mobile archive member changed")
                 cursor = await conn.execute(
-                    """SELECT id FROM items WHERE kind='file' AND sha256=%s
+                    """SELECT id FROM items WHERE kind='file' AND (sha256=%s OR id IN (
+                           SELECT item_id FROM file_variants WHERE sha256=%s))
                        AND archived_at IS NOT NULL ORDER BY created_at,id LIMIT 1""",
-                    (digest,),
+                    (digest, digest),
                 )
                 existing = await cursor.fetchone()
             if existing:

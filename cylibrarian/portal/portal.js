@@ -190,7 +190,8 @@ function viewState() {
   return {canalave: true, panel: current, item: item?.[1] || null, kind: libraryKind,
     sidebar: selectedSide,
     returnable: !!history.state?.returnable,
-    offset, scroll: window.scrollY, collection: $("collection-filter").value, activeTag, excludedItem,
+    offset, scroll: window.scrollY, browseToken: browseRequest, nsfw: includeNsfw(),
+    collection: $("collection-filter").value, activeTag, excludedItem,
     contributors: [...contributorSelection], title: $("page-title").textContent,
     fields: Object.fromEntries(["query", "date-from", "date-to", "include-tags", "exclude-tags",
       "filter-contributors"].map(id => [id, $(id).value]))};
@@ -226,8 +227,13 @@ async function restoreView(state) {
   } else {
     panel(state.panel || "browse");
     if (state.panel === "browse") {
-      await browse();
-      if (Number.isFinite(state.scroll)) window.scrollTo({top: state.scroll});
+      const retained = state.browseToken === browseRequest && state.nsfw === includeNsfw()
+        && currentBrowsePayload?.include_nsfw === includeNsfw()
+        && currentBrowsePayload.item_kind === libraryKind && $("results").querySelector(".grid");
+      if ((retained || await browse()) && Number.isFinite(state.scroll)) {
+        window.scrollTo({top: state.scroll});
+        updateDateRail();
+      }
     }
     if (state.title) $("page-title").textContent = state.title;
   }
@@ -491,13 +497,21 @@ async function browse(preserveSelection = false) {
     api("contributors", {include_nsfw: nsfw, nsfw_only: nsfw}, controller.signal)
   ]);
   let data;
+  let timedOut = false;
+  const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 30000);
   try {
     data = await api("browse", payload, controller.signal);
   } catch (error) {
+    if (timedOut && request === browseRequest) {
+      $("results").replaceChildren(node("p", kind === "text" ? "Could not load texts." : "Could not load media."));
+      throw new Error("Browse timed out. Pull down to refresh.");
+    }
     if (controller.signal.aborted || request !== browseRequest) return false;
     controller.abort();
     $("results").replaceChildren(node("p", kind === "text" ? "Could not load texts." : "Could not load media."));
     throw error;
+  } finally {
+    clearTimeout(timeout);
   }
   if (request !== browseRequest) return false;
   currentBrowsePayload = payload;
@@ -545,7 +559,6 @@ async function browse(preserveSelection = false) {
       $("collection-filter").value = selection;
       $("collection-dissolve").disabled = !$("collection-filter").value || !!collections.find(c => c.id === selection && c.system_role);
       $("browse-collection").value = bulkCollection || "";
-      $("results").querySelectorAll(".item").forEach(card => addFavoriteButton(card, card.browseItem));
       browseCount();
     }
   });
@@ -626,7 +639,6 @@ function renderBrowseItems(grid, items, visibleMedia = new Set(), firstIndex = t
       open.append(badge);
     }
     card.append(open);
-    addFavoriteButton(card, item);
     if (coverKind === "file" && item.archived_at && (imageType(coverName) || videoType(coverName))) {
       visibleMedia.add(item.id);
       const label = node("label");
@@ -654,23 +666,9 @@ function renderBrowseItems(grid, items, visibleMedia = new Set(), firstIndex = t
     grid.append(card);
   }
 }
-function addFavoriteButton(card, item) {
-  const favorites = lastCollections.find(collection => collection.system_role === "favorites");
-  if (!item || !favorites || card.querySelector(".favorite-star")) return;
-  const star = button(item.favorite ? "\u2605" : "\u2606", async () => {
-    const result = await api("collection-change", {collection_id: favorites.id,
-      item_id: item.id, add: !item.favorite, item_kind: "media", include_nsfw: includeNsfw()});
-    if (!result.found) throw new Error("Could not change Favorites.");
-    item.favorite = !item.favorite;
-    star.textContent = item.favorite ? "\u2605" : "\u2606";
-    star.setAttribute("aria-label", item.favorite ? "Remove from Favorites" : "Add to Favorites");
-  });
-  star.className = "favorite-star";
-  star.setAttribute("aria-label", item.favorite ? "Remove from Favorites" : "Add to Favorites");
-  card.append(star);
-}
 function updateNoDateHeading(grid) {
   grid.querySelector(".no-date-heading")?.remove();
+  if (currentBrowsePayload?.query?.trim()) return;
   const first = grid.querySelector('.item[data-undated="true"]');
   if (first) {
     const heading = node("h2", "No Date");
@@ -793,6 +791,26 @@ function updateDateRail(index = timelineStart, date = "") {
       previousScroll = window.scrollY;
       maybeLoadMore();
     }, {passive: true});
+    let refreshTouch = null;
+    window.addEventListener("touchstart", event => {
+      if ($("browse").hidden || window.scrollY > 0 || browseBusy || browseSelected.size
+          || event.touches.length !== 1 || event.target.closest("aside, dialog")) {
+        refreshTouch = null;
+        return;
+      }
+      refreshTouch = {x: event.touches[0].clientX, y: event.touches[0].clientY};
+    }, {passive: true});
+    window.addEventListener("touchend", event => {
+      if (!refreshTouch || event.changedTouches.length !== 1) return;
+      const dx = event.changedTouches[0].clientX - refreshTouch.x;
+      const dy = event.changedTouches[0].clientY - refreshTouch.y;
+      refreshTouch = null;
+      if (dy > 90 && dy > Math.abs(dx) * 1.5 && window.scrollY <= 0 && !$("browse").hidden) {
+        offset = 0;
+        run(() => browse());
+      }
+    }, {passive: true});
+    window.addEventListener("touchcancel", () => { refreshTouch = null; }, {passive: true});
     $("date-handle").addEventListener("pointerdown", (event) => {
       if (!timelineTotal) return;
       railDragging = true;
@@ -842,6 +860,49 @@ $("browse-clear").addEventListener("click", () => {
   });
 });
 $("browse-collection").addEventListener("change", browseCount);
+function removeBrowseItems(ids) {
+  const grid = $("results").querySelector(".grid");
+  if (!grid || !ids.size) return;
+  const cards = [...grid.querySelectorAll(".item")];
+  const removed = cards.filter(card => ids.has(card.browseItem?.id));
+  if (!removed.length) return;
+  const visible = cards.filter(card => {
+    const rect = card.getBoundingClientRect();
+    return rect.bottom > 80 && rect.top < window.innerHeight;
+  });
+  const firstVisible = visible[0] || cards[0];
+  const anchor = visible.find(card => !ids.has(card.browseItem?.id))
+    || cards.slice(0, cards.indexOf(firstVisible)).reverse().find(card => !ids.has(card.browseItem?.id))
+    || cards.find(card => !ids.has(card.browseItem?.id));
+  const top = anchor?.getBoundingClientRect().top;
+  const indices = removed.map(card => Number(card.dataset.index));
+  browseRequest++;
+  browseController?.abort();
+  browseController = new AbortController();
+  moreLoading = false;
+  for (const card of removed) {
+    const year = card.dataset.undated === "true" ? "No Date" : (card.dataset.date || "").slice(0, 4);
+    const entry = timelineYears.find(value => value.year === year);
+    if (entry) entry.count--;
+    card.remove();
+  }
+  timelineYears = timelineYears.filter(value => value.count > 0);
+  for (const card of cards) {
+    if (!ids.has(card.browseItem?.id)) {
+      const index = Number(card.dataset.index);
+      card.dataset.index = String(index - indices.filter(removedIndex => removedIndex < index).length);
+    }
+  }
+  timelineEnd -= removed.length;
+  timelineTotal -= removed.length;
+  updateNoDateHeading(grid);
+  updateDateRail();
+  if (anchor) window.scrollBy(0, anchor.getBoundingClientRect().top - top);
+  if (!grid.querySelector(".item") && timelineTotal === 0) {
+    $("results").replaceChildren(node("p", "No items found."));
+  }
+  if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(maybeLoadMore);
+}
 async function browseApply(path, payload, verb) {
   if (browseBusy || !browseSelected.size) return;
   const ids = [...browseSelected];
@@ -851,6 +912,11 @@ async function browseApply(path, payload, verb) {
   let tagProblems = 0;
   let blockedCollections = 0;
   let blockedSeries = 0;
+  const succeeded = new Set();
+  const displaced = new Set();
+  let tagMembershipKnown = true;
+  const excludedTags = $("exclude-tags").value.split(",")
+    .map(tag => tag.trim().toLowerCase().replace(/\s+/g, "_"));
   let error = null;
   browseBusy = true;
   browseCount();
@@ -863,7 +929,13 @@ async function browseApply(path, payload, verb) {
         else if (result.blocked_by_series) blockedSeries++;
         else if (result.found) {
           confirmed++;
+          succeeded.add(item_id);
           if (tagProblemMessage(result)) tagProblems++;
+          if (path === "tag") {
+            if (!Array.isArray(result.applied_tags)) tagMembershipKnown = false;
+            else if ((!includeNsfwValue && result.marked_nsfw)
+                || result.applied_tags.some(tag => excludedTags.includes(tag))) displaced.add(item_id);
+          }
           if (path === "item-trash") browseSelected.delete(item_id);
         }
       } catch (failure) {
@@ -873,8 +945,18 @@ async function browseApply(path, payload, verb) {
       }
     }
     if (request === browseRequest) {
-      try { await browse(true); }
-      catch (failure) { error = failure; if (failure.status === 401) showLogin(); }
+      const archive = path === "collection-change" && !$("collection-filter").value
+        && lastCollections.some(entry => entry.id === payload.collection_id && entry.system_role === "archive");
+      const nsfwTag = path === "tag" && !includeNsfwValue
+        && payload.tag_name.split(",").some(tag => tag.trim().toLowerCase() === "nsfw");
+      if (path === "tag" && tagMembershipKnown) {
+        removeBrowseItems(displaced);
+      } else if (path === "item-trash" || archive || (nsfwTag && !tagProblems)) {
+        removeBrowseItems(succeeded);
+      } else if ((nsfwTag && tagProblems) || $("query").value || activeTag || $("include-tags").value || $("exclude-tags").value) {
+        try { await browse(true); }
+        catch (failure) { error = failure; if (failure.status === 401) showLogin(); }
+      }
     }
     const remaining = ids.length - confirmed;
     message(`${verb} ${confirmed} media item${confirmed === 1 ? "" : "s"}.${tagProblems ? ` ${tagProblems} had blocked tags or require spelling review.` : ""}${blockedCollections ? ` ${blockedCollections} belong to collections; dissolve them first.` : ""}${blockedSeries ? ` ${blockedSeries} belong to series; dissolve them first.` : ""}${remaining ? ` ${remaining} not confirmed; check before retrying.` : ""}${error ? ` ${error.message}` : ""}`);

@@ -1241,7 +1241,8 @@ class LibrarianDaemon(ServiceDaemon):
                         await self.inbox.restore_missing_sidecars(sidecar_cursor)
                     )
                 if await self.inbox.state() == "running":
-                    indexed = await self.store.backfill_capture_date(offset)
+                    indexed = await self.store.deduplicate_next()
+                    indexed = await self.store.backfill_capture_date(offset) or indexed
                     matched = await self.faces.reconcile_batch()
                     if not indexed:
                         offset = 0

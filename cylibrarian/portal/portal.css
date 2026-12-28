@@ -198,7 +198,6 @@ main { max-width: none; padding: 0 clamp(.5rem, 2vw, 2rem) 2rem; }
 #browse .placeholder { aspect-ratio: 1; background: var(--surface); }
 #browse .no-date-heading { grid-column: 1 / -1; margin: .8rem .5rem .3rem; font-size: 1rem; }
 #browse .item img { max-height: none; }
-.favorite-star { position: absolute !important; right: .25rem; bottom: .25rem; z-index: 2; width: 2.2rem !important; height: 2.2rem; aspect-ratio: auto !important; border: 0; border-radius: 50%; background: #171119bd; color: #fff; font-size: 1.35rem; }
 .browse-choice { right: auto; left: .25rem; font-size: .75rem; }
 #media-actions:not([open]) ~ #results .browse-choice { display: none; }
 .text-card { display: flex; flex-direction: column; justify-content: center; aspect-ratio: 1; padding: 1rem; background: var(--surface); border-radius: .4rem; }
