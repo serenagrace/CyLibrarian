@@ -2398,6 +2398,9 @@ class Store:
             started = time.monotonic()
             key = self._checkpoint_key(item, tagger)
             checkpoint = item["batch_checkpoint"]
+            original_checkpoint = (
+                json.dumps(checkpoint) if checkpoint is not None else None
+            )
             if not isinstance(checkpoint, dict) or checkpoint.get("key") != key:
                 checkpoint = None
             options = {}
@@ -2467,14 +2470,46 @@ class Store:
                 worker = tagger.second
             else:
                 raise ValueError("Invalid analysis batch stage")
-            try:
-                model, result = await worker.analyze(
-                    checkpoint["kind"],
+
+        try:
+            model, result = await worker.analyze(
+                checkpoint["kind"],
+                item["content"],
+                checkpoint["preview"],
+                **options,
+            )
+        except AnalysisUnavailable:
+            unavailable = True
+        else:
+            unavailable = False
+        elapsed = time.monotonic() - started
+        if self._checkpoint_key(item, tagger) != key:
+            return
+
+        async with await self.connect() as conn:
+            cursor = await conn.execute(
+                """SELECT a.item_id FROM analysis_jobs a
+                   JOIN items i ON i.id=a.item_id
+                   WHERE a.item_id=%s AND a.status='queued' AND a.next_attempt_at <= now()
+                     AND a.updated_at=%s
+                     AND a.batch_checkpoint IS NOT DISTINCT FROM %s::jsonb
+                     AND (a.remote_lease_until IS NULL OR a.remote_lease_until <= clock_timestamp())
+                     AND i.trashed_at IS NULL AND i.archived_at IS NOT NULL
+                     AND i.kind='file' AND i.sha256=%s AND i.name=%s
+                     AND i.content IS NOT DISTINCT FROM %s
+                   FOR UPDATE OF a SKIP LOCKED""",
+                (
+                    item_id,
+                    item["updated_at"],
+                    original_checkpoint,
+                    item["sha256"],
+                    item["name"],
                     item["content"],
-                    checkpoint["preview"],
-                    **options,
-                )
-            except AnalysisUnavailable:
+                ),
+            )
+            if not await cursor.fetchone():
+                return
+            if unavailable:
                 if stage in ("first", "second"):
                     await self._analysis_retry(
                         conn, item["item_id"], "Local analysis unavailable; will retry."
@@ -2493,7 +2528,7 @@ class Store:
                     "model": model,
                     "result": result,
                 }
-            checkpoint["elapsed_seconds"] += time.monotonic() - started
+            checkpoint["elapsed_seconds"] += elapsed
             await conn.execute(
                 "UPDATE analysis_jobs SET batch_checkpoint=%s::jsonb WHERE item_id=%s",
                 (json.dumps(checkpoint), item_id),

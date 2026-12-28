@@ -1222,10 +1222,16 @@ class LibrarianDaemon(ServiceDaemon):
 
     async def _date_loop(self):
         offset = 0
+        sidecar_cursor = None
+        sidecars_restored = False
         while self.ns.run:
             try:
                 indexed = False
                 matched = False
+                if not sidecars_restored:
+                    sidecar_cursor, sidecars_restored = (
+                        await self.inbox.restore_missing_sidecars(sidecar_cursor)
+                    )
                 if await self.inbox.state() == "running":
                     indexed = await self.store.backfill_capture_date(offset)
                     matched = await self.faces.reconcile_batch()
@@ -1236,7 +1242,9 @@ class LibrarianDaemon(ServiceDaemon):
                 offset += 1
                 await asyncio.sleep(5)
             else:
-                await asyncio.sleep(1 if indexed or matched else 60)
+                await asyncio.sleep(
+                    1 if indexed or matched or not sidecars_restored else 60
+                )
 
     async def _ingest_loop(self):
         reported_conflicts = 0
