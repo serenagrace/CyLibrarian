@@ -278,6 +278,21 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
                 await conn.execute("""INSERT INTO sources(id,item_id,kind,metadata)
                        SELECT id,id,'inbox','{"member":{"mtime":1577836800}}'::jsonb
                        FROM items""")
+                await conn.execute(
+                    """INSERT INTO collection_items(collection_id,item_id)
+                       SELECT c.id,i.id FROM collections c CROSS JOIN
+                         (SELECT id FROM items ORDER BY id LIMIT 500) i
+                       WHERE c.system_role='archive'"""
+                )
+                cursor = await conn.execute(
+                    "INSERT INTO tags(name) VALUES ('beach') RETURNING id"
+                )
+                tag_id = (await cursor.fetchone())["id"]
+                await conn.execute(
+                    """INSERT INTO item_tags(item_id,tag_id,source)
+                       SELECT id,%s,'test' FROM items""",
+                    (tag_id,),
+                )
                 await conn.execute("ANALYZE")
             plans = []
             execute = psycopg.AsyncConnection.execute
@@ -297,12 +312,18 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
             listing = await daemon.store.portal_list(
                 item_kind="media", chronological=True, timeline=True
             )
-            assert listing["total"] == 10000
+            assert listing["total"] == 9500
             assert len(listing["items"]) == 30
             assert all(item["date"] == "2020-01-01" for item in listing["items"])
 
             def scans(plan):
-                if plan.get("Relation Name") in {"metadata", "sources"}:
+                if plan.get("Relation Name") in {
+                    "metadata",
+                    "sources",
+                    "collection_items",
+                    "item_tags",
+                    "tags",
+                }:
                     yield plan["Actual Loops"]
                 for child in plan.get("Plans", []):
                     yield from scans(child)
@@ -311,7 +332,9 @@ def test_browse_date_queries_do_not_probe_every_item(daemon, monkeypatch):
             assert max(scans(plans[0]), default=0) <= 31
             async with await daemon.store.connect() as conn:
                 await conn.execute("""UPDATE items SET classification='nsfw'
-                       WHERE id IN (SELECT id FROM items ORDER BY id LIMIT 8)""")
+                       WHERE id IN (SELECT id FROM items i WHERE NOT EXISTS (
+                         SELECT 1 FROM collection_items ci WHERE ci.item_id=i.id)
+                         ORDER BY id LIMIT 8)""")
                 await conn.execute("ANALYZE")
             flagged = await daemon.store.portal_list(
                 include_nsfw=True, nsfw_only=True, item_kind="media"
