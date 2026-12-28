@@ -93,10 +93,14 @@ sums each photo's processing passes without waits for other photos. The local
 uptime average excludes remote work; remote averages use measured worker
 processing plus server finalization. Update desktop workers for timing reports.
 Older workers still complete jobs, but untimed jobs and legacy timing records
-do not contribute to averages. An unavailable estimate identifies a paused
-ingest, unavailable resources, or missing timed samples. Retry-delayed items
-are included in the estimate using their next retry time; further failures or
-changes in concurrency can change it.
+do not contribute to averages. The analysis queue ETA models the local worker
+and each connected desktop worker at its measured speed, including their
+reserved files and local-only work. It assumes workers remain connected at
+the same speed; an unfinished file counts as a full file because its remaining
+processing time is not reported. An unavailable estimate identifies a paused
+ingest, unavailable resources, missing worker timing samples, or an untracked
+lease awaiting expiry. Retry-delayed items are included using their next retry
+time; further failures or changes in concurrency can change the estimate.
 
 **How do series work?** Create a series from an archived item and add other
 items in the portal. A series can contain media files and text documents.

@@ -401,7 +401,7 @@ class Inbox:
             )
         return {"state": state}
 
-    async def status(self):
+    async def status(self, local_only=(), local_batch=()):
         async with await self.store.connect() as conn:
             cur = await conn.execute("SELECT state FROM inbox_control WHERE singleton")
             state = (await cur.fetchone())["state"]
@@ -465,14 +465,26 @@ class Inbox:
             cur = await conn.execute("""SELECT count(*) AS count FROM items
                    WHERE kind='file' AND archived_at IS NOT NULL""")
             archived_files = (await cur.fetchone())["count"]
+            local_only = list(local_only)
+            local_batch = list(local_batch)
             cur = await conn.execute(
                 """SELECT
                        count(*) FILTER (WHERE a.status='queued') AS queued,
                        count(*) FILTER (WHERE a.status='queued' AND a.next_attempt_at > now()) AS delayed,
+                       count(*) FILTER (WHERE a.status='queued'
+                           AND (i.kind='text' OR a.item_id=ANY(%s::uuid[]))) AS local_only,
+                       count(*) FILTER (WHERE a.status='queued' AND a.next_attempt_at > now()
+                           AND (i.kind='text' OR a.item_id=ANY(%s::uuid[]))) AS delayed_local_only,
+                       count(*) FILTER (WHERE a.status='queued' AND a.next_attempt_at <= now()
+                           AND a.item_id=ANY(%s::uuid[])) AS local_reserved,
+                       count(*) FILTER (WHERE a.status='queued' AND a.next_attempt_at <= now()
+                           AND a.item_id=ANY(%s::uuid[])
+                           AND (i.kind='text' OR a.item_id=ANY(%s::uuid[]))) AS reserved_local_only,
                        COALESCE(max(EXTRACT(EPOCH FROM (a.next_attempt_at - now())))
                            FILTER (WHERE a.status='queued' AND a.next_attempt_at > now()), 0) AS retry_wait
                    FROM analysis_jobs a JOIN items i ON i.id=a.item_id
-                   WHERE i.kind IN ('text', 'file') AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL"""
+                   WHERE i.kind IN ('text', 'file') AND i.archived_at IS NOT NULL AND i.trashed_at IS NULL""",
+                (local_only, local_only, local_batch, local_batch, local_only),
             )
             analysis_queue = await cur.fetchone()
             cur = await conn.execute("""SELECT avg(m.processing_seconds) AS seconds
@@ -504,6 +516,10 @@ class Inbox:
             "processed_files": files["processed"],
             "queued_analysis": analysis_queue["queued"],
             "delayed_analysis": analysis_queue["delayed"],
+            "local_only_analysis": analysis_queue["local_only"],
+            "delayed_local_only_analysis": analysis_queue["delayed_local_only"],
+            "local_reserved_analysis": analysis_queue["local_reserved"],
+            "reserved_local_only_analysis": analysis_queue["reserved_local_only"],
             "analysis_retry_wait_seconds": float(analysis_queue["retry_wait"]),
             "average_analysis_seconds": average_analysis,
             "tags": tags,

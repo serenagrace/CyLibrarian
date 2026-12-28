@@ -286,10 +286,10 @@ def test_ingest_status_shares_reads_and_recovers(daemon, monkeypatch):
             started = asyncio.Event()
             release = asyncio.Event()
 
-            async def delayed():
+            async def delayed(*args, **kwargs):
                 started.set()
                 await release.wait()
-                return await original()
+                return await original(*args, **kwargs)
 
             status = AsyncMock(side_effect=delayed)
             monkeypatch.setattr(daemon.inbox, "status", status)
